@@ -16,7 +16,7 @@ import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "3.9.0"
+SERVER_VERSION = "3.9.1"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
 MAX_BATCH_ITEMS = 15
