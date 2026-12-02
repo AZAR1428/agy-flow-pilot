@@ -123,6 +123,7 @@
   .mono-num { font-family: var(--fp-mono); font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; letter-spacing: 0; }
 
   .app-root { width: 100%; height: 100%; }
+  body.mode-hud .app-root { position: relative; overflow: hidden; }
   body.mode-embed .app-root { max-width: 560px; margin: 0 auto; padding: 8px; height: auto; }
 
   /* ---------- Unified Equal-Width Capsule Unit (Single Outer Shell) ---------- */
@@ -203,7 +204,7 @@
     transition: transform 0.14s ease, width 0.14s ease, height 0.14s ease, border-radius 0.14s ease, box-shadow 0.16s ease, background-color 0.16s ease;
   }
   body.mode-hud .pill-brand-mini { cursor: pointer; }
-  body.mode-hud .capsule-unit:not(.mode-icon):not(.mode-edge-strip) .pill-brand-mini:hover {
+  body.mode-hud .capsule-unit:not(.mode-icon):not(.edge-tucked-left):not(.edge-tucked-right) .pill-brand-mini:hover {
     transform: scale(1.08);
     box-shadow: 0 0 0 2px var(--fp-accent-soft), inset 0 1px 0 rgba(255, 255, 255, 0.34);
   }
@@ -273,36 +274,80 @@
     box-shadow: 0 0 0 2.5px var(--fp-danger-bg), inset 0 1px 0 rgba(255, 255, 255, 0.3);
   }
 
-  /* ---------- Left / Right Outer-Edge Auto-Hide 6x36 Strip ---------- */
-  body.mode-hud .capsule-unit.mode-edge-strip {
-    width: 100%;
-    height: 100%;
-    border: none;
-    box-shadow: none;
+  /* ---------- Left / Right Outer-Edge Auto-Hide GPU Slide & 6x36 Strip Overlay ---------- */
+  .edge-strip-overlay {
+    display: none;
+    position: absolute;
+    top: 0;
+    width: 6px;
+    height: 36px;
+    pointer-events: none;
+    z-index: 80;
+    opacity: 0;
     background: rgba(43, 68, 255, 0.58);
-    transition: none;
+    transition: opacity 110ms ease-out;
   }
-  body.mode-hud .capsule-unit.mode-edge-strip.edge-right {
+  body.mode-hud .edge-strip-overlay.edge-right {
+    display: block;
+    right: 0;
+    left: auto;
     border-radius: 6px 0 0 6px;
     box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.42);
   }
-  body.mode-hud .capsule-unit.mode-edge-strip.edge-left {
+  body.mode-hud .edge-strip-overlay.edge-left {
+    display: block;
+    left: 0;
+    right: auto;
     border-radius: 0 6px 6px 0;
     box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.42);
   }
-  body.mode-hud .capsule-unit.mode-edge-strip.is-running {
-    background: var(--fp-accent);
+  body.mode-hud .edge-strip-overlay.is-running {
+    background: #2B44FF;
   }
-  body.mode-hud .capsule-unit.mode-edge-strip.has-global-alert {
-    background: var(--fp-danger);
+  body.mode-hud .edge-strip-overlay.has-global-alert {
+    background: #E11D48;
   }
-  body.mode-hud .capsule-unit.mode-edge-strip.is-offline {
-    background: var(--fp-warn);
+  body.mode-hud .edge-strip-overlay.is-offline {
+    background: #B45309;
   }
-  body.mode-hud .capsule-unit.mode-edge-strip .resize-layer,
-  body.mode-hud .capsule-unit.mode-edge-strip .pill-shell,
-  body.mode-hud .capsule-unit.mode-edge-strip .dropdown-shell {
-    display: none !important;
+  body.mode-hud .edge-strip-overlay.visible {
+    opacity: 1;
+  }
+  body.mode-hud .edge-strip-overlay.fade-in-delayed {
+    transition: opacity 130ms ease-out 110ms;
+    opacity: 1;
+  }
+  body.mode-hud .capsule-unit.edge-animating {
+    will-change: transform, opacity;
+    transition:
+      transform var(--fp-edge-slide-ms, 260ms) cubic-bezier(0.22, 0.61, 0.36, 1),
+      opacity 180ms ease-out,
+      border-color 0.18s ease,
+      border-radius 0.14s ease;
+  }
+  body.mode-hud .capsule-unit.edge-animating.edge-hiding {
+    transition:
+      transform var(--fp-edge-slide-ms, 240ms) cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 200ms cubic-bezier(0.4, 0, 0.2, 1),
+      border-color 0.18s ease,
+      border-radius 0.14s ease;
+  }
+  body.mode-hud .capsule-unit.edge-instant {
+    transition: none !important;
+  }
+  body.mode-hud .capsule-unit.edge-tucked-right {
+    transform: translate3d(calc(100% + 2px), 0, 0);
+    opacity: 0.78;
+    pointer-events: none;
+  }
+  body.mode-hud .capsule-unit.edge-tucked-left {
+    transform: translate3d(calc(-100% - 2px), 0, 0);
+    opacity: 0.78;
+    pointer-events: none;
+  }
+  body.mode-hud .capsule-unit.edge-rest-hidden {
+    opacity: 0;
+    pointer-events: none;
   }
 
   .pill-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--fp-text-muted); }
@@ -899,6 +944,7 @@
 </head>
 <body class="is-calm">
   <div id="appRoot" class="app-root">
+    <div id="edgeStripOverlay" class="edge-strip-overlay" aria-hidden="true"></div>
     <!-- 1. Unified Capsule Unit: Single Outer Shell + Seamless Top Bar & Dropdown -->
     <div id="capsuleUnit" class="capsule-unit">
       <div id="resizeLayer" class="resize-layer" data-no-drag="1" aria-hidden="true">
@@ -1186,7 +1232,14 @@
   let manualIconMinimized = false;
   let edgeHidden = false;
   let edgeDockLive = "none";
-  let lastSentEdgeHold = { hasAlert: false, holdOpen: false };
+  let edgeAnimPhase = "expanded";
+  let edgeAnimSeq = 0;
+  let edgeSlideFallbackTimer = null;
+  let edgeExpandStartRaf = 0;
+  let edgeExpandNestedRaf = 0;
+  let edgeTransitionEndHandler = null;
+  let lastSentEdgeHold = { hasAlert: false, holdOpen: false, visualState: "idle" };
+  let selfHealResizeCount = 0;
   let prevHadActiveCards = null;
   let prevAlertCount = 0;
   let lastHasActiveCards = false;
@@ -1430,6 +1483,7 @@
   const hasWebViewBridge = () => Boolean(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function");
   let lastSentSize = { w: 0, h: 0, anchor: "", mode: "", idleOpen: false };
   let resizeRafId = 0;
+  let resizeFallbackTimerId = 0;
   let moveSaveTimer = null;
   let userResizeSaveTimer = null;
 
@@ -1497,13 +1551,32 @@
       const anchor = String(rawAnchor).endsWith("left") ? "top-left" : "top-right";
       const idleOpenFlag = Boolean(extra.idleOpen);
 
-      if (
+      const sameSizeSent =
         lastSentSize.w === w &&
         lastSentSize.h === h &&
         lastSentSize.anchor === anchor &&
         lastSentSize.mode === hudPrefs.viewMode &&
-        lastSentSize.idleOpen === idleOpenFlag
-      ) {
+        lastSentSize.idleOpen === idleOpenFlag;
+
+      let viewportDrifted = false;
+      if (sameSizeSent && hasWebViewBridge() && !edgeHidden && edgeAnimPhase === "expanded") {
+        const actualW = typeof window.innerWidth === "number" ? window.innerWidth : 0;
+        const actualH = typeof window.innerHeight === "number" ? window.innerHeight : 0;
+        const availMaxH = getAvailableBelowCssPx();
+        const expectedVisibleH = hudPrefs.viewMode === "stack" ? Math.min(h, availMaxH) : h;
+        if (
+          actualW > 0 && actualH > 0 &&
+          (Math.abs(actualW - w) > 4 || Math.abs(actualH - expectedVisibleH) > 4) &&
+          selfHealResizeCount < 2
+        ) {
+          viewportDrifted = true;
+          selfHealResizeCount++;
+        }
+      } else if (!sameSizeSent) {
+        selfHealResizeCount = 0;
+      }
+
+      if (sameSizeSent && !viewportDrifted) {
         return;
       }
 
@@ -1531,13 +1604,26 @@
     },
     setTopMost(alwaysOnTop) { postNativeCmd({ cmd: "setTopMost", alwaysOnTop: Boolean(alwaysOnTop) }); },
     setEdgeAutoHide(edgeAutoHide) { postNativeCmd({ cmd: "setEdgeAutoHide", edgeAutoHide: Boolean(edgeAutoHide) }); },
-    setEdgeHold(hasAlert, holdOpen) {
+    setEdgeHold(hasAlert, holdOpen, visualState = "idle") {
       const a = Boolean(hasAlert);
       const h = Boolean(holdOpen);
-      if (lastSentEdgeHold.hasAlert === a && lastSentEdgeHold.holdOpen === h) return;
-      lastSentEdgeHold = { hasAlert: a, holdOpen: h };
-      postNativeCmd({ cmd: "setEdgeHold", hasAlert: a, holdOpen: h });
+      const v = typeof visualState === "string" && visualState ? visualState : "idle";
+      if (lastSentEdgeHold.hasAlert === a && lastSentEdgeHold.holdOpen === h && lastSentEdgeHold.visualState === v) return;
+      lastSentEdgeHold = { hasAlert: a, holdOpen: h, visualState: v };
+      postNativeCmd({ cmd: "setEdgeHold", hasAlert: a, holdOpen: h, visualState: v });
     },
+    edgeExpandReady(seq, sz) {
+      const payload = { cmd: "edgeExpandReady", seq: Number(seq) || 0, viewMode: hudPrefs.viewMode };
+      if (sz && typeof sz.width === "number" && sz.width > 0 && typeof sz.height === "number" && sz.height > 0) {
+        payload.width = Math.round(sz.width);
+        payload.height = Math.round(sz.height);
+        payload.lockTop = sz.lockTop !== false;
+        payload.idleOpen = Boolean(sz.idleOpen);
+      }
+      postNativeCmd(payload);
+    },
+    edgeExpandStarted(seq) { postNativeCmd({ cmd: "edgeExpandStarted", seq: Number(seq) || 0 }); },
+    edgeAnimDone(seq, phase) { postNativeCmd({ cmd: "edgeAnimDone", seq: Number(seq) || 0, phase: String(phase || "") }); },
     close() {
       if (!postNativeCmd({ cmd: "close" })) {
         try { window.close(); } catch (_) {}
@@ -1591,24 +1677,19 @@
     if (evtName === "edgeState") {
       const nextDock = (msg.dock === "left" || msg.dock === "right") ? msg.dock : "none";
       const nextHidden = Boolean(msg.hidden && nextDock !== "none");
+      const rawPhase = typeof msg.phase === "string" ? msg.phase : (nextHidden ? "hidden" : "expanded");
+      const nextPhase = nextDock === "none" ? "expanded" : rawPhase;
+      const durationMs = typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) ? Math.max(0, Math.round(msg.durationMs)) : 0;
+      const seq = typeof msg.seq === "number" && Number.isFinite(msg.seq) ? Math.round(msg.seq) : 0;
       const dockChanged = edgeDockLive !== nextDock;
       edgeDockLive = nextDock;
       edgeHidden = nextHidden;
       hudPrefs.edgeDock = nextDock;
       if (typeof msg.edgeAutoHide === "boolean") hudPrefs.edgeAutoHide = msg.edgeAutoHide;
       applyEdgeStripVisuals();
+      applyEdgeSlidePhase(nextPhase, nextDock, durationMs, seq);
       syncTickTimer();
       syncCalmAnimationFreeze();
-      if (msg.awaitReady && typeof msg.seq === "number") {
-        const readySeq = msg.seq;
-        const cu = el("capsuleUnit");
-        if (cu) void cu.offsetWidth;
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            postNativeCmd({ cmd: "edgeReady", seq: readySeq });
-          });
-        });
-      }
       if (!nextHidden && lastPayloadCompact && !shouldRequestCompact()) {
         pollNow(true);
       }
@@ -1628,6 +1709,9 @@
       if (typeof msg.edgeHidden === "boolean") {
         edgeHidden = Boolean(msg.edgeHidden && edgeDockLive !== "none");
         applyEdgeStripVisuals();
+        if (!edgeHidden && edgeAnimPhase === "hidden") {
+          applyEdgeSlidePhase("expanded", edgeDockLive, 0, edgeAnimSeq);
+        }
       }
       scheduleHudResize();
     } else if (evtName === "moved") {
@@ -1648,6 +1732,9 @@
       if (typeof msg.edgeHidden === "boolean") {
         edgeHidden = Boolean(msg.edgeHidden && edgeDockLive !== "none");
         applyEdgeStripVisuals();
+        if (!edgeHidden && edgeAnimPhase !== "expanded") {
+          applyEdgeSlidePhase("expanded", edgeDockLive, 0, edgeAnimSeq);
+        }
       }
       prefsDirtyUntil = Date.now() + 1600;
       if (hudPrefs.viewMode === "stack" && availChanged) scheduleHudResize();
@@ -1925,14 +2012,161 @@
     return Math.ceil(Math.max(scrollH, node.style.maxHeight && node.style.maxHeight !== "none" ? 0 : rectH));
   }
 
+  function getCurrentEdgeVisualState() {
+    if (isConnOffline) return "offline";
+    if (lastAlertCount > 0) return "alert";
+    if (lastRunningCount > 0) return "running";
+    return "idle";
+  }
+
   function applyEdgeStripVisuals() {
     const cu = el("capsuleUnit");
-    if (!cu) return;
-    const isStrip = Boolean(isHudMode && edgeHidden && (edgeDockLive === "left" || edgeDockLive === "right"));
-    cu.classList.toggle("mode-edge-strip", isStrip);
-    cu.classList.toggle("edge-left", isStrip && edgeDockLive === "left");
-    cu.classList.toggle("edge-right", isStrip && edgeDockLive === "right");
-    cu.classList.toggle("is-offline", Boolean(isConnOffline));
+    if (cu) cu.classList.toggle("is-offline", Boolean(isConnOffline));
+    const ov = el("edgeStripOverlay");
+    if (!ov) return;
+    const isDocked = Boolean(isHudMode && (edgeDockLive === "left" || edgeDockLive === "right"));
+    ov.classList.toggle("edge-left", isDocked && edgeDockLive === "left");
+    ov.classList.toggle("edge-right", isDocked && edgeDockLive === "right");
+    ov.classList.toggle("is-running", lastRunningCount > 0 && lastAlertCount === 0 && !isConnOffline);
+    ov.classList.toggle("has-global-alert", lastAlertCount > 0 && !isConnOffline);
+    ov.classList.toggle("is-offline", Boolean(isConnOffline));
+  }
+
+  function clearEdgeSlideCallbacks() {
+    if (edgeSlideFallbackTimer !== null) {
+      clearTimeout(edgeSlideFallbackTimer);
+      edgeSlideFallbackTimer = null;
+    }
+    if (edgeExpandStartRaf) {
+      cancelAnimationFrame(edgeExpandStartRaf);
+      edgeExpandStartRaf = 0;
+    }
+    if (edgeExpandNestedRaf) {
+      cancelAnimationFrame(edgeExpandNestedRaf);
+      edgeExpandNestedRaf = 0;
+    }
+    if (edgeTransitionEndHandler) {
+      const cu = el("capsuleUnit");
+      if (cu) cu.removeEventListener("transitionend", edgeTransitionEndHandler);
+      edgeTransitionEndHandler = null;
+    }
+  }
+
+  function applyEdgeSlidePhase(phase, dock, durationMs, seq) {
+    const cu = el("capsuleUnit");
+    const ov = el("edgeStripOverlay");
+    if (!cu || !isHudMode) return;
+
+    const prevPhase = edgeAnimPhase;
+    const normDock = (dock === "left" || dock === "right") ? dock : "none";
+    const normPhase = normDock === "none" ? "expanded" : (phase || "expanded");
+    const tuckedCls = normDock === "left" ? "edge-tucked-left" : "edge-tucked-right";
+    const otherTuckedCls = normDock === "left" ? "edge-tucked-right" : "edge-tucked-left";
+    const dur = durationMs > 0 ? clamp(Math.round(durationMs), 80, 400) : 220;
+
+    clearEdgeSlideCallbacks();
+    edgeAnimPhase = normPhase;
+    if (seq) edgeAnimSeq = seq;
+
+    if (normPhase === "hiding") {
+      cu.style.setProperty("--fp-edge-slide-ms", `${dur}ms`);
+      cu.classList.remove("edge-instant", "edge-rest-hidden", otherTuckedCls);
+      void cu.offsetWidth;
+      cu.classList.add("edge-animating", "edge-hiding", tuckedCls);
+      if (ov) {
+        ov.classList.remove("visible");
+        ov.classList.add("fade-in-delayed");
+      }
+      let finished = false;
+      const finishHide = () => {
+        if (finished || edgeAnimPhase !== "hiding") return;
+        finished = true;
+        clearEdgeSlideCallbacks();
+        cu.classList.remove("edge-animating", "edge-hiding");
+        HostWindowBridge.edgeAnimDone(seq, "hidden");
+      };
+      edgeTransitionEndHandler = (ev) => {
+        if (ev && ev.target === cu && ev.propertyName === "transform") finishHide();
+      };
+      cu.addEventListener("transitionend", edgeTransitionEndHandler);
+      edgeSlideFallbackTimer = setTimeout(finishHide, dur + 55);
+      return;
+    }
+
+    if (normPhase === "hidden") {
+      cu.classList.remove("edge-animating", "edge-hiding", otherTuckedCls);
+      cu.classList.add("edge-instant", tuckedCls, "edge-rest-hidden");
+      if (ov) ov.classList.remove("visible", "fade-in-delayed");
+      return;
+    }
+
+    if (normPhase === "prepareExpand") {
+      cu.classList.remove("edge-animating", "edge-hiding", "edge-rest-hidden", otherTuckedCls);
+      cu.classList.add("edge-instant", tuckedCls);
+      if (ov) ov.classList.remove("visible", "fade-in-delayed");
+      const sz = computeIntrinsicHudSize();
+      HostWindowBridge.edgeExpandReady(seq, sz);
+      return;
+    }
+
+    if (normPhase === "expanding") {
+      cu.style.setProperty("--fp-edge-slide-ms", `${dur}ms`);
+      if (ov) ov.classList.remove("visible", "fade-in-delayed");
+
+      let finished = false;
+      const finishExpand = () => {
+        if (finished || edgeAnimPhase !== "expanding") return;
+        finished = true;
+        clearEdgeSlideCallbacks();
+        cu.classList.remove("edge-animating", "edge-hiding", "edge-instant", "edge-tucked-left", "edge-tucked-right", "edge-rest-hidden");
+        cu.style.removeProperty("--fp-edge-slide-ms");
+        edgeAnimPhase = "expanded";
+        lastSentSize.h = 0;
+        selfHealResizeCount = 0;
+        HostWindowBridge.edgeAnimDone(seq, "expanded");
+        scheduleHudResize();
+      };
+
+      const startGlideTransition = (notifyStarted) => {
+        cu.classList.remove("edge-instant", "edge-rest-hidden", "edge-hiding", "edge-tucked-left", "edge-tucked-right");
+        cu.classList.add("edge-animating");
+        edgeTransitionEndHandler = (ev) => {
+          if (ev && ev.target === cu && ev.propertyName === "transform") finishExpand();
+        };
+        cu.addEventListener("transitionend", edgeTransitionEndHandler);
+        edgeSlideFallbackTimer = setTimeout(finishExpand, dur + 65);
+        if (notifyStarted) {
+          edgeExpandNestedRaf = requestAnimationFrame(() => {
+            edgeExpandNestedRaf = 0;
+            if (edgeAnimPhase === "expanding") HostWindowBridge.edgeExpandStarted(seq);
+          });
+        }
+      };
+
+      if (prevPhase === "hiding") {
+        // Mid-hide reversal: reverse GPU transform in-place from current sub-pixel position!
+        startGlideTransition(false);
+        return;
+      }
+
+      cu.classList.remove("edge-animating", "edge-hiding", "edge-rest-hidden", otherTuckedCls);
+      cu.classList.add("edge-instant", tuckedCls);
+      void cu.offsetWidth;
+      edgeExpandStartRaf = requestAnimationFrame(() => {
+        edgeExpandStartRaf = 0;
+        if (edgeAnimPhase !== "expanding") return;
+        startGlideTransition(true);
+      });
+      return;
+    }
+
+    // "expanded" (default / undocked)
+    cu.classList.remove("edge-animating", "edge-hiding", "edge-instant", "edge-tucked-left", "edge-tucked-right", "edge-rest-hidden");
+    cu.style.removeProperty("--fp-edge-slide-ms");
+    if (ov) ov.classList.remove("visible", "fade-in-delayed");
+    lastSentSize.h = 0;
+    selfHealResizeCount = 0;
+    scheduleHudResize();
   }
 
   function computeIntrinsicHudSize() {
@@ -1969,6 +2203,20 @@
       };
     }
 
+    const dropdownEl = el("dropdownShell");
+    if (!dropdownEl || window.getComputedStyle(dropdownEl).display === "none") {
+      return null;
+    }
+
+    // When transitioning from a narrow viewport (e.g. 36px icon mode -> 320px stack),
+    // temporarily stabilize width so scrollHeight is measured at targetW on the very first frame.
+    const curViewportW = typeof window.innerWidth === "number" ? window.innerWidth : 0;
+    const needTempWidth = Boolean(isHudMode && hasWebViewBridge() && curViewportW > 0 && Math.abs(curViewportW - targetW) > 2);
+    const prevInlineW = capsuleEl.style.width;
+    if (needTempWidth) {
+      capsuleEl.style.width = `${targetW}px`;
+    }
+
     const stackScrollEl = el("stackScroll");
     const stackListEl = el("stackList");
     const setDrawerEl = el("settingsDrawer");
@@ -1986,6 +2234,10 @@
     const idleBarH = idleBarVisible ? measureBlockOuterH(idleToggleEl, 28) : 0;
     const isIdleListOpen = idleVisible && idleListEl.classList.contains("open");
     const idleListNaturalH = isIdleListOpen ? measureNaturalScrollBoxH(idleListEl) : 0;
+
+    if (needTempWidth) {
+      capsuleEl.style.width = prevInlineW;
+    }
 
     const naturalTotalH = Math.max(
       HUD_STACK_MIN_H,
@@ -2070,18 +2322,37 @@
     };
   }
 
+  function flushHudResizeNow() {
+    if (!isHudMode || isUserNativeResizing) return;
+    const sz = computeIntrinsicHudSize();
+    if (!sz) return;
+    HostWindowBridge.resize(sz.width, sz.height, hudPrefs.anchorCorner, {
+      lockTop: sz.lockTop,
+      idleOpen: sz.idleOpen,
+      minHeight: sz.minHeight,
+    });
+  }
+
   function scheduleHudResize() {
     if (!isHudMode || isUserNativeResizing) return;
-    if (resizeRafId) cancelAnimationFrame(resizeRafId);
+    if (resizeRafId) {
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = 0;
+    }
+    if (resizeFallbackTimerId) {
+      clearTimeout(resizeFallbackTimerId);
+      resizeFallbackTimerId = 0;
+    }
+    if (document.hidden || edgeHidden) {
+      resizeFallbackTimerId = setTimeout(() => {
+        resizeFallbackTimerId = 0;
+        flushHudResizeNow();
+      }, 16);
+      return;
+    }
     resizeRafId = requestAnimationFrame(() => {
       resizeRafId = 0;
-      if (isUserNativeResizing) return;
-      const sz = computeIntrinsicHudSize();
-      HostWindowBridge.resize(sz.width, sz.height, hudPrefs.anchorCorner, {
-        lockTop: sz.lockTop,
-        idleOpen: sz.idleOpen,
-        minHeight: sz.minHeight,
-      });
+      flushHudResizeNow();
     });
   }
 
@@ -2090,21 +2361,26 @@
     hudPrefs.customHeight = null;
     el("capsuleUnit").classList.remove("manual-height");
     lastSentSize = { w: 0, h: 0, anchor: "", mode: "", idleOpen: false };
+    selfHealResizeCount = 0;
     saveHudPrefs({ customHeight: null }, "reset_auto_height");
     scheduleHudResize();
   }
 
   if (isHudMode) {
     window.addEventListener("resize", () => {
-      if (!isUserNativeResizing && hudPrefs.viewMode === "stack") scheduleHudResize();
+      if (isUserNativeResizing || hudPrefs.viewMode !== "stack") return;
+      if (edgeAnimPhase === "hiding" || edgeAnimPhase === "expanding" || edgeAnimPhase === "prepareExpand") return;
+      scheduleHudResize();
     });
     window.__FP_RECOMPUTE_HUD_SIZE__ = () => {
       const sz = computeIntrinsicHudSize();
-      HostWindowBridge.resize(sz.width, sz.height, hudPrefs.anchorCorner, {
-        lockTop: sz.lockTop,
-        idleOpen: sz.idleOpen,
-        minHeight: sz.minHeight,
-      });
+      if (sz) {
+        HostWindowBridge.resize(sz.width, sz.height, hudPrefs.anchorCorner, {
+          lockTop: sz.lockTop,
+          idleOpen: sz.idleOpen,
+          minHeight: sz.minHeight,
+        });
+      }
       return sz;
     };
   }
@@ -2152,7 +2428,7 @@
     el("settingsDrawer").classList.toggle("open", settingsOpen);
     el("pillSettingsBtn").classList.toggle("active", settingsOpen);
     if (isHudMode) {
-      HostWindowBridge.setEdgeHold(lastAlertCount > 0, settingsOpen);
+      HostWindowBridge.setEdgeHold(lastAlertCount > 0, settingsOpen, getCurrentEdgeVisualState());
     }
     if (lastFullPayload) {
       renderMultiTasks(lastFullPayload, { localOnlyPrefs: true });
@@ -4005,7 +4281,7 @@
         if (nextVm === "stack") stackDomDirty = false;
         saveHudPrefs({ viewMode: nextVm });
       }
-      HostWindowBridge.setEdgeHold(alertCount > 0, settingsOpen);
+      HostWindowBridge.setEdgeHold(alertCount > 0, settingsOpen, getCurrentEdgeVisualState());
     } else {
       embedCollapsed = !shouldBeExpanded;
     }
@@ -4148,7 +4424,7 @@
     if (!isHudMode) {
       return Boolean(hudRuntimeRunning || embedCollapsed);
     }
-    return hudPrefs.viewMode === "pill" || hudPrefs.viewMode === "icon" || edgeHidden;
+    return hudPrefs.viewMode === "pill" || hudPrefs.viewMode === "icon";
   }
 
   function buildEventsUrl() {
@@ -4286,6 +4562,7 @@
         el("dockConnDot").classList.remove("offline");
         el("connDot").title = "实时流运行正常";
         applyEdgeStripVisuals();
+        if (isHudMode) HostWindowBridge.setEdgeHold(lastAlertCount > 0, settingsOpen, getCurrentEdgeVisualState());
         if (!sseSource) {
           sseBackoffMs = SSE_BACKOFF_MIN_MS;
           connectEventStream();
@@ -4323,6 +4600,7 @@
         el("connDot").classList.add("offline");
         el("dockConnDot").classList.add("offline");
         applyEdgeStripVisuals();
+        if (isHudMode) HostWindowBridge.setEdgeHold(lastAlertCount > 0, settingsOpen, getCurrentEdgeVisualState());
       }
       if (err && err.status === 401) {
         if (tryAuthRecoveryReload()) return;
@@ -4520,6 +4798,7 @@
       edgeDockLive = "none";
       edgeHidden = false;
       applyEdgeStripVisuals();
+      applyEdgeSlidePhase("expanded", "none", 0, edgeAnimSeq);
     }
     saveHudPrefs(patch);
   });
