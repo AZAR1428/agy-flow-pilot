@@ -412,24 +412,19 @@
 
   .flash-highlight { animation: fpFlashLocate 0.52s ease-in-out 3 !important; }
 
-  /* ---------- 8-Direction Resize Hit-Test Layer (Edge W/E in Pill, All 8 When Expanded) ---------- */
+  /* ---------- Resize Hit-Test Layer (W/E in Pill; W/E/S/SW/SE When Expanded — Top Edge Reserved for Dragging) ---------- */
   .resize-layer { display: none; pointer-events: none; position: absolute; inset: 0; z-index: 60; }
   body.mode-hud .capsule-unit.visible .resize-layer { display: block; }
-  .capsule-unit:not(.expanded) .resize-edge.edge-n,
   .capsule-unit:not(.expanded) .resize-edge.edge-s,
   .capsule-unit:not(.expanded) .resize-corner { display: none; }
   .capsule-unit:not(.expanded) .resize-edge.edge-w,
   .capsule-unit:not(.expanded) .resize-edge.edge-e { top: 6px; bottom: 6px; width: 6px; }
 
-  .resize-edge, .resize-corner { position: absolute; pointer-events: auto; background: transparent; transition: background-color 0.14s ease; }
-  .resize-edge.edge-n { top: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+  .resize-edge, .resize-corner { position: absolute; pointer-events: auto; background: transparent; }
   .resize-edge.edge-s { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
   .resize-edge.edge-w { left: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
   .resize-edge.edge-e { right: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
-  .resize-edge:hover { background: var(--fp-accent-soft); }
   .resize-corner { width: 10px; height: 10px; z-index: 62; }
-  .resize-corner.corner-nw { top: 0; left: 0; cursor: nwse-resize; }
-  .resize-corner.corner-ne { top: 0; right: 0; cursor: nesw-resize; }
   .resize-corner.corner-sw { bottom: 0; left: 0; cursor: nesw-resize; }
   .resize-corner.corner-se { bottom: 0; right: 0; cursor: nwse-resize; }
   .resize-corner.corner-se::after {
@@ -907,12 +902,9 @@
     <!-- 1. Unified Capsule Unit: Single Outer Shell + Seamless Top Bar & Dropdown -->
     <div id="capsuleUnit" class="capsule-unit">
       <div id="resizeLayer" class="resize-layer" data-no-drag="1" aria-hidden="true">
-        <div class="resize-edge edge-n" data-resize-edge="n"></div>
         <div class="resize-edge edge-s" data-resize-edge="s"></div>
         <div class="resize-edge edge-e" data-resize-edge="e"></div>
         <div class="resize-edge edge-w" data-resize-edge="w"></div>
-        <div class="resize-corner corner-nw" data-resize-edge="nw"></div>
-        <div class="resize-corner corner-ne" data-resize-edge="ne"></div>
         <div class="resize-corner corner-sw" data-resize-edge="sw"></div>
         <div class="resize-corner corner-se" data-resize-edge="se"></div>
       </div>
@@ -2131,7 +2123,7 @@
   let lastResizeEdgeDownName = "";
   el("resizeLayer").querySelectorAll("[data-resize-edge]").forEach((handleEl) => {
     const edge = handleEl.getAttribute("data-resize-edge") || "";
-    const isVerticalResetEdge = ["n", "s", "se", "sw"].includes(edge);
+    const isVerticalResetEdge = ["s", "se", "sw"].includes(edge);
     handleEl.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
