@@ -1486,15 +1486,7 @@ namespace AgyFlowPilot
             NativeMethods.RECT work = NativeMethods.GetWorkAreaForWindow(this.Handle);
             if (work.Width > 0 && newW > work.Width) newW = work.Width;
 
-            int newX;
-            if (_edgeDock == "left") newX = work.Left;
-            else if (_edgeDock == "right") newX = work.Right - newW;
-            else newX = (_anchorCorner == "top-right") ? (oldRect.Right - newW) : oldRect.Left;
-            if (work.Width > 0)
-            {
-                if (newX + newW > work.Right) newX = work.Right - newW;
-                if (newX < work.Left) newX = work.Left;
-            }
+            int newX = ComputeHorizontalResizeLeft(oldRect, newW, _edgeDock, work);
 
             int minPhysH = Math.Max(24, (int)Math.Round(minCssH * scale));
             int newY;
@@ -1526,6 +1518,28 @@ namespace AgyFlowPilot
             }
             SyncControllerBounds(newW, newH);
             EmitWorkAreaIfChanged(false);
+        }
+
+        internal static int ComputeHorizontalResizeLeft(
+            NativeMethods.RECT oldRect,
+            int newW,
+            string edgeDock,
+            NativeMethods.RECT work)
+        {
+            int newX;
+            if (string.Equals(edgeDock, "left", StringComparison.OrdinalIgnoreCase))
+                newX = work.Left;
+            else if (string.Equals(edgeDock, "right", StringComparison.OrdinalIgnoreCase))
+                newX = work.Right - newW;
+            else
+                newX = oldRect.Left;
+
+            if (work.Width > 0)
+            {
+                if (newX + newW > work.Right) newX = work.Right - newW;
+                if (newX < work.Left) newX = work.Left;
+            }
+            return newX;
         }
 
         internal static int ComputeAvailBelowCssPx(int currentTopPhys, NativeMethods.RECT work, double scale)
@@ -4148,7 +4162,18 @@ namespace AgyFlowPilot
                 out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out iused);
             if (iw != 36 || ih != 36 || ianchor != "top-right") return false;
 
-            // 5. Config preload parses edgeAutoHide & edgeDock
+            // 5. Horizontal resize converges toward top-left when free-floating (even on right half of screen),
+            //    keeping right-edge alignment only when explicitly docked to the right outer edge.
+            NativeMethods.RECT rightHalfExpanded = new NativeMethods.RECT { Left = 1400, Top = 40, Right = 1788, Bottom = 260 };
+            if (HudForm.ComputeHorizontalResizeLeft(rightHalfExpanded, 36, "none", monRight.WorkRect) != 1400) return false;
+            NativeMethods.RECT rightHalfIcon = new NativeMethods.RECT { Left = 1400, Top = 40, Right = 1436, Bottom = 76 };
+            if (HudForm.ComputeHorizontalResizeLeft(rightHalfIcon, 388, "none", monRight.WorkRect) != 1400) return false;
+            NativeMethods.RECT nearRightIcon = new NativeMethods.RECT { Left = 1860, Top = 40, Right = 1896, Bottom = 76 };
+            if (HudForm.ComputeHorizontalResizeLeft(nearRightIcon, 388, "none", monRight.WorkRect) != 1532) return false;
+            if (HudForm.ComputeHorizontalResizeLeft(rightHalfExpanded, 36, "right", monRight.WorkRect) != 1884) return false;
+            if (HudForm.ComputeHorizontalResizeLeft(rightHalfExpanded, 36, "left", monRight.WorkRect) != 0) return false;
+
+            // 6. Config preload parses edgeAutoHide & edgeDock
             HostOptions cfgOpts = new HostOptions();
             ApplyHudConfigFromJson(cfgOpts, "{\"hud\":{\"viewMode\":\"icon\",\"edgeAutoHide\":true,\"edgeDock\":\"right\"}}");
             if (cfgOpts.ViewMode != "icon" || !cfgOpts.EdgeAutoHide || cfgOpts.EdgeDock != "right") return false;
