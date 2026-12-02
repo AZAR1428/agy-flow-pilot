@@ -85,6 +85,7 @@ _UUID_LIKE_RE = re.compile(r"[0-9a-fA-F-]{32,40}")
 _ATTEMPT_RE = re.compile(r"attempt\s+(\d+)", re.IGNORECASE)
 _LOCALHOST_RE = re.compile(r"(?i)^localhost(?=:|$)")
 _DAEMON_JSON_RE = re.compile(r'"[Ii]sDaemon"\s*:\s*true\b')
+_DURATION_SEC_RE = re.compile(r'"[Dd]urationSeconds"\s*:\s*(\d+(?:\.\d+)?)')
 _CLAUDE_VER_RE = re.compile(r"\b(?:sonnet|opus)[-_ ]+(\d+(?:[.-]\d+)?)\b", re.IGNORECASE)
 _GEMINI_FLASH_VER_RE = re.compile(r"\b(\d+(?:[.-]\d+)?)[-_ ]*flash\b", re.IGNORECASE)
 _TOKEN_SPEC_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([km])?$", re.IGNORECASE)
@@ -100,6 +101,22 @@ def _is_daemon_step_dict(st: dict[str, Any], tc: dict[str, Any]) -> bool:
         if isinstance(raw, str) and _DAEMON_JSON_RE.search(raw):
             return True
     return False
+
+
+def _extract_schedule_duration_sec(st: dict[str, Any], tc: dict[str, Any]) -> float:
+    raw_d = st.get("durationSec")
+    if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool) and float(raw_d) > 0.0:
+        return float(raw_d)
+    for key in ("argumentsJson", "arguments"):
+        raw = tc.get(key)
+        if isinstance(raw, str) and (m := _DURATION_SEC_RE.search(raw)):
+            try:
+                val = float(m.group(1))
+                if val > 0.0:
+                    return val
+            except ValueError:
+                pass
+    return 0.0
 
 
 def _stat_mtime_ns(path_str: str) -> int:
@@ -2264,7 +2281,7 @@ class FlowPilotEngine:
                     sub_rt_ex = self._runtimes.get(scid)
                     sub_live_run = self._is_subagent_live_running_locked(sub_rt_ex, s_sum, s_stat)
                     sub_bg_ex = (
-                        self._find_active_bg_script_locked(sub_rt_ex)
+                        self._find_active_bg_script_locked(sub_rt_ex, include_schedule=(kind != "swarm_monitor"))
                         if sub_rt_ex is not None
                         else None
                     )
@@ -2693,7 +2710,11 @@ class FlowPilotEngine:
                 )
                 sub_fg_idx = int(sub_fg["idx"]) if isinstance(sub_fg, dict) else -1
                 sub_bg = (
-                    self._find_active_bg_script_locked(sub_rt, exclude_step_idx=sub_fg_idx)
+                    self._find_active_bg_script_locked(
+                        sub_rt,
+                        exclude_step_idx=sub_fg_idx,
+                        include_schedule=(agent_kind != "swarm_monitor"),
+                    )
                     if sub_rt is not None
                     else None
                 )
@@ -3195,6 +3216,8 @@ class FlowPilotEngine:
                         s_slim["metadata"]["toolCall"] = {"name": tc["name"]}
                     if _is_daemon_step_dict(st, tc):
                         s_slim["isDaemon"] = True
+                    if (sched_dur := _extract_schedule_duration_sec(st, tc)) > 0.0:
+                        s_slim["durationSec"] = round(sched_dur, 1)
                     if isinstance(td_st := st.get("taskDetails"), dict) and td_st.get("logUri"):
                         s_slim["taskDetails"] = {"logUri": td_st["logUri"]}
                     if isinstance(st.get("runWorkflow"), dict):
@@ -3816,6 +3839,7 @@ class FlowPilotEngine:
                             elif stype == "CORTEX_STEP_TYPE_WAIT":
                                 tool_name = "wait"
                         is_daemon_step = bool(st.get("isDaemon")) or _is_daemon_step_dict(st, tc)
+                        sched_dur_sec = _extract_schedule_duration_sec(st, tc)
 
                         if stype == "CORTEX_STEP_TYPE_USER_INPUT":
                             if sstatus not in ("CORTEX_STEP_STATUS_PENDING", "CORTEX_STEP_STATUS_QUEUED", "CORTEX_STEP_STATUS_WAITING"):
@@ -3860,6 +3884,7 @@ class FlowPilotEngine:
                         rt.steps_by_idx[idx] = {
                             "idx": idx, "type": stype, "status": short_st, "toolName": tool_name,
                             "isDaemon": is_daemon_step,
+                            "durationSec": round(sched_dur_sec, 1) if sched_dur_sec > 0.0 else 0.0,
                             "createdAt": created_ts, "startedAt": eff_started_ts, "completedAt": completed_ts,
                             "viewableAt": viewable_ts,
                             "runningSince": running_since,
@@ -5108,6 +5133,7 @@ class FlowPilotEngine:
                 m_info = _parse_step_metadata_blob(r_meta)
                 tool_name = str(m_info.get("toolName") or "").strip()
                 log_uri = ""
+                duration_sec = 0.0
                 if tool_name == "run_workflow":
                     kind = "workflow"
                 elif tool_name == "run_command":
@@ -5121,6 +5147,21 @@ class FlowPilotEngine:
                             log_uri = s_val.strip()
                             break
                     kind = "command"
+                elif tool_name == "schedule":
+                    raw_blob = (r_payload or b"") + b"\x00" + (r_meta or b"")
+                    strs = _extract_proto_strings(r_payload or b"") + _extract_proto_strings(r_meta or b"")
+                    if any(_DAEMON_JSON_RE.search(s) for s in strs) or b'"is_daemon":true' in raw_blob.lower().replace(b" ", b""):
+                        continue
+                    for s_val in strs:
+                        if m_dur := _DURATION_SEC_RE.search(s_val):
+                            try:
+                                val = float(m_dur.group(1))
+                                if val > 0.0:
+                                    duration_sec = val
+                                    break
+                            except ValueError:
+                                pass
+                    kind = "schedule"
                 else:
                     continue
                 started_at = float(m_info.get("startedAt") or m_info.get("createdAt") or 0.0)
@@ -5134,7 +5175,15 @@ class FlowPilotEngine:
                         continue
                 elif not is_conv_live_active:
                     if idx_int not in bg_indices_snap:
-                        if started_at <= 0.0 or not self._is_step_log_recently_modified_cached(cid, idx_int, log_uri, now, fresh_sec=120.0):
+                        if kind == "schedule":
+                            if started_at <= 0.0:
+                                continue
+                            if duration_sec > 0.0:
+                                if now > (started_at + duration_sec + 45.0):
+                                    continue
+                            elif (now - started_at) > 3600.0:
+                                continue
+                        elif started_at <= 0.0 or not self._is_step_log_recently_modified_cached(cid, idx_int, log_uri, now, fresh_sec=120.0):
                             continue
                 found = {
                     "kind": kind,
@@ -5143,6 +5192,8 @@ class FlowPilotEngine:
                     "startedAt": round(started_at, 3) if started_at > 0 else 0.0,
                     "logUri": log_uri,
                 }
+                if duration_sec > 0.0:
+                    found["durationSec"] = round(duration_sec, 1)
                 break
         except Exception:
             return
@@ -5160,7 +5211,7 @@ class FlowPilotEngine:
                 rt.db_bg_script = found
                 if found is None and not rt.stream_connected:
                     for st in rt.steps_by_idx.values():
-                        if st.get("status") == "RUNNING" and st.get("toolName") in ("run_workflow", "run_command"):
+                        if st.get("status") == "RUNNING" and st.get("toolName") in ("run_workflow", "run_command", "schedule"):
                             st["status"] = "DONE"
                 self._bump_rev_locked()
 
@@ -5451,7 +5502,11 @@ class FlowPilotEngine:
         return False
 
     @staticmethod
-    def _find_active_bg_script_locked(rt: ConversationRuntime, exclude_step_idx: int = -1) -> Optional[dict[str, Any]]:
+    def _find_active_bg_script_locked(
+        rt: ConversationRuntime,
+        exclude_step_idx: int = -1,
+        include_schedule: bool = True,
+    ) -> Optional[dict[str, Any]]:
         for st in sorted(rt.steps_by_idx.values(), key=lambda item: int(item.get("idx") or 0), reverse=True):
             if st.get("status") != "RUNNING":
                 continue
@@ -5466,17 +5521,26 @@ class FlowPilotEngine:
             elif (tool_name == "run_command" or stype == "CORTEX_STEP_TYPE_RUN_COMMAND") and not st.get("isDaemon"):
                 kind = "command"
                 resolved_tool = tool_name or "run_command"
+            elif include_schedule and tool_name == "schedule" and not st.get("isDaemon"):
+                kind = "schedule"
+                resolved_tool = "schedule"
             else:
                 continue
             started_at = float(st.get("startedAt") or st.get("createdAt") or 0.0)
-            return {
+            dur_sec = float(st.get("durationSec") or 0.0)
+            out: dict[str, Any] = {
                 "kind": kind,
                 "toolName": resolved_tool,
                 "stepIndex": st_idx,
                 "startedAt": round(started_at, 3) if started_at > 0 else 0.0,
                 "logUri": str(st.get("logUri") or ""),
             }
+            if dur_sec > 0.0:
+                out["durationSec"] = round(dur_sec, 1)
+            return out
         if isinstance(rt.db_bg_script, dict):
+            if not include_schedule and str(rt.db_bg_script.get("kind") or "") == "schedule":
+                return None
             bg_idx = int(rt.db_bg_script.get("stepIndex", -1))
             if exclude_step_idx >= 0 and bg_idx == exclude_step_idx:
                 return None
@@ -5489,13 +5553,17 @@ class FlowPilotEngine:
                     rt.db_bg_script = None
                     return None
             db_started = float(rt.db_bg_script.get("startedAt") or 0.0)
-            return {
+            db_dur = float(rt.db_bg_script.get("durationSec") or 0.0)
+            out_db: dict[str, Any] = {
                 "kind": str(rt.db_bg_script.get("kind") or "command"),
                 "toolName": str(rt.db_bg_script.get("toolName") or ""),
                 "stepIndex": bg_idx,
                 "startedAt": round(db_started, 3) if db_started > 0 else 0.0,
                 "logUri": str(rt.db_bg_script.get("logUri") or ""),
             }
+            if db_dur > 0.0:
+                out_db["durationSec"] = round(db_dur, 1)
+            return out_db
         return None
 
     @staticmethod
@@ -6260,7 +6328,10 @@ class FlowPilotEngine:
                     hb["stateLabel"] = f"蜂群协作中 ({running_sub_cnt} 运行)" if swarm_sum.get("isSwarm") else f"等待子代理 ({running_sub_cnt} 运行)"
                 elif not hb["isRunning"] and bg_script is not None and not hb.get("retryAlert") and not hb.get("isStalled"):
                     hb["state"] = "running_bg_script"
-                    hb["stateLabel"] = "工作流运行中" if bg_script["kind"] == "workflow" else "后台脚本运行中"
+                    hb["stateLabel"] = (
+                        "工作流运行中" if bg_script["kind"] == "workflow"
+                        else ("定时等待中" if bg_script["kind"] == "schedule" else "后台脚本运行中")
+                    )
 
                 root_live_now = self._is_root_live_active_locked(rt, s, root_short_stat)
                 effective_status = "RUNNING" if (hb["isRunning"] or running_sub_cnt > 0 or bg_script is not None or root_live_now) else (

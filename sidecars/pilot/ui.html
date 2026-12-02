@@ -6,7 +6,7 @@
   <link rel="icon" href="data:," />
   <title>Flow Pilot · 实时监控</title>
   <style>
-  /* Flow Pilot v3.10.0 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
+  /* Flow Pilot v3.10.1 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
   :root,
   html[data-theme="light"] {
     color-scheme: light;
@@ -2697,6 +2697,7 @@
               stepIndex: sBgIdx !== null ? Math.round(sBgIdx) : null,
               startedAt: num(sRawBg.startedAt, 0),
               elapsedSec: num(sRawBg.elapsedSec, 0),
+              durationSec: num(sRawBg.durationSec, 0),
               logUri: String(sRawBg.logUri || ""),
               isStalled: Boolean(sRawBg.isStalled),
             }
@@ -2763,6 +2764,7 @@
           stepIndex: rawBgStepIdx !== null ? Math.round(rawBgStepIdx) : null,
           startedAt: num(rawBg.startedAt, 0),
           elapsedSec: num(rawBg.elapsedSec, 0),
+          durationSec: num(rawBg.durationSec, 0),
           logUri: String(rawBg.logUri || ""),
           isStalled: Boolean(rawBg.isStalled),
         }
@@ -2923,8 +2925,17 @@
     const bgScript = task.hb && task.hb.bgScript;
     if (hbState === "running_bg_script" && bgScript) {
       node.classList.add("waiting-sub");
-      const bgPrefix = bgScript.kind === "workflow" ? "⚙ 工作流" : "⚙ 后台脚本";
       const bgElapsed = bgScript.startedAt > 0 ? Math.max(0, (Date.now() / 1000) - bgScript.startedAt) : bgScript.elapsedSec;
+      if (bgScript.kind === "schedule") {
+        if (bgScript.durationSec > 0) {
+          const rem = Math.max(0, Math.ceil(bgScript.durationSec - bgElapsed));
+          setTextIfChanged(node, rem > 0 ? `⏱ 定时等待 ${fmtElapsed(rem)} ▾` : "⏱ 即将触发 ▾");
+        } else {
+          setTextIfChanged(node, bgElapsed >= 1 ? `⏱ 定时等待 ${fmtElapsed(bgElapsed)} ▾` : "⏱ 定时等待 ▾");
+        }
+        return;
+      }
+      const bgPrefix = bgScript.kind === "workflow" ? "⚙ 工作流" : "⚙ 后台脚本";
       setTextIfChanged(node, bgElapsed >= 1 ? `${bgPrefix} ${fmtElapsed(bgElapsed)} ▾` : `${bgPrefix} ▾`);
       return;
     }
@@ -3036,12 +3047,25 @@
       const ts = t.tokenSpeed;
       const hbState = String((t.hb && t.hb.state) || "").toLowerCase();
       const bgScript = t.hb && t.hb.bgScript;
-      const bgPrefix = bgScript ? (bgScript.kind === "workflow" ? "⚙ 工作流" : "⚙ 后台脚本") : "";
+      const bgPrefix = bgScript ? (bgScript.kind === "workflow" ? "⚙ 工作流" : (bgScript.kind === "schedule" ? "⏱ 定时等待" : "⚙ 后台脚本")) : "";
       const bgStartedSec = bgScript
         ? (bgScript.startedAt > 0 ? Math.max(0, (Date.now() / 1000) - bgScript.startedAt) : bgScript.elapsedSec)
         : 0;
       const bgStepIdxStr = bgScript && Number.isFinite(bgScript.stepIndex) ? `步骤 ${bgScript.stepIndex}` : "步骤 --";
       if (bgScript && hbState === "running_bg_script" && !ts.active && t.swarmSummary.runningCount <= 0) {
+        if (bgScript.kind === "schedule") {
+          const hasDur = bgScript.durationSec > 0;
+          const remSec = hasDur ? Math.max(0, Math.ceil(bgScript.durationSec - bgStartedSec)) : 0;
+          const rightStat = hasDur
+            ? `剩余：<strong>${remSec > 0 ? fmtElapsed(remSec) : "即将触发"}</strong>`
+            : `已等待：<strong>${fmtElapsed(bgStartedSec)}</strong>`;
+          const durNote = hasDur ? ` · 定时 ${fmtElapsed(bgScript.durationSec)} / 已等 ${fmtElapsed(bgStartedSec)}` : "";
+          return (
+            `<div class="drawer-head"><span class="drawer-line">状态：<strong>⏱ 定时等待中</strong></span><span class="drawer-line">${rightStat}</span></div>` +
+            `<div class="drawer-line">工具：<strong>${esc(bgScript.toolName || "schedule")}</strong>（${bgStepIdxStr}${durNote}）</div>` +
+            `<div class="drawer-line">主回复已暂停，定时触发后将自动唤醒继续执行</div>`
+          );
+        }
         return (
           `<div class="drawer-head"><span class="drawer-line">状态：<strong>${bgPrefix}运行中</strong></span><span class="drawer-line">已运行：<strong>${fmtElapsed(bgStartedSec)}</strong></span></div>` +
           `<div class="drawer-line">工具：<strong>${esc(bgScript.toolName || "--")}</strong>（${bgStepIdxStr}）</div>` +
@@ -3374,13 +3398,29 @@
     } else if (!t.tokenSpeed.active && t.swarmSummary.runningCount <= 0 && hbState === "running_bg_script" && t.hb && t.hb.bgScript) {
       const bg = t.hb.bgScript;
       const bgBaseSec = bg.startedAt > 0 ? Math.max(0, (Date.now() / 1000) - bg.startedAt) : bg.elapsedSec;
-      const bgPrefix = bg.kind === "workflow" ? "⚙ 工作流" : "⚙ 后台脚本";
-      timerRegistry.set(speedTimerKey, {
-        el: speedBadge,
-        baseSec: bgBaseSec,
-        syncedAtMs: performance.now(),
-        format: (sec) => (sec >= 1 ? `${bgPrefix} ${fmtElapsed(sec)} ▾` : `${bgPrefix} ▾`),
-      });
+      if (bg.kind === "schedule") {
+        const bgDur = num(bg.durationSec, 0);
+        timerRegistry.set(speedTimerKey, {
+          el: speedBadge,
+          baseSec: bgBaseSec,
+          syncedAtMs: performance.now(),
+          format: (sec) => {
+            if (bgDur > 0) {
+              const rem = Math.max(0, Math.ceil(bgDur - sec));
+              return rem > 0 ? `⏱ 定时等待 ${fmtElapsed(rem)} ▾` : "⏱ 即将触发 ▾";
+            }
+            return sec >= 1 ? `⏱ 定时等待 ${fmtElapsed(sec)} ▾` : "⏱ 定时等待 ▾";
+          },
+        });
+      } else {
+        const bgPrefix = bg.kind === "workflow" ? "⚙ 工作流" : "⚙ 后台脚本";
+        timerRegistry.set(speedTimerKey, {
+          el: speedBadge,
+          baseSec: bgBaseSec,
+          syncedAtMs: performance.now(),
+          format: (sec) => (sec >= 1 ? `${bgPrefix} ${fmtElapsed(sec)} ▾` : `${bgPrefix} ▾`),
+        });
+      }
     } else {
       timerRegistry.delete(speedTimerKey);
     }
