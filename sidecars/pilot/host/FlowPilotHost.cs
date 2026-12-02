@@ -782,6 +782,7 @@ namespace AgyFlowPilot
         private string _edgeDock;
         private bool _edgeHidden;
         private bool _edgeAlertHold;
+        private DateTime _edgeAlertPeekUntilUtc = DateTime.MinValue;
         private bool _edgeInteractionHold;
         private string _edgeVisualState = "idle";
         private bool _webNavigationDone;
@@ -3129,8 +3130,13 @@ namespace AgyFlowPilot
 
         private void ApplyEdgeHoldState(bool hasAlert, bool holdOpen, string visualState)
         {
+            bool alertRising = hasAlert && !_edgeAlertHold;
             _edgeAlertHold = hasAlert;
             _edgeInteractionHold = holdOpen;
+            if (!hasAlert)
+            {
+                _edgeAlertPeekUntilUtc = DateTime.MinValue;
+            }
             if (!string.IsNullOrEmpty(visualState))
             {
                 string nextVis = NormalizeEdgeVisualState(visualState);
@@ -3147,11 +3153,16 @@ namespace AgyFlowPilot
                     }
                 }
             }
-            if (hasAlert && (_edgeHidden || (_edgeAnimActive && _edgeAnimHiding)) && _edgeDock != "none")
+            if (alertRising && _edgeDock != "none")
             {
-                SetEdgeHidden(false, true, "alert_expand");
+                _edgeAlertPeekUntilUtc = DateTime.UtcNow.AddSeconds(3);
+                _edgeHoverOutsideSinceUtc = null;
+                if (_edgeHidden || (_edgeAnimActive && _edgeAnimHiding))
+                {
+                    SetEdgeHidden(false, true, "alert_expand");
+                }
             }
-            if (hasAlert || holdOpen)
+            if (holdOpen)
             {
                 _edgeHoverOutsideSinceUtc = null;
             }
@@ -3211,22 +3222,24 @@ namespace AgyFlowPilot
             NativeMethods.POINT pt;
             if (!NativeMethods.GetCursorPos(out pt)) return;
 
+            DateTime now = DateTime.UtcNow;
+            bool inAlertPeek = now < _edgeAlertPeekUntilUtc;
+
             if (_edgeAnimActive && _edgeAnimHiding)
             {
                 NativeMethods.RECT animWinRect = GetCurrentWindowRectSafe();
                 bool backInside = (pt.X >= animWinRect.Left - 4 && pt.X <= animWinRect.Right + 4
                     && pt.Y >= animWinRect.Top - 4 && pt.Y <= animWinRect.Bottom + 4);
-                if (backInside || _edgeAlertHold || _edgeInteractionHold)
+                if (backInside || inAlertPeek || _edgeInteractionHold)
                 {
                     SetEdgeHidden(false, true, "hover_reverse");
                 }
                 return;
             }
 
-            DateTime now = DateTime.UtcNow;
             if (_edgeHidden)
             {
-                if (_edgeAlertHold)
+                if (inAlertPeek)
                 {
                     SetEdgeHidden(false, true, "alert_expand");
                     return;
@@ -3258,7 +3271,7 @@ namespace AgyFlowPilot
             }
             else
             {
-                if (!_webNavigationDone || _edgeAlertHold || _edgeInteractionHold)
+                if (!_webNavigationDone || inAlertPeek || _edgeInteractionHold)
                 {
                     _edgeHoverOutsideSinceUtc = null;
                     return;

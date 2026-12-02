@@ -1720,15 +1720,37 @@ class FlowPilotEngine:
         return ""
 
     @classmethod
-    def _is_subagent_abnormal(cls, summary: dict[str, Any], s_status: str, term_reason: str, now: float) -> bool:
-        if s_status in ("ERROR", "FAILED", "ABORTED"):
-            return True
-        if not term_reason or any(ok_kw in term_reason for ok_kw in cls._NORMAL_TERM_KEYWORDS):
-            return False
-        if any(kw in term_reason for kw in ("ERROR", "DEADLINE", "QUOTA", "EXCEEDED", "INTERRUPTED", "PANIC")):
-            mod_ts = parse_iso_ts(str(summary.get("lastModifiedTime") or ""))
-            return mod_ts <= 0 or (now - mod_ts) < 7200
-        return False
+    def _is_subagent_abnormal(
+        cls,
+        summary: dict[str, Any],
+        s_status: str,
+        term_reason: str,
+        now: float,
+        root_is_running: bool = False,
+        root_status: str = "",
+        root_last_mod: float = 0.0,
+        root_last_user_input: float = 0.0,
+    ) -> bool:
+        is_err = s_status in ("ERROR", "FAILED", "ABORTED")
+        if not is_err:
+            if not term_reason or any(ok_kw in term_reason for ok_kw in cls._NORMAL_TERM_KEYWORDS):
+                return False
+            if not any(kw in term_reason for kw in ("ERROR", "DEADLINE", "QUOTA", "EXCEEDED", "INTERRUPTED", "PANIC")):
+                return False
+        mod_ts = parse_iso_ts(str(summary.get("lastModifiedTime") or summary.get("createdTime") or ""))
+        if mod_ts > 0.0:
+            if (now - mod_ts) >= 1800.0:
+                return False
+            if root_last_user_input > 0.0 and root_last_user_input > mod_ts + 2.0:
+                return False
+            if (
+                not root_is_running
+                and root_status not in ("ERROR", "FAILED", "ABORTED")
+                and root_last_mod > 0.0
+                and root_last_mod > mod_ts + 5.0
+            ):
+                return False
+        return True
 
     @staticmethod
     def _summary_sort_ts(summary: dict[str, Any]) -> float:
@@ -2225,6 +2247,8 @@ class FlowPilotEngine:
             for idx_pos, (sort_ts, cid, summary) in enumerate(root_items):
                 raw_status = str(summary.get("status") or "CASCADE_RUN_STATUS_IDLE")
                 root_short_stat = short_run_status(raw_status)
+                root_mod_ts = parse_iso_ts(str(summary.get("lastModifiedTime") or ""))
+                root_user_ts = parse_iso_ts(str(summary.get("lastUserInputTime") or ""))
                 rt_existing = self._runtimes.get(cid)
                 root_running = self._is_root_live_active_locked(rt_existing, summary, root_short_stat)
                 running_sub_cids: list[tuple[float, str]] = []
@@ -2246,7 +2270,16 @@ class FlowPilotEngine:
                     )
                     if sub_live_run or sub_bg_ex is not None:
                         running_sub_cids.append((s_mod, scid))
-                    elif self._is_subagent_abnormal(s_sum, s_stat, term, now):
+                    elif self._is_subagent_abnormal(
+                        s_sum,
+                        s_stat,
+                        term,
+                        now,
+                        root_is_running=root_running,
+                        root_status=root_short_stat,
+                        root_last_mod=root_mod_ts,
+                        root_last_user_input=root_user_ts,
+                    ):
                         has_sub_error = True
                     elif kind != "swarm_monitor" and s_mod > 0.0 and (now - s_mod) <= self.WARM_SUB_WINDOW_SEC:
                         # Keep streams warm for swarm_workers, already-connected subagents, or depth-1 orchestrators;
@@ -2628,6 +2661,7 @@ class FlowPilotEngine:
     def _build_task_subagents_and_swarm(
         self, root_cid: str, child_entries: list[tuple[str, dict[str, Any]]], root_is_running: bool,
         root_last_mod: float, now_eval: float, ensure_streams: bool = False, stall_sec: int = 90,
+        root_status: str = "", root_last_user_input: float = 0.0,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         empty_swarm = {
             "isSwarm": False, "totalCount": 0, "totalChildren": 0, "runningCount": 0,
@@ -2664,7 +2698,16 @@ class FlowPilotEngine:
                     else None
                 )
                 is_running = bool(loop_running or sub_bg is not None)
-                is_abnormal = False if is_running else self._is_subagent_abnormal(summary, s_status, term_reason, now_eval)
+                is_abnormal = False if is_running else self._is_subagent_abnormal(
+                    summary,
+                    s_status,
+                    term_reason,
+                    now_eval,
+                    root_is_running=root_is_running,
+                    root_status=root_status,
+                    root_last_mod=root_last_mod,
+                    root_last_user_input=root_last_user_input,
+                )
 
                 if agent_kind == "swarm_monitor":
                     if is_running or self._has_active_schedule_timer_locked(sub_rt):
@@ -6155,6 +6198,7 @@ class FlowPilotEngine:
             root_raw_stat = str(s.get("status") or "CASCADE_RUN_STATUS_IDLE")
             root_short_stat = short_run_status(root_raw_stat)
             root_mod = parse_iso_ts(str(s.get("lastModifiedTime") or ""))
+            root_user_input_ts = parse_iso_ts(str(s.get("lastUserInputTime") or ""))
             with self._lock:
                 rt_pre = self._runtimes.get(cid)
                 comp_run = bool(rt_pre and rt_pre.composite_running)
@@ -6163,7 +6207,7 @@ class FlowPilotEngine:
             subs, swarm_sum = self._build_task_subagents_and_swarm(
                 root_cid=cid, child_entries=children_by_root.get(cid, []), root_is_running=root_live_active,
                 root_last_mod=root_mod, now_eval=now, ensure_streams=(root_live_active or comp_run or cid in pinned_set),
-                stall_sec=stall_sec,
+                stall_sec=stall_sec, root_status=root_short_stat, root_last_user_input=root_user_input_ts,
             )
 
             rt = self._get_or_create_runtime(cid)
