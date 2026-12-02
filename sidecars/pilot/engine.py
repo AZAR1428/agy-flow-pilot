@@ -65,7 +65,8 @@ SPEED_PHASE_LABELS: dict[str, str] = {
 }
 
 DEFAULT_HUD_CONFIG: dict[str, Any] = {
-    "enabled": False, "viewMode": "pill", "alwaysOnTop": True,
+    "enabled": False, "viewMode": "icon", "alwaysOnTop": True,
+    "idleAutoIcon": True, "edgeAutoHide": True, "edgeDock": "none",
     "opacity": 0.96, "theme": "light", "width": 388, "customHeight": None,
     "x": None, "y": None, "physX": None, "physY": None, "anchorCorner": "top-right", "pinnedIds": [],
 }
@@ -324,12 +325,18 @@ def _sanitize_hud_config(raw: Any, base: Optional[dict[str, Any]] = None) -> dic
         out["pinnedIds"] = list(base.get("pinnedIds") or [])
     out["theme"] = "light"
     if isinstance(raw, dict):
-        for bk in ("enabled", "alwaysOnTop"):
+        for bk in ("enabled", "alwaysOnTop", "idleAutoIcon", "edgeAutoHide"):
             if raw.get(bk) is not None:
                 out[bk] = bool(raw[bk])
-        vm = raw.get("viewMode")
-        if isinstance(vm, str) and vm.strip().lower() in ("pill", "stack"):
-            out["viewMode"] = vm.strip().lower()
+        if "viewMode" in raw:
+            vm = raw.get("viewMode")
+            if isinstance(vm, str) and vm.strip().lower() in ("icon", "pill", "stack"):
+                out["viewMode"] = vm.strip().lower()
+            else:
+                out["viewMode"] = ""
+        ed = raw.get("edgeDock")
+        if isinstance(ed, str) and ed.strip().lower() in ("none", "left", "right"):
+            out["edgeDock"] = ed.strip().lower()
         op = _finite_float(raw.get("opacity"))
         if op is not None:
             if op > 1.05:
@@ -375,8 +382,14 @@ def _sanitize_hud_config(raw: Any, base: Optional[dict[str, Any]] = None) -> dic
                         break
             out["pinnedIds"] = cleaned_p
 
-    if out.get("viewMode") not in ("pill", "stack"):
-        out["viewMode"] = "pill"
+    if out.get("viewMode") not in ("icon", "pill", "stack"):
+        out["viewMode"] = "icon" if bool(out.get("idleAutoIcon", True)) else "pill"
+    out["idleAutoIcon"] = bool(out.get("idleAutoIcon", True))
+    out["edgeAutoHide"] = bool(out.get("edgeAutoHide", True))
+    if out.get("edgeDock") not in ("none", "left", "right"):
+        out["edgeDock"] = "none"
+    if not out["edgeAutoHide"]:
+        out["edgeDock"] = "none"
     op0 = _finite_float(out.get("opacity"))
     out["opacity"] = round(max(0.50, min(1.0, op0 / 100.0 if (op0 is not None and op0 > 1.05) else (op0 if op0 is not None else 0.96))), 2)
     wf0 = _finite_float(out.get("width"))

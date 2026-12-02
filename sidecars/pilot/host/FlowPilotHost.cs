@@ -14,8 +14,8 @@ using Microsoft.Web.WebView2.Core;
 
 [assembly: AssemblyTitle("FlowPilotHost")]
 [assembly: AssemblyProduct("Flow Pilot")]
-[assembly: AssemblyVersion("3.9.1.0")]
-[assembly: AssemblyFileVersion("3.9.1.0")]
+[assembly: AssemblyVersion("3.10.0.0")]
+[assembly: AssemblyFileVersion("3.10.0.0")]
 
 namespace AgyFlowPilot
 {
@@ -416,6 +416,8 @@ namespace AgyFlowPilot
         public string PluginDataDir;
         public string ViewMode = "pill";
         public bool AlwaysOnTop = true;
+        public bool EdgeAutoHide = true;
+        public string EdgeDock = "none";
         public string AnchorCorner = "top-right";
         public int? SavedStackWidth;
         public int? SavedCustomHeight;
@@ -430,7 +432,7 @@ namespace AgyFlowPilot
 
     internal sealed class HudForm : Form
     {
-        public const string HostVersion = "3.9.1";
+        public const string HostVersion = "3.10.0";
         public const string LightweightBrowserArgs =
             "--disable-features=msSmartScreenProtection,Translate,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess --renderer-process-limit=1 --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check";
 
@@ -442,6 +444,13 @@ namespace AgyFlowPilot
         public const int DefaultPillLogicalHeight = 36;
         public const int MinPillLogicalWidth = 320;
         public const int MinPillLogicalHeight = 34;
+        public const int IconLogicalSize = 36;
+        public const int MinIconLogicalSize = 28;
+        public const int EdgeStripLogicalWidth = 6;
+        public const int EdgeStripLogicalHeight = 36;
+        public const int EdgeSnapThresholdCssPx = 12;
+        public const int EdgeHoverExpandMs = 120;
+        public const int EdgeLeaveCollapseMs = 400;
         public const int BottomWorkMarginPhys = 6;
 
         private const long MaxLifecycleLogBytes = 256 * 1024;
@@ -460,6 +469,20 @@ namespace AgyFlowPilot
         private IntPtr _shutdownEvent;
         private Thread _watchdogThread;
         private bool _alwaysOnTop;
+        private bool _edgeAutoHide;
+        private string _edgeDock;
+        private bool _edgeHidden;
+        private bool _edgeAlertHold;
+        private bool _edgeInteractionHold;
+        private DateTime? _edgeHoverInsideSinceUtc;
+        private DateTime? _edgeHoverOutsideSinceUtc;
+        private System.Windows.Forms.Timer _edgePollTimer;
+        private System.Windows.Forms.Timer _edgeAnimTimer;
+        private NativeMethods.RECT _edgeAnimStartRect;
+        private NativeMethods.RECT _edgeAnimTargetRect;
+        private int _edgeAnimStep;
+        private int _edgeAnimTotalSteps;
+        private bool _edgeAnimActive;
         private string _viewMode;
         private string _anchorCorner;
         private int _logicalWidth;
@@ -501,8 +524,11 @@ namespace AgyFlowPilot
             _json = new JavaScriptSerializer();
             _shutdownEvent = NativeMethods.CreateEventW(IntPtr.Zero, true, false, null);
             _alwaysOnTop = opts.AlwaysOnTop;
+            _edgeAutoHide = opts.EdgeAutoHide;
+            _edgeDock = _edgeAutoHide ? NormalizeEdgeDock(opts.EdgeDock) : "none";
+            _edgeHidden = false;
             _viewMode = NormalizeViewMode(opts.ViewMode);
-            _anchorCorner = NormalizeAnchor(opts.AnchorCorner);
+            _anchorCorner = (_edgeDock == "left") ? "top-left" : ((_edgeDock == "right") ? "top-right" : NormalizeAnchor(opts.AnchorCorner));
             _useRegionFallback = opts.ForceRegionClip
                 || SystemInformation.TerminalServerSession
                 || !NativeMethods.IsDwmActive();
@@ -511,18 +537,26 @@ namespace AgyFlowPilot
                 ? opts.SavedStackWidth.Value
                 : DefaultStackLogicalWidth;
 
-            _logicalWidth = (opts.InitialLogicalW.HasValue && opts.InitialLogicalW.Value >= MinPillLogicalWidth)
-                ? Math.Min(960, opts.InitialLogicalW.Value)
-                : savedStackWidth;
-
-            if (opts.InitialLogicalH.HasValue && opts.InitialLogicalH.Value >= 28)
-                _logicalHeight = opts.InitialLogicalH.Value;
-            else if (_viewMode == "pill")
-                _logicalHeight = DefaultPillLogicalHeight;
-            else if (opts.SavedCustomHeight.HasValue && opts.SavedCustomHeight.Value >= MinStackLogicalHeight && opts.SavedCustomHeight.Value <= 4096)
-                _logicalHeight = opts.SavedCustomHeight.Value;
+            if (_viewMode == "icon")
+            {
+                _logicalWidth = IconLogicalSize;
+                _logicalHeight = IconLogicalSize;
+            }
             else
-                _logicalHeight = DefaultStackLogicalHeight;
+            {
+                _logicalWidth = (opts.InitialLogicalW.HasValue && opts.InitialLogicalW.Value >= MinPillLogicalWidth)
+                    ? Math.Min(960, opts.InitialLogicalW.Value)
+                    : savedStackWidth;
+
+                if (opts.InitialLogicalH.HasValue && opts.InitialLogicalH.Value >= 28)
+                    _logicalHeight = opts.InitialLogicalH.Value;
+                else if (_viewMode == "pill")
+                    _logicalHeight = DefaultPillLogicalHeight;
+                else if (opts.SavedCustomHeight.HasValue && opts.SavedCustomHeight.Value >= MinStackLogicalHeight && opts.SavedCustomHeight.Value <= 4096)
+                    _logicalHeight = opts.SavedCustomHeight.Value;
+                else
+                    _logicalHeight = DefaultStackLogicalHeight;
+            }
 
             this.Text = "Flow Pilot HUD";
             this.FormBorderStyle = FormBorderStyle.None;
@@ -598,6 +632,7 @@ namespace AgyFlowPilot
             StartParentWatchdog();
             StartStdinListener();
             StartVisibilityGuardTimer();
+            SyncEdgePollTimer();
             Task ignored = InitializeWebViewAsync();
             if (ignored == null) return;
         }
@@ -727,6 +762,22 @@ namespace AgyFlowPilot
                     monitors, cursorOrPrimary,
                     out physX, out physY, out physW, out physH,
                     out targetDpi, out targetWork, out anchor, out usedSaved);
+
+                if (_edgeAutoHide && _edgeDock != "none")
+                {
+                    int targetMonIdx = FindMonitorIndexForRect(monitors, new NativeMethods.RECT { Left = physX, Top = physY, Right = physX + physW, Bottom = physY + physH }, false);
+                    NativeMethods.MonitorDisplayInfo monInfo = (targetMonIdx >= 0 && targetMonIdx < monitors.Length) ? monitors[targetMonIdx] : cursorOrPrimary;
+                    bool blockedSide = HasAdjacentMonitorOnSide(monInfo, monitors, physY, physY + physH, _edgeDock == "left");
+                    if (blockedSide)
+                    {
+                        _edgeDock = "none";
+                    }
+                    else
+                    {
+                        physX = (_edgeDock == "left") ? targetWork.Left : (targetWork.Right - physW);
+                        anchor = (_edgeDock == "left") ? "top-left" : "top-right";
+                    }
+                }
 
                 _currentDpi = targetDpi;
                 _anchorCorner = anchor;
@@ -890,6 +941,7 @@ namespace AgyFlowPilot
             _navRetryCount = 0;
             StopNavigationRetryTimer();
             EmitWorkAreaIfChanged(true);
+            EmitEdgeStateEvent();
         }
 
         private void ScheduleNavigationRetry()
@@ -991,7 +1043,7 @@ namespace AgyFlowPilot
                 case "start_resize":
                 case "resizestart":
                 case "nativeresize":
-                    if (payload != null)
+                    if (payload != null && _viewMode != "icon" && !_edgeHidden)
                     {
                         string normEdge;
                         int htCode = MapResizeEdgeToHitTest(GetStringField(payload, "edge", "dir", "direction"), out normEdge);
@@ -1023,6 +1075,25 @@ namespace AgyFlowPilot
                     else
                         _alwaysOnTop = true;
                     ApplyTopMostNative(_alwaysOnTop);
+                    break;
+
+                case "setedgeautohide":
+                case "edgeautohide":
+                    if (payload != null)
+                    {
+                        bool nextEdge = GetBoolField(payload, _edgeAutoHide, "edgeAutoHide", "enabled", "value");
+                        ApplyEdgeAutoHideSetting(nextEdge);
+                    }
+                    break;
+
+                case "setedgehold":
+                case "edgehold":
+                    if (payload != null)
+                    {
+                        bool nextAlert = GetBoolField(payload, _edgeAlertHold, "hasAlert", "alert");
+                        bool nextInteract = GetBoolField(payload, _edgeInteractionHold, "holdOpen", "interacting", "settingsOpen");
+                        ApplyEdgeHoldState(nextAlert, nextInteract);
+                    }
                     break;
 
                 case "flashlocate":
@@ -1080,6 +1151,13 @@ namespace AgyFlowPilot
         private void PerformNativeDrag()
         {
             if (IsDisposed || !IsHandleCreated || _closingFlag != 0 || _inInteractiveMove || _inInteractiveResize) return;
+            StopEdgeAnimation();
+            if (_edgeHidden)
+            {
+                SetEdgeHidden(false, false, "drag_start");
+            }
+            _edgeHoverInsideSinceUtc = null;
+            _edgeHoverOutsideSinceUtc = null;
             NativeMethods.RECT beforeRect;
             NativeMethods.GetWindowRect(this.Handle, out beforeRect);
             uint beforeDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
@@ -1134,6 +1212,18 @@ namespace AgyFlowPilot
                 _logicalWidth, _logicalHeight, work, hasCur, curPt,
                 out physX, out physY, out physW, out physH, out dpiChangedDuringDrag);
 
+            NativeMethods.RECT settledRect = new NativeMethods.RECT { Left = physX, Top = physY, Right = physX + physW, Bottom = physY + physH };
+            string prevEdgeDock = _edgeDock;
+            string nextEdgeDock = DetectOuterEdgeDock(settledRect, targetMon, monitors, targetDpi, _edgeAutoHide);
+            if (nextEdgeDock == "left")
+            {
+                physX = work.Left;
+            }
+            else if (nextEdgeDock == "right")
+            {
+                physX = work.Right - physW;
+            }
+
             if (physX != afterRect.Left || physY != afterRect.Top || physW != afterRect.Width || physH != afterRect.Height)
             {
                 _suppressDpiSuggestedRect = true;
@@ -1161,17 +1251,28 @@ namespace AgyFlowPilot
                 SyncControllerBounds(physW, physH);
             }
 
+            _edgeDock = nextEdgeDock;
+            _edgeHidden = false;
+            _edgeHoverInsideSinceUtc = null;
+            _edgeHoverOutsideSinceUtc = null;
+            SyncEdgePollTimer();
+
+            bool edgeDockChanged = !string.Equals(prevEdgeDock, _edgeDock, StringComparison.Ordinal);
             if (Math.Abs(physX - beforeRect.Left) >= 1
                 || Math.Abs(physY - beforeRect.Top) >= 1
                 || physW != beforeRect.Width
                 || physH != beforeRect.Height
-                || dpiChangedDuringDrag)
+                || dpiChangedDuringDrag
+                || edgeDockChanged)
             {
                 _preDrawerNudgeTopY = null;
                 uint liveDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
                 _currentDpi = (targetDpi >= 72) ? targetDpi : liveDpi;
-                _anchorCorner = InferNearestAnchor(physX, physY, physW, physH, work, _currentDpi);
+                _anchorCorner = (_edgeDock == "left")
+                    ? "top-left"
+                    : ((_edgeDock == "right") ? "top-right" : InferNearestAnchor(physX, physY, physW, physH, work, _currentDpi));
                 EmitMovedEvent(physX, physY, _currentDpi, work, _anchorCorner);
+                if (edgeDockChanged) EmitEdgeStateEvent();
             }
             else
             {
@@ -1210,7 +1311,8 @@ namespace AgyFlowPilot
 
             if (didReconcileDpi)
             {
-                int expectedW = Math.Max(64, (int)Math.Ceiling(logicalWidth * targetScale - 1e-6));
+                int minPhysW = (logicalWidth < MinPillLogicalWidth) ? MinIconLogicalSize : 64;
+                int expectedW = Math.Max(minPhysW, (int)Math.Ceiling(logicalWidth * targetScale - 1e-6));
                 int expectedH = Math.Max(24, (int)Math.Ceiling(logicalHeight * targetScale - 1e-6));
                 if (physW != expectedW)
                 {
@@ -1344,42 +1446,57 @@ namespace AgyFlowPilot
             if (DateTime.UtcNow < _postUserResizeGuardUntilUtc && Math.Abs(cssWidth - _logicalWidth) >= 4.0) return;
 
             string prevMode = _viewMode;
-            _viewMode = !string.IsNullOrEmpty(modeOverride) ? NormalizeViewMode(modeOverride) : ((cssHeight <= 44.0) ? "pill" : "stack");
+            _viewMode = !string.IsNullOrEmpty(modeOverride)
+                ? NormalizeViewMode(modeOverride)
+                : ((cssWidth <= 64.0 && cssHeight <= 64.0) ? "icon" : ((cssHeight <= 44.0) ? "pill" : "stack"));
             if (prevMode != _viewMode)
             {
                 _preDrawerNudgeTopY = null;
-                if (_viewMode == "pill") idleOpen = false;
+                if (_viewMode != "stack") idleOpen = false;
             }
             _lastIdleOpen = idleOpen;
 
-            double minCssW = (_viewMode == "pill") ? MinPillLogicalWidth : MinStackLogicalWidth;
-            double maxCssW = (_viewMode == "pill") ? 960.0 : 2560.0;
-            double minCssH = (_viewMode == "pill") ? MinPillLogicalHeight : MinStackLogicalHeight;
-            double maxCssH = (_viewMode == "pill") ? 120.0 : 8192.0;
+            double minCssW = (_viewMode == "icon") ? MinIconLogicalSize : ((_viewMode == "pill") ? MinPillLogicalWidth : MinStackLogicalWidth);
+            double maxCssW = (_viewMode == "icon") ? 64.0 : ((_viewMode == "pill") ? 960.0 : 2560.0);
+            double minCssH = (_viewMode == "icon") ? MinIconLogicalSize : ((_viewMode == "pill") ? MinPillLogicalHeight : MinStackLogicalHeight);
+            double maxCssH = (_viewMode == "icon") ? 64.0 : ((_viewMode == "pill") ? 120.0 : 8192.0);
 
             double clampedCssW = Math.Max(minCssW, Math.Min(maxCssW, cssWidth));
             double clampedCssH = Math.Max(minCssH, Math.Min(maxCssH, cssHeight));
             _logicalWidth = (int)Math.Ceiling(clampedCssW - 1e-6);
             _logicalHeight = (int)Math.Ceiling(clampedCssH - 1e-6);
 
-            _anchorCorner = NormalizeAnchor(!string.IsNullOrEmpty(anchorOverride) ? anchorOverride : _anchorCorner);
+            _anchorCorner = (_edgeDock == "left")
+                ? "top-left"
+                : ((_edgeDock == "right") ? "top-right" : NormalizeAnchor(!string.IsNullOrEmpty(anchorOverride) ? anchorOverride : _anchorCorner));
+
+            if (_edgeHidden && _edgeDock != "none" && !_edgeAlertHold)
+            {
+                return;
+            }
+            StopEdgeAnimation();
+
             _currentDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
             double scale = (_currentDpi >= 72 ? _currentDpi : 96u) / 96.0;
-            int newW = Math.Max(64, (int)Math.Ceiling(clampedCssW * scale - 1e-6));
+            int minPhysW = (_viewMode == "icon") ? MinIconLogicalSize : 64;
+            int newW = Math.Max(minPhysW, (int)Math.Ceiling(clampedCssW * scale - 1e-6));
             int newH = Math.Max(24, (int)Math.Ceiling(clampedCssH * scale - 1e-6));
 
             NativeMethods.RECT oldRect = GetCurrentWindowRectSafe();
             NativeMethods.RECT work = NativeMethods.GetWorkAreaForWindow(this.Handle);
             if (work.Width > 0 && newW > work.Width) newW = work.Width;
 
-            int newX = (_anchorCorner == "top-right") ? (oldRect.Right - newW) : oldRect.Left;
+            int newX;
+            if (_edgeDock == "left") newX = work.Left;
+            else if (_edgeDock == "right") newX = work.Right - newW;
+            else newX = (_anchorCorner == "top-right") ? (oldRect.Right - newW) : oldRect.Left;
             if (work.Width > 0)
             {
                 if (newX + newW > work.Right) newX = work.Right - newW;
                 if (newX < work.Left) newX = work.Left;
             }
 
-            int minPhysH = Math.Max(24, (int)Math.Round((_viewMode == "pill" ? MinPillLogicalHeight : MinStackLogicalHeight) * scale));
+            int minPhysH = Math.Max(24, (int)Math.Round(minCssH * scale));
             int newY;
             ComputeLockedTopVerticalBounds(oldRect, work, scale, lockTop, idleOpen, minPhysH, ref _preDrawerNudgeTopY, out newY, ref newH);
 
@@ -1480,6 +1597,10 @@ namespace AgyFlowPilot
         private void PerformFlashLocate()
         {
             if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            if (_edgeHidden)
+            {
+                SetEdgeHidden(false, true, "flash_locate");
+            }
             NativeMethods.RECT curRect;
             if (NativeMethods.GetWindowRect(this.Handle, out curRect))
             {
@@ -1512,6 +1633,12 @@ namespace AgyFlowPilot
         private void PerformResetPosition()
         {
             if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            StopEdgeAnimation();
+            _edgeDock = "none";
+            _edgeHidden = false;
+            _edgeHoverInsideSinceUtc = null;
+            _edgeHoverOutsideSinceUtc = null;
+            SyncEdgePollTimer();
             _preDrawerNudgeTopY = null;
 
             uint targetDpi;
@@ -1520,7 +1647,8 @@ namespace AgyFlowPilot
             double scale = targetDpi / 96.0;
 
             int margin = (int)Math.Round(16 * scale);
-            int physW = Math.Max(64, (int)Math.Ceiling(_logicalWidth * scale - 1e-6));
+            int minPhysW = (_viewMode == "icon") ? MinIconLogicalSize : 64;
+            int physW = Math.Max(minPhysW, (int)Math.Ceiling(_logicalWidth * scale - 1e-6));
             int physH = Math.Max(24, (int)Math.Ceiling(_logicalHeight * scale - 1e-6));
             int physX = targetWork.Right - physW - margin;
             int physY = targetWork.Top + margin;
@@ -1547,6 +1675,7 @@ namespace AgyFlowPilot
             }
 
             SyncControllerBounds(physW, physH);
+            EmitEdgeStateEvent();
             EmitMovedEvent(physX, physY, targetDpi, targetWork, _anchorCorner);
         }
 
@@ -1589,6 +1718,8 @@ namespace AgyFlowPilot
             d["dpi"] = (int)safeDpi;
             d["scale"] = Math.Round(scale, 4);
             d["availBelowCssPx"] = ComputeAvailBelowCssPx(physY, work, scale);
+            d["edgeDock"] = _edgeDock ?? "none";
+            d["edgeHidden"] = _edgeHidden;
             return d;
         }
 
@@ -1633,6 +1764,19 @@ namespace AgyFlowPilot
             dict["physX"] = physX;
             dict["physY"] = physY;
             dict["anchorCorner"] = anchor ?? "top-right";
+            dict["edgeDock"] = _edgeDock ?? "none";
+            dict["edgeHidden"] = _edgeHidden;
+            PostJsonToWeb(_json.Serialize(dict));
+        }
+
+        private void EmitEdgeStateEvent()
+        {
+            Dictionary<string, object> dict = new Dictionary<string, object>();
+            dict["event"] = "edgeState";
+            dict["dock"] = _edgeDock ?? "none";
+            dict["edgeDock"] = _edgeDock ?? "none";
+            dict["hidden"] = _edgeHidden;
+            dict["edgeAutoHide"] = _edgeAutoHide;
             PostJsonToWeb(_json.Serialize(dict));
         }
 
@@ -1713,7 +1857,9 @@ namespace AgyFlowPilot
         {
             if (!_useRegionFallback || !IsHandleCreated || IsDisposed) return;
             double scale = (_currentDpi >= 72 ? _currentDpi : 96u) / 96.0;
-            int cssRadius = (_viewMode == "pill" || physH <= (int)Math.Round(44 * scale)) ? 18 : 14;
+            int cssRadius = _edgeHidden
+                ? 6
+                : ((_viewMode == "icon") ? 10 : ((_viewMode == "pill" || physH <= (int)Math.Round(44 * scale)) ? 18 : 14));
             int diameter = Math.Max(4, (int)Math.Round(cssRadius * 2.0 * scale));
             if (physW == _lastRgnW && physH == _lastRgnH && diameter == _lastRgnDiameter) return;
 
@@ -1803,17 +1949,35 @@ namespace AgyFlowPilot
                 }
             }
 
-            int minPhysW = Math.Max(64, (int)Math.Round(((_viewMode == "pill") ? MinPillLogicalWidth : MinStackLogicalWidth) * scale));
-            int minPhysH = (_viewMode == "pill")
-                ? Math.Max(24, (int)Math.Round(MinPillLogicalHeight * scale))
-                : Math.Max(48, (int)Math.Round(MinStackLogicalHeight * scale));
+            int minPhysW;
+            int minPhysH;
             int maxPhysW = maxWorkW;
-            if (_viewMode == "pill")
-            {
-                int pillMaxPhysW = Math.Max(minPhysW, (int)Math.Round(960 * scale));
-                if (maxPhysW > pillMaxPhysW) maxPhysW = pillMaxPhysW;
-            }
             int maxPhysH = maxWorkH;
+            if (_edgeHidden || _edgeAnimActive)
+            {
+                minPhysW = Math.Max(4, (int)Math.Round(EdgeStripLogicalWidth * scale));
+                minPhysH = Math.Max(24, (int)Math.Round(MinIconLogicalSize * scale));
+            }
+            else if (_viewMode == "icon")
+            {
+                minPhysW = Math.Max(24, (int)Math.Round(MinIconLogicalSize * scale));
+                minPhysH = Math.Max(24, (int)Math.Round(MinIconLogicalSize * scale));
+                int iconMaxPhys = Math.Max(minPhysW, (int)Math.Round(64 * scale));
+                if (maxPhysW > iconMaxPhys) maxPhysW = iconMaxPhys;
+                if (maxPhysH > iconMaxPhys) maxPhysH = iconMaxPhys;
+            }
+            else
+            {
+                minPhysW = Math.Max(64, (int)Math.Round(((_viewMode == "pill") ? MinPillLogicalWidth : MinStackLogicalWidth) * scale));
+                minPhysH = (_viewMode == "pill")
+                    ? Math.Max(24, (int)Math.Round(MinPillLogicalHeight * scale))
+                    : Math.Max(48, (int)Math.Round(MinStackLogicalHeight * scale));
+                if (_viewMode == "pill")
+                {
+                    int pillMaxPhysW = Math.Max(minPhysW, (int)Math.Round(960 * scale));
+                    if (maxPhysW > pillMaxPhysW) maxPhysW = pillMaxPhysW;
+                }
+            }
 
             if (minPhysW > maxPhysW) minPhysW = maxPhysW;
             if (minPhysH > maxPhysH) minPhysH = maxPhysH;
@@ -1859,7 +2023,13 @@ namespace AgyFlowPilot
 
         internal static bool IsRectInvalidOrMinimized(int x, int y, int w, int h)
         {
-            return x <= -16000 || y <= -16000 || w < 64 || h < 24;
+            return IsRectInvalidOrMinimized(x, y, w, h, "pill", false);
+        }
+
+        internal static bool IsRectInvalidOrMinimized(int x, int y, int w, int h, string viewMode, bool edgeHidden)
+        {
+            int minW = edgeHidden ? 4 : (string.Equals(viewMode, "icon", StringComparison.OrdinalIgnoreCase) ? 24 : 64);
+            return x <= -16000 || y <= -16000 || w < minW || h < 24;
         }
 
         internal static void ComputeRecoveredPhysicalRect(
@@ -1876,21 +2046,48 @@ namespace AgyFlowPilot
             out int outH,
             out bool usedFallback)
         {
+            ComputeRecoveredPhysicalRect(
+                currentRect, hasCurrentRect, windowWorkArea, primaryWorkArea, primaryDpi,
+                logicalWidth, logicalHeight, "pill", false,
+                out outX, out outY, out outW, out outH, out usedFallback);
+        }
+
+        internal static void ComputeRecoveredPhysicalRect(
+            NativeMethods.RECT currentRect,
+            bool hasCurrentRect,
+            NativeMethods.RECT windowWorkArea,
+            NativeMethods.RECT primaryWorkArea,
+            uint primaryDpi,
+            int logicalWidth,
+            int logicalHeight,
+            string viewMode,
+            bool edgeHidden,
+            out int outX,
+            out int outY,
+            out int outW,
+            out int outH,
+            out bool usedFallback)
+        {
             usedFallback = false;
             int x = currentRect.Left;
             int y = currentRect.Top;
             int w = currentRect.Width;
             int h = currentRect.Height;
 
-            if (!hasCurrentRect || IsRectInvalidOrMinimized(x, y, w, h))
+            if (!hasCurrentRect || IsRectInvalidOrMinimized(x, y, w, h, viewMode, edgeHidden))
             {
                 usedFallback = true;
                 uint safeDpi = primaryDpi >= 72 ? primaryDpi : 96u;
                 double scale = safeDpi / 96.0;
                 int margin = (int)Math.Round(16 * scale);
-                int safeLogW = Math.Max(MinPillLogicalWidth, Math.Min(960, logicalWidth > 0 ? logicalWidth : DefaultStackLogicalWidth));
-                int safeLogH = Math.Max(MinPillLogicalHeight, logicalHeight > 0 ? logicalHeight : DefaultPillLogicalHeight);
-                w = Math.Max(64, (int)Math.Ceiling(safeLogW * scale - 1e-6));
+                bool isIcon = string.Equals(viewMode, "icon", StringComparison.OrdinalIgnoreCase);
+                int safeLogW = isIcon
+                    ? IconLogicalSize
+                    : Math.Max(MinPillLogicalWidth, Math.Min(960, logicalWidth > 0 ? logicalWidth : DefaultStackLogicalWidth));
+                int safeLogH = isIcon
+                    ? IconLogicalSize
+                    : Math.Max(MinPillLogicalHeight, logicalHeight > 0 ? logicalHeight : DefaultPillLogicalHeight);
+                w = Math.Max(isIcon ? MinIconLogicalSize : 64, (int)Math.Ceiling(safeLogW * scale - 1e-6));
                 h = Math.Max(24, (int)Math.Ceiling(safeLogH * scale - 1e-6));
                 x = primaryWorkArea.Right - w - margin;
                 y = primaryWorkArea.Top + margin;
@@ -1917,7 +2114,7 @@ namespace AgyFlowPilot
             _visibilityGuardTimer.Tick += delegate
             {
                 if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
-                if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove) return;
+                if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove || _edgeAnimActive) return;
                 if (this.WindowState == FormWindowState.Minimized || !this.Visible || !NativeMethods.IsWindowVisible(this.Handle))
                 {
                     EnsureVisibleInWorkAreaAndTopMost("guard_restore");
@@ -1925,7 +2122,7 @@ namespace AgyFlowPilot
                 }
                 NativeMethods.RECT curRect;
                 if (NativeMethods.GetWindowRect(this.Handle, out curRect)
-                    && IsRectInvalidOrMinimized(curRect.Left, curRect.Top, curRect.Width, curRect.Height))
+                    && IsRectInvalidOrMinimized(curRect.Left, curRect.Top, curRect.Width, curRect.Height, _viewMode, _edgeHidden))
                 {
                     EnsureVisibleInWorkAreaAndTopMost("guard_restore");
                     return;
@@ -1959,7 +2156,7 @@ namespace AgyFlowPilot
                 bool usedFallback;
                 ComputeRecoveredPhysicalRect(
                     curRect, hasRect, winWork, primaryWork, primaryDpi,
-                    _logicalWidth, _logicalHeight,
+                    _logicalWidth, _logicalHeight, _viewMode, _edgeHidden,
                     out newX, out newY, out newW, out newH, out usedFallback);
 
                 uint targetDpi = usedFallback ? primaryDpi : (hasWinMon && winMonInfo.Dpi >= 72 ? winMonInfo.Dpi : primaryDpi);
@@ -1967,14 +2164,28 @@ namespace AgyFlowPilot
 
                 if (usedFallback)
                 {
+                    StopEdgeAnimation();
+                    _edgeDock = "none";
+                    _edgeHidden = false;
+                    SyncEdgePollTimer();
                     _currentDpi = primaryDpi;
                     _anchorCorner = "top-right";
                     _preDrawerNudgeTopY = null;
                 }
+                else if (_edgeHidden && _edgeDock != "none")
+                {
+                    NativeMethods.RECT stripRect = ComputeEdgeStripRect(_edgeDock, newY, targetWork, targetDpi);
+                    newX = stripRect.Left;
+                    newY = stripRect.Top;
+                    newW = stripRect.Width;
+                    newH = stripRect.Height;
+                    _currentDpi = targetDpi;
+                }
                 else if (hasRect && targetDpi >= 72 && targetDpi != _currentDpi)
                 {
                     double targetScale = targetDpi / 96.0;
-                    newW = Math.Max(64, (int)Math.Ceiling(_logicalWidth * targetScale - 1e-6));
+                    int minPhysW = (_viewMode == "icon") ? MinIconLogicalSize : 64;
+                    newW = Math.Max(minPhysW, (int)Math.Ceiling(_logicalWidth * targetScale - 1e-6));
                     newH = Math.Max(24, (int)Math.Ceiling(_logicalHeight * targetScale - 1e-6));
                     ClampRectToWorkArea(ref newX, ref newY, ref newW, ref newH, targetWork);
                     _currentDpi = targetDpi;
@@ -2348,6 +2559,350 @@ namespace AgyFlowPilot
                 try { _tempTopMostTimer.Dispose(); } catch { }
                 _tempTopMostTimer = null;
             }
+            if (_edgePollTimer != null)
+            {
+                try { _edgePollTimer.Stop(); } catch { }
+                try { _edgePollTimer.Dispose(); } catch { }
+                _edgePollTimer = null;
+            }
+            if (_edgeAnimTimer != null)
+            {
+                try { _edgeAnimTimer.Stop(); } catch { }
+                try { _edgeAnimTimer.Dispose(); } catch { }
+                _edgeAnimTimer = null;
+            }
+            _edgeAnimActive = false;
+        }
+
+        private void ApplyEdgeAutoHideSetting(bool enabled)
+        {
+            _edgeAutoHide = enabled;
+            if (!enabled)
+            {
+                bool wasHidden = _edgeHidden;
+                bool hadDock = (_edgeDock != "none");
+                if (wasHidden)
+                {
+                    SetEdgeHidden(false, true, "setting_disabled");
+                }
+                _edgeDock = "none";
+                _edgeHidden = false;
+                _edgeHoverInsideSinceUtc = null;
+                _edgeHoverOutsideSinceUtc = null;
+                SyncEdgePollTimer();
+                if (hadDock || wasHidden) EmitEdgeStateEvent();
+            }
+            else
+            {
+                EmitEdgeStateEvent();
+            }
+        }
+
+        private void ApplyEdgeHoldState(bool hasAlert, bool holdOpen)
+        {
+            _edgeAlertHold = hasAlert;
+            _edgeInteractionHold = holdOpen;
+            if (hasAlert && _edgeHidden && _edgeDock != "none")
+            {
+                SetEdgeHidden(false, true, "alert_expand");
+            }
+            if (hasAlert || holdOpen)
+            {
+                _edgeHoverOutsideSinceUtc = null;
+            }
+        }
+
+        private void SyncEdgePollTimer()
+        {
+            if (IsDisposed || _closingFlag != 0) return;
+            bool needPoll = _edgeAutoHide && _edgeDock != "none";
+            if (needPoll)
+            {
+                if (_edgePollTimer == null)
+                {
+                    _edgePollTimer = new System.Windows.Forms.Timer { Interval = 60 };
+                    _edgePollTimer.Tick += OnEdgePollTick;
+                }
+                if (!_edgePollTimer.Enabled) _edgePollTimer.Start();
+            }
+            else if (_edgePollTimer != null)
+            {
+                try { _edgePollTimer.Stop(); } catch { }
+            }
+        }
+
+        private void StopEdgeAnimation()
+        {
+            _edgeAnimActive = false;
+            if (_edgeAnimTimer != null)
+            {
+                try { _edgeAnimTimer.Stop(); } catch { }
+            }
+        }
+
+        private void OnEdgePollTick(object sender, EventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            if (!_edgeAutoHide || _edgeDock == "none")
+            {
+                SyncEdgePollTimer();
+                return;
+            }
+            if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove || _edgeAnimActive) return;
+
+            NativeMethods.POINT pt;
+            NativeMethods.RECT winRect;
+            if (!NativeMethods.GetCursorPos(out pt) || !NativeMethods.GetWindowRect(this.Handle, out winRect)) return;
+
+            DateTime now = DateTime.UtcNow;
+            if (_edgeHidden)
+            {
+                if (_edgeAlertHold)
+                {
+                    SetEdgeHidden(false, true, "alert_expand");
+                    return;
+                }
+                int hitL = winRect.Left - (_edgeDock == "left" ? 4 : 2);
+                int hitR = winRect.Right + (_edgeDock == "right" ? 4 : 2);
+                int hitT = winRect.Top - 2;
+                int hitB = winRect.Bottom + 2;
+                bool inside = (pt.X >= hitL && pt.X <= hitR && pt.Y >= hitT && pt.Y <= hitB);
+                if (inside)
+                {
+                    if (!_edgeHoverInsideSinceUtc.HasValue) _edgeHoverInsideSinceUtc = now;
+                    else if ((now - _edgeHoverInsideSinceUtc.Value).TotalMilliseconds >= EdgeHoverExpandMs)
+                    {
+                        _edgeHoverInsideSinceUtc = null;
+                        SetEdgeHidden(false, true, "hover_expand");
+                    }
+                }
+                else
+                {
+                    _edgeHoverInsideSinceUtc = null;
+                }
+            }
+            else
+            {
+                if (_edgeAlertHold || _edgeInteractionHold)
+                {
+                    _edgeHoverOutsideSinceUtc = null;
+                    return;
+                }
+                int pad = 4;
+                bool inside = (pt.X >= winRect.Left - pad && pt.X <= winRect.Right + pad
+                    && pt.Y >= winRect.Top - pad && pt.Y <= winRect.Bottom + pad);
+                if (inside)
+                {
+                    _edgeHoverOutsideSinceUtc = null;
+                }
+                else
+                {
+                    if (!_edgeHoverOutsideSinceUtc.HasValue) _edgeHoverOutsideSinceUtc = now;
+                    else if ((now - _edgeHoverOutsideSinceUtc.Value).TotalMilliseconds >= EdgeLeaveCollapseMs)
+                    {
+                        _edgeHoverOutsideSinceUtc = null;
+                        SetEdgeHidden(true, true, "leave_collapse");
+                    }
+                }
+            }
+        }
+
+        private NativeMethods.RECT ComputeExpandedEdgeRect(NativeMethods.RECT curRect, NativeMethods.RECT work, uint dpi)
+        {
+            uint safeDpi = dpi >= 72 ? dpi : 96u;
+            double scale = safeDpi / 96.0;
+            int minPhysW = (_viewMode == "icon") ? MinIconLogicalSize : 64;
+            int minPhysH = (_viewMode == "icon") ? MinIconLogicalSize : ((_viewMode == "pill") ? Math.Max(24, (int)Math.Round(MinPillLogicalHeight * scale)) : Math.Max(48, (int)Math.Round(MinStackLogicalHeight * scale)));
+            int targetW = Math.Max(minPhysW, (int)Math.Ceiling(_logicalWidth * scale - 1e-6));
+            int targetH = Math.Max(minPhysH, (int)Math.Ceiling(_logicalHeight * scale - 1e-6));
+            if (work.Width > 0 && targetW > work.Width) targetW = work.Width;
+
+            int newX = (_edgeDock == "left") ? work.Left : (work.Right - targetW);
+            if (work.Width > 0)
+            {
+                if (newX + targetW > work.Right) newX = work.Right - targetW;
+                if (newX < work.Left) newX = work.Left;
+            }
+            int newY;
+            ComputeLockedTopVerticalBounds(curRect, work, scale, true, _lastIdleOpen, minPhysH, ref _preDrawerNudgeTopY, out newY, ref targetH);
+            return new NativeMethods.RECT { Left = newX, Top = newY, Right = newX + targetW, Bottom = newY + targetH };
+        }
+
+        private void SetEdgeHidden(bool hide, bool animate, string reason)
+        {
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            if (hide && (!_edgeAutoHide || _edgeDock == "none")) return;
+            if (_edgeHidden == hide && !_edgeAnimActive) return;
+
+            StopEdgeAnimation();
+            _edgeHidden = hide;
+            _edgeHoverInsideSinceUtc = null;
+            _edgeHoverOutsideSinceUtc = null;
+
+            NativeMethods.RECT curRect = GetCurrentWindowRectSafe();
+            _currentDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
+            NativeMethods.RECT work = GetSafeWindowWorkArea();
+            NativeMethods.RECT targetRect = hide
+                ? ComputeEdgeStripRect(_edgeDock, curRect.Top, work, _currentDpi)
+                : ComputeExpandedEdgeRect(curRect, work, _currentDpi);
+
+            EmitEdgeStateEvent();
+
+            bool useAnim = animate && SystemInformation.IsMenuAnimationEnabled
+                && (Math.Abs(targetRect.Width - curRect.Width) > 4 || Math.Abs(targetRect.Height - curRect.Height) > 4);
+            if (!useAnim)
+            {
+                ApplyWindowRectImmediate(targetRect, work, _currentDpi);
+                if (!hide) EmitWorkAreaIfChanged(false);
+                return;
+            }
+
+            _edgeAnimStartRect = curRect;
+            _edgeAnimTargetRect = targetRect;
+            _edgeAnimStep = 0;
+            _edgeAnimTotalSteps = 6;
+            _edgeAnimActive = true;
+            if (_edgeAnimTimer == null)
+            {
+                _edgeAnimTimer = new System.Windows.Forms.Timer { Interval = 16 };
+                _edgeAnimTimer.Tick += OnEdgeAnimTick;
+            }
+            _edgeAnimTimer.Start();
+        }
+
+        private void OnEdgeAnimTick(object sender, EventArgs e)
+        {
+            if (!_edgeAnimActive || IsDisposed || !IsHandleCreated || _closingFlag != 0)
+            {
+                StopEdgeAnimation();
+                return;
+            }
+            _edgeAnimStep++;
+            double t = (_edgeAnimTotalSteps > 0) ? Math.Min(1.0, (double)_edgeAnimStep / _edgeAnimTotalSteps) : 1.0;
+            double ease = 1.0 - (1.0 - t) * (1.0 - t);
+
+            int x, y, w, h;
+            if (t >= 1.0)
+            {
+                x = _edgeAnimTargetRect.Left;
+                y = _edgeAnimTargetRect.Top;
+                w = _edgeAnimTargetRect.Width;
+                h = _edgeAnimTargetRect.Height;
+                StopEdgeAnimation();
+            }
+            else
+            {
+                w = Math.Max(4, (int)Math.Round(_edgeAnimStartRect.Width + (_edgeAnimTargetRect.Width - _edgeAnimStartRect.Width) * ease));
+                h = Math.Max(24, (int)Math.Round(_edgeAnimStartRect.Height + (_edgeAnimTargetRect.Height - _edgeAnimStartRect.Height) * ease));
+                y = (int)Math.Round(_edgeAnimStartRect.Top + (_edgeAnimTargetRect.Top - _edgeAnimStartRect.Top) * ease);
+                x = (_edgeDock == "right") ? (_edgeAnimTargetRect.Right - w) : _edgeAnimTargetRect.Left;
+            }
+
+            NativeMethods.RECT work = GetSafeWindowWorkArea();
+            ApplyWindowRectImmediate(new NativeMethods.RECT { Left = x, Top = y, Right = x + w, Bottom = y + h }, work, _currentDpi);
+            if (!_edgeAnimActive && !_edgeHidden)
+            {
+                EmitWorkAreaIfChanged(false);
+            }
+        }
+
+        private void ApplyWindowRectImmediate(NativeMethods.RECT rect, NativeMethods.RECT work, uint dpi)
+        {
+            int w = Math.Max(4, rect.Width);
+            int h = Math.Max(24, rect.Height);
+            _suppressDpiSuggestedRect = true;
+            _dpiTransitionTargetDpi = dpi;
+            _dpiTransitionTargetWork = work;
+            _hasDpiTransitionWork = true;
+            try
+            {
+                ApplyRegionClipIfNeeded(w, h);
+                NativeMethods.SetWindowPos(
+                    this.Handle,
+                    _alwaysOnTop ? NativeMethods.HWND_TOPMOST : IntPtr.Zero,
+                    rect.Left, rect.Top, w, h,
+                    (_alwaysOnTop ? 0u : NativeMethods.SWP_NOZORDER) | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
+            }
+            finally
+            {
+                _hasDpiTransitionWork = false;
+                _dpiTransitionTargetDpi = 0;
+                _suppressDpiSuggestedRect = false;
+            }
+            SyncControllerBounds(w, h);
+        }
+
+        internal static bool HasAdjacentMonitorOnSide(
+            NativeMethods.MonitorDisplayInfo target,
+            NativeMethods.MonitorDisplayInfo[] monitors,
+            int topY,
+            int bottomY,
+            bool checkLeft)
+        {
+            if (monitors == null || monitors.Length <= 1) return false;
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                NativeMethods.MonitorDisplayInfo o = monitors[i];
+                if (o.MonitorRect.Left == target.MonitorRect.Left
+                    && o.MonitorRect.Top == target.MonitorRect.Top
+                    && o.MonitorRect.Right == target.MonitorRect.Right
+                    && o.MonitorRect.Bottom == target.MonitorRect.Bottom)
+                {
+                    continue;
+                }
+                if (!RangesOverlap(topY, bottomY, o.MonitorRect.Top, o.MonitorRect.Bottom))
+                    continue;
+                if (checkLeft && o.MonitorRect.Right <= target.MonitorRect.Left + 8 && o.MonitorRect.Right >= target.MonitorRect.Left - 32)
+                    return true;
+                if (!checkLeft && o.MonitorRect.Left >= target.MonitorRect.Right - 8 && o.MonitorRect.Left <= target.MonitorRect.Right + 32)
+                    return true;
+            }
+            return false;
+        }
+
+        internal static string DetectOuterEdgeDock(
+            NativeMethods.RECT rect,
+            NativeMethods.MonitorDisplayInfo targetMon,
+            NativeMethods.MonitorDisplayInfo[] monitors,
+            uint dpi,
+            bool edgeAutoHide)
+        {
+            if (!edgeAutoHide) return "none";
+            uint safeDpi = dpi >= 72 ? dpi : 96u;
+            int snapPx = Math.Max(6, (int)Math.Round(EdgeSnapThresholdCssPx * (safeDpi / 96.0)));
+            int distLeft = rect.Left - targetMon.WorkRect.Left;
+            int distRight = targetMon.WorkRect.Right - rect.Right;
+            bool canLeft = !HasAdjacentMonitorOnSide(targetMon, monitors, rect.Top, rect.Bottom, true);
+            bool canRight = !HasAdjacentMonitorOnSide(targetMon, monitors, rect.Top, rect.Bottom, false);
+            bool hitLeft = canLeft && distLeft <= snapPx;
+            bool hitRight = canRight && distRight <= snapPx;
+            if (hitLeft && hitRight) return (distRight <= distLeft) ? "right" : "left";
+            if (hitLeft) return "left";
+            if (hitRight) return "right";
+            return "none";
+        }
+
+        internal static NativeMethods.RECT ComputeEdgeStripRect(
+            string edgeDock,
+            int currentTopPhys,
+            NativeMethods.RECT work,
+            uint dpi)
+        {
+            uint safeDpi = dpi >= 72 ? dpi : 96u;
+            double scale = safeDpi / 96.0;
+            int stripW = Math.Max(4, (int)Math.Ceiling(EdgeStripLogicalWidth * scale - 1e-6));
+            int stripH = Math.Max(24, (int)Math.Ceiling(EdgeStripLogicalHeight * scale - 1e-6));
+            int safeBottom = GetSafeWorkBottom(work);
+            int top = currentTopPhys;
+            if (work.Height > 0)
+            {
+                if (top + stripH > safeBottom) top = safeBottom - stripH;
+                if (top < work.Top) top = work.Top;
+            }
+            int left = string.Equals(edgeDock, "left", StringComparison.OrdinalIgnoreCase)
+                ? work.Left
+                : (work.Right - stripW);
+            return new NativeMethods.RECT { Left = left, Top = top, Right = left + stripW, Bottom = top + stripH };
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -2636,6 +3191,8 @@ namespace AgyFlowPilot
             uint primaryDpi = primaryMon.Dpi >= 72 ? primaryMon.Dpi : 96u;
             double primaryScale = primaryDpi / 96.0;
 
+            int minPhysW = (logicalWidth < MinPillLogicalWidth) ? MinIconLogicalSize : 64;
+
             if (initialPhysX.HasValue && initialPhysY.HasValue
                 && IsValidPhysicalCoord(initialPhysX.Value)
                 && IsValidPhysicalCoord(initialPhysY.Value))
@@ -2645,7 +3202,7 @@ namespace AgyFlowPilot
                 int monIdx = FindMonitorIndexForPoint(safeMons, px, py, true);
                 if (monIdx < 0)
                 {
-                    int probeW = Math.Max(64, (int)Math.Ceiling(logicalWidth * primaryScale - 1e-6));
+                    int probeW = Math.Max(minPhysW, (int)Math.Ceiling(logicalWidth * primaryScale - 1e-6));
                     int probeH = Math.Max(24, (int)Math.Ceiling(logicalHeight * primaryScale - 1e-6));
                     NativeMethods.RECT probeRect = new NativeMethods.RECT { Left = px, Top = py, Right = px + probeW, Bottom = py + probeH };
                     monIdx = FindMonitorIndexForRect(safeMons, probeRect, true);
@@ -2655,7 +3212,7 @@ namespace AgyFlowPilot
                     NativeMethods.MonitorDisplayInfo mon = safeMons[monIdx];
                     uint monDpi = mon.Dpi >= 72 ? mon.Dpi : 96u;
                     double scale = monDpi / 96.0;
-                    int physW = Math.Max(64, (int)Math.Ceiling(logicalWidth * scale - 1e-6));
+                    int physW = Math.Max(minPhysW, (int)Math.Ceiling(logicalWidth * scale - 1e-6));
                     int physH = Math.Max(24, (int)Math.Ceiling(logicalHeight * scale - 1e-6));
                     int physX = px, physY = py;
                     ClampRectToWorkArea(ref physX, ref physY, ref physW, ref physH, mon.WorkRect);
@@ -2699,7 +3256,7 @@ namespace AgyFlowPilot
                     NativeMethods.MonitorDisplayInfo mon = safeMons[monIdx];
                     uint monDpi = mon.Dpi >= 72 ? mon.Dpi : 96u;
                     double scale = monDpi / 96.0;
-                    int physW = Math.Max(64, (int)Math.Ceiling(logicalWidth * scale - 1e-6));
+                    int physW = Math.Max(minPhysW, (int)Math.Ceiling(logicalWidth * scale - 1e-6));
                     int physH = Math.Max(24, (int)Math.Ceiling(logicalHeight * scale - 1e-6));
                     int physX = (int)Math.Round(lx * scale);
                     int physY = (int)Math.Round(ly * scale);
@@ -2709,7 +3266,7 @@ namespace AgyFlowPilot
                         mon = safeMons[exactIdx];
                         monDpi = mon.Dpi >= 72 ? mon.Dpi : 96u;
                         scale = monDpi / 96.0;
-                        physW = Math.Max(64, (int)Math.Ceiling(logicalWidth * scale - 1e-6));
+                        physW = Math.Max(minPhysW, (int)Math.Ceiling(logicalWidth * scale - 1e-6));
                         physH = Math.Max(24, (int)Math.Ceiling(logicalHeight * scale - 1e-6));
                     }
                     ClampRectToWorkArea(ref physX, ref physY, ref physW, ref physH, mon.WorkRect);
@@ -2731,7 +3288,7 @@ namespace AgyFlowPilot
                 : primaryMon.WorkRect;
             double fbScale = targetDpi / 96.0;
             int margin = (int)Math.Round(16 * fbScale);
-            int fbW = Math.Max(64, (int)Math.Ceiling(logicalWidth * fbScale - 1e-6));
+            int fbW = Math.Max(minPhysW, (int)Math.Ceiling(logicalWidth * fbScale - 1e-6));
             int fbH = Math.Max(24, (int)Math.Ceiling(logicalHeight * fbScale - 1e-6));
             int fbX = targetWork.Right - fbW - margin;
             int fbY = targetWork.Top + margin;
@@ -2763,7 +3320,19 @@ namespace AgyFlowPilot
 
         internal static string NormalizeViewMode(string raw)
         {
-            return (!string.IsNullOrEmpty(raw) && string.Equals(raw.Trim(), "pill", StringComparison.OrdinalIgnoreCase)) ? "pill" : "stack";
+            if (string.IsNullOrEmpty(raw)) return "stack";
+            string s = raw.Trim().ToLowerInvariant();
+            if (s == "icon") return "icon";
+            if (s == "pill") return "pill";
+            return "stack";
+        }
+
+        internal static string NormalizeEdgeDock(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "none";
+            string s = raw.Trim().ToLowerInvariant();
+            if (s == "left" || s == "right") return s;
+            return "none";
         }
 
         private static string GetStringField(Dictionary<string, object> dict, params string[] keys)
@@ -3017,6 +3586,10 @@ namespace AgyFlowPilot
                     opts.ViewMode = HudForm.NormalizeViewMode(Convert.ToString(valObj, CultureInfo.InvariantCulture));
                 if (hud.TryGetValue("alwaysOnTop", out valObj) && valObj is bool)
                     opts.AlwaysOnTop = (bool)valObj;
+                if (hud.TryGetValue("edgeAutoHide", out valObj) && valObj is bool)
+                    opts.EdgeAutoHide = (bool)valObj;
+                if (hud.TryGetValue("edgeDock", out valObj) && valObj != null)
+                    opts.EdgeDock = opts.EdgeAutoHide ? HudForm.NormalizeEdgeDock(Convert.ToString(valObj, CultureInfo.InvariantCulture)) : "none";
                 if (hud.TryGetValue("anchorCorner", out valObj) && valObj != null)
                     opts.AnchorCorner = HudForm.NormalizeAnchor(Convert.ToString(valObj, CultureInfo.InvariantCulture));
 
@@ -3508,6 +4081,84 @@ namespace AgyFlowPilot
             return true;
         }
 
+        private static bool VerifyIconModeAndEdgeDockLogic()
+        {
+            if (HudForm.NormalizeViewMode("icon") != "icon") return false;
+            if (HudForm.NormalizeViewMode("pill") != "pill") return false;
+            if (HudForm.NormalizeViewMode("stack") != "stack") return false;
+            if (HudForm.NormalizeEdgeDock("left") != "left") return false;
+            if (HudForm.NormalizeEdgeDock("right") != "right") return false;
+            if (HudForm.NormalizeEdgeDock("top") != "none") return false;
+
+            // 1. Icon (36x36) & Edge-Hidden (6x36) must NOT be falsely treated as minimized/corrupt
+            if (HudForm.IsRectInvalidOrMinimized(1868, 16, 36, 36, "icon", false)) return false;
+            if (HudForm.IsRectInvalidOrMinimized(1914, 16, 6, 36, "icon", true)) return false;
+            if (!HudForm.IsRectInvalidOrMinimized(-32000, -32000, 36, 36, "icon", false)) return false;
+            if (!HudForm.IsRectInvalidOrMinimized(100, 100, 0, 36, "icon", true)) return false;
+
+            // 2. Dual-monitor horizontal setup: Left monitor (-1920..0) + Primary (0..1920)
+            NativeMethods.MonitorDisplayInfo monLeft = new NativeMethods.MonitorDisplayInfo
+            {
+                MonitorRect = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1080 },
+                WorkRect = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1040 },
+                Dpi = 96,
+                IsPrimary = false,
+            };
+            NativeMethods.MonitorDisplayInfo monRight = new NativeMethods.MonitorDisplayInfo
+            {
+                MonitorRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 },
+                WorkRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1040 },
+                Dpi = 96,
+                IsPrimary = true,
+            };
+            NativeMethods.MonitorDisplayInfo[] dual = new NativeMethods.MonitorDisplayInfo[] { monLeft, monRight };
+
+            // Inner seam (x=4 on monRight, adjacent to monLeft) must NOT snap
+            NativeMethods.RECT nearInnerSeam = new NativeMethods.RECT { Left = 4, Top = 100, Right = 40, Bottom = 136 };
+            if (HudForm.DetectOuterEdgeDock(nearInnerSeam, monRight, dual, 96, true) != "none") return false;
+
+            // Outer right edge (x=1880..1916 on monRight, distRight=4 <= 12) MUST snap right
+            NativeMethods.RECT nearOuterRight = new NativeMethods.RECT { Left = 1880, Top = 100, Right = 1916, Bottom = 136 };
+            if (HudForm.DetectOuterEdgeDock(nearOuterRight, monRight, dual, 96, true) != "right") return false;
+
+            // Outer left edge (x=-1915..-1879 on monLeft, distLeft=5 <= 12) MUST snap left
+            NativeMethods.RECT nearOuterLeft = new NativeMethods.RECT { Left = -1915, Top = 100, Right = -1879, Bottom = 136 };
+            if (HudForm.DetectOuterEdgeDock(nearOuterLeft, monLeft, dual, 96, true) != "left") return false;
+
+            // Top edge middle (not near left/right) MUST NOT snap
+            NativeMethods.RECT nearTopCenter = new NativeMethods.RECT { Left = 800, Top = 0, Right = 836, Bottom = 36 };
+            if (HudForm.DetectOuterEdgeDock(nearTopCenter, monRight, dual, 96, true) != "none") return false;
+
+            // Disabled edgeAutoHide MUST NOT snap even at outer edge
+            if (HudForm.DetectOuterEdgeDock(nearOuterRight, monRight, dual, 96, false) != "none") return false;
+
+            // 3. Edge strip geometry at 150% DPI (144): 6px -> 9px wide, 36px -> 54px tall, flush to edge
+            NativeMethods.RECT stripR = HudForm.ComputeEdgeStripRect("right", 120, monRight.WorkRect, 144);
+            if (stripR.Right != 1920 || stripR.Width != 9 || stripR.Height != 54 || stripR.Top != 120) return false;
+            NativeMethods.RECT stripL = HudForm.ComputeEdgeStripRect("left", 120, monLeft.WorkRect, 96);
+            if (stripL.Left != -1920 || stripL.Width != 6 || stripL.Height != 36 || stripL.Top != 120) return false;
+
+            // 4. Icon initial bounds (36x36 at 96 DPI must NOT inflate to 64px)
+            int ix, iy, iw, ih;
+            uint idpi;
+            NativeMethods.RECT iwork;
+            string ianchor;
+            bool iused;
+            HudForm.ResolveInitialPhysicalBounds(null, null, null, null, 36, 36, dual, monRight,
+                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out iused);
+            if (iw != 36 || ih != 36 || ianchor != "top-right") return false;
+
+            // 5. Config preload parses edgeAutoHide & edgeDock
+            HostOptions cfgOpts = new HostOptions();
+            ApplyHudConfigFromJson(cfgOpts, "{\"hud\":{\"viewMode\":\"icon\",\"edgeAutoHide\":true,\"edgeDock\":\"right\"}}");
+            if (cfgOpts.ViewMode != "icon" || !cfgOpts.EdgeAutoHide || cfgOpts.EdgeDock != "right") return false;
+            HostOptions cfgOff = new HostOptions();
+            ApplyHudConfigFromJson(cfgOff, "{\"hud\":{\"edgeAutoHide\":false,\"edgeDock\":\"left\"}}");
+            if (cfgOff.EdgeAutoHide || cfgOff.EdgeDock != "none") return false;
+
+            return true;
+        }
+
         private static int RunSelfTest(HostOptions opts)
         {
             try
@@ -3531,11 +4182,12 @@ namespace AgyFlowPilot
                 bool workAreaRecoveryOk = VerifyWorkAreaRecoveryLogic();
                 bool loopbackUrlGuardOk = VerifyLoopbackUrlGuardLogic();
                 bool multiMonitorDragOk = VerifyMultiMonitorDragAndDpiLogic();
+                bool iconAndEdgeDockOk = VerifyIconModeAndEdgeDockLogic();
                 int mmiSize = Marshal.SizeOf(typeof(NativeMethods.MINMAXINFO));
                 bool mmiOk = (mmiSize == 40);
 
                 bool lowMemEnumOk = ((int)CoreWebView2MemoryUsageTargetLevel.Low == 1);
-                bool equalWidthOk = string.Equals(HudForm.HostVersion, "3.9.1", StringComparison.Ordinal)
+                bool equalWidthOk = string.Equals(HudForm.HostVersion, "3.10.0", StringComparison.Ordinal)
                     && (HudForm.DefaultPillLogicalWidth == HudForm.DefaultStackLogicalWidth)
                     && (HudForm.DefaultPillLogicalWidth == 388)
                     && (HudForm.MinPillLogicalWidth == HudForm.MinStackLogicalWidth)
@@ -3594,7 +4246,7 @@ namespace AgyFlowPilot
                     && mutexOk && secondBlocked && edgeOk && lockTopOk
                     && configPreloadOk && workAreaDpiOk && mmiOk && lowMemEnumOk && equalWidthOk && argsOk
                     && closeGuardOk && workAreaRecoveryOk && cursorWorkAreaOk && loopbackUrlGuardOk
-                    && liveMonitorsOk && multiMonitorDragOk;
+                    && liveMonitorsOk && multiMonitorDragOk && iconAndEdgeDockOk;
 
                 int resolvedStackWidth = (opts.SavedStackWidth.HasValue && opts.SavedStackWidth.Value >= HudForm.MinStackLogicalWidth && opts.SavedStackWidth.Value <= 960)
                     ? opts.SavedStackWidth.Value
@@ -3625,6 +4277,7 @@ namespace AgyFlowPilot
                 info["cursorWorkAreaOk"] = cursorWorkAreaOk;
                 info["liveMonitorCount"] = liveMonitors != null ? liveMonitors.Length : 0;
                 info["multiMonitorDragOk"] = multiMonitorDragOk;
+                info["iconAndEdgeDockOk"] = iconAndEdgeDockOk;
                 info["equalWidthOk"] = equalWidthOk;
                 info["minMaxInfoSize"] = mmiSize;
                 info["defaultStackWidth"] = HudForm.DefaultStackLogicalWidth;

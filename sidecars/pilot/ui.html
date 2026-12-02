@@ -6,7 +6,7 @@
   <link rel="icon" href="data:," />
   <title>Flow Pilot · 实时监控</title>
   <style>
-  /* Flow Pilot v3.9.1 — Light-Only Unified Capsule + Real-Time SSE & Anti-Jitter Telemetry Design Tokens */
+  /* Flow Pilot v3.10.0 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
   :root,
   html[data-theme="light"] {
     color-scheme: light;
@@ -200,6 +200,12 @@
     place-items: center;
     flex-shrink: 0;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    transition: transform 0.14s ease, width 0.14s ease, height 0.14s ease, border-radius 0.14s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+  }
+  body.mode-hud .pill-brand-mini { cursor: pointer; }
+  body.mode-hud .capsule-unit:not(.mode-icon):not(.mode-edge-strip) .pill-brand-mini:hover {
+    transform: scale(1.08);
+    box-shadow: 0 0 0 2px var(--fp-accent-soft), inset 0 1px 0 rgba(255, 255, 255, 0.34);
   }
   .conn-dot {
     position: absolute;
@@ -212,6 +218,92 @@
     border: 1.5px solid var(--fp-canvas);
   }
   .conn-dot.offline { background: var(--fp-warn); }
+  .conn-dot.alert { background: var(--fp-danger); animation: fpPulse 0.95s infinite ease-in-out; }
+
+  /* ---------- Minimal 36x36 Pure Icon Mode (Desktop HUD Only) ---------- */
+  body.mode-hud .capsule-unit.mode-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+  body.mode-hud .capsule-unit.mode-icon .resize-layer,
+  body.mode-hud .capsule-unit.mode-icon .dropdown-shell,
+  body.mode-hud .capsule-unit.mode-icon .pill-dot,
+  body.mode-hud .capsule-unit.mode-icon .pill-status-text,
+  body.mode-hud .capsule-unit.mode-icon .pill-alert-tag,
+  body.mode-hud .capsule-unit.mode-icon .pill-tps-group,
+  body.mode-hud .capsule-unit.mode-icon .pill-settings-btn {
+    display: none !important;
+  }
+  body.mode-hud .capsule-unit.mode-icon .pill-shell {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    padding: 0;
+    justify-content: center;
+    opacity: 1;
+  }
+  body.mode-hud .capsule-unit.mode-icon .pill-left {
+    width: 100%;
+    height: 100%;
+    justify-content: center;
+    gap: 0;
+  }
+  body.mode-hud .capsule-unit.mode-icon .pill-brand-mini {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+  }
+  body.mode-hud .capsule-unit.mode-icon .pill-brand-mini svg {
+    width: 15px;
+    height: 15px;
+  }
+  body.mode-hud .capsule-unit.mode-icon .conn-dot {
+    width: 8px;
+    height: 8px;
+    right: -2px;
+    bottom: -2px;
+    border-width: 1.8px;
+  }
+  body.mode-hud .capsule-unit.mode-icon.is-running .pill-brand-mini {
+    box-shadow: 0 0 0 2.5px var(--fp-accent-ring), inset 0 1px 0 rgba(255, 255, 255, 0.34);
+  }
+  body.mode-hud .capsule-unit.mode-icon.has-global-alert .pill-brand-mini {
+    background: var(--fp-danger);
+    box-shadow: 0 0 0 2.5px var(--fp-danger-bg), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  }
+
+  /* ---------- Left / Right Outer-Edge Auto-Hide 6x36 Strip ---------- */
+  body.mode-hud .capsule-unit.mode-edge-strip {
+    width: 100%;
+    height: 100%;
+    border: none;
+    box-shadow: none;
+    background: rgba(43, 68, 255, 0.58);
+    transition: background-color 0.16s ease;
+  }
+  body.mode-hud .capsule-unit.mode-edge-strip.edge-right {
+    border-radius: 6px 0 0 6px;
+    box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.42);
+  }
+  body.mode-hud .capsule-unit.mode-edge-strip.edge-left {
+    border-radius: 0 6px 6px 0;
+    box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.42);
+  }
+  body.mode-hud .capsule-unit.mode-edge-strip.is-running {
+    background: var(--fp-accent);
+  }
+  body.mode-hud .capsule-unit.mode-edge-strip.has-global-alert {
+    background: var(--fp-danger);
+  }
+  body.mode-hud .capsule-unit.mode-edge-strip.is-offline {
+    background: var(--fp-warn);
+  }
+  body.mode-hud .capsule-unit.mode-edge-strip .resize-layer,
+  body.mode-hud .capsule-unit.mode-edge-strip .pill-shell,
+  body.mode-hud .capsule-unit.mode-edge-strip .dropdown-shell {
+    display: none !important;
+  }
 
   .pill-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--fp-text-muted); }
   .pill-dot.running { background: var(--fp-accent); box-shadow: 0 0 0 2.5px var(--fp-accent-soft); animation: fpPulse 1.2s infinite ease-in-out; }
@@ -754,6 +846,9 @@
   .sub-detail.open { display: block; }
   .sub-hint { display: none; margin-left: 11px; padding: 2px 6px; border-radius: 5px; background: var(--fp-warn-bg); border: 1px solid var(--fp-warn-border); font-size: 10.5px; font-weight: 500; line-height: 1.35; color: var(--fp-warn); }
   .sub-hint.visible { display: block; }
+  .sub-inactive-toggle { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-height: 21px; padding: 2px 6px; border-radius: 6px; border: 1px dashed var(--fp-border); background: rgba(var(--fp-sub-rgb), 0.68); color: var(--fp-text-muted); font-family: inherit; font-size: 10.5px; font-weight: 500; cursor: pointer; text-align: left; transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease; }
+  .sub-inactive-toggle:hover { background: rgb(var(--fp-sub-rgb)); color: var(--fp-text-sec); border-color: var(--fp-border-strong); }
+  .sub-inactive-toggle-right { font-family: var(--fp-mono); font-size: 10px; color: var(--fp-text-muted); flex-shrink: 0; white-space: nowrap; }
 
   /* ---------- Historical Idle Footer & Direct Expanded Idle Stream ---------- */
   .idle-footer { display: none; flex-direction: column; border-top: none; background: transparent; flex: 0 0 auto; }
@@ -824,8 +919,8 @@
 
       <div id="pillShell" class="pill-shell" role="region" aria-label="Flow Pilot 监控胶囊">
         <div class="pill-left">
-          <span class="pill-brand-mini" aria-hidden="true">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <span id="pillBrandMini" class="pill-brand-mini" title="单击缩为最小图标">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
             </svg>
             <span id="connDot" class="conn-dot" title="实时流运行正常"></span>
@@ -861,6 +956,18 @@
           <div id="alwaysOnTopRow" class="set-row">
             <div id="toggleAlwaysOnTop" class="switch-btn on" role="switch" aria-checked="true" tabindex="0">
               <span>窗口始终置顶</span><span class="switch-track"></span>
+            </div>
+          </div>
+
+          <div id="idleAutoIconRow" class="set-row">
+            <div id="toggleIdleAutoIcon" class="switch-btn on" role="switch" aria-checked="true" tabindex="0">
+              <span>空闲自动缩为图标</span><span class="switch-track"></span>
+            </div>
+          </div>
+
+          <div id="edgeAutoHideRow" class="set-row">
+            <div id="toggleEdgeAutoHide" class="switch-btn on" role="switch" aria-checked="true" tabindex="0">
+              <span>左右贴边自动隐藏</span><span class="switch-track"></span>
             </div>
           </div>
 
@@ -1023,6 +1130,7 @@
   const HUD_MIN_WIDTH = 320;
   const HUD_MAX_WIDTH = 960;
   const HUD_PILL_HEIGHT = 36;
+  const HUD_ICON_SIZE = 36;
   const HUD_STACK_MIN_H = 68;
   const HUD_CUSTOM_MAX_H = 4096;
   const HUD_DPI_SUBPIXEL_PAD = 2;
@@ -1041,9 +1149,14 @@
   /* ---------- Static Mode Visibility ---------- */
   el("popOutHudBtn").style.display = !isHudMode ? "inline-flex" : "none";
   el("alwaysOnTopRow").style.display = isHudMode ? "flex" : "none";
+  el("idleAutoIconRow").style.display = isHudMode ? "flex" : "none";
+  el("edgeAutoHideRow").style.display = isHudMode ? "flex" : "none";
   el("opacityRow").style.display = isHudMode ? "flex" : "none";
   el("heightModeRow").style.display = isHudMode ? "flex" : "none";
   el("dockBackBtn").style.display = isHudMode ? "inline-flex" : "none";
+  if (!isHudMode) {
+    el("pillBrandMini").removeAttribute("title");
+  }
 
   /* ---------- State Store ---------- */
   let watchdogConfig = { stallThresholdSec: 90 };
@@ -1056,8 +1169,11 @@
   const initVmParam = (urlParams.get("viewMode") || "").toLowerCase();
   let hudPrefs = {
     enabled: true,
-    viewMode: (initVmParam === "pill" || initVmParam === "stack") ? initVmParam : "pill",
+    viewMode: (initVmParam === "icon" || initVmParam === "pill" || initVmParam === "stack") ? initVmParam : "icon",
     alwaysOnTop: true,
+    idleAutoIcon: true,
+    edgeAutoHide: true,
+    edgeDock: "none",
     opacity: 0.97,
     width: HUD_DEFAULT_WIDTH,
     customHeight: null,
@@ -1075,7 +1191,12 @@
   let idleDrawerOpen = false;
   let manualIdleExpanded = false;
   let manualActiveCollapsed = false;
+  let manualIconMinimized = false;
+  let edgeHidden = false;
+  let edgeDockLive = "none";
+  let lastSentEdgeHold = { hasAlert: false, holdOpen: false };
   let prevHadActiveCards = null;
+  let prevAlertCount = 0;
   let lastHasActiveCards = false;
   let configDirtyUntil = 0;
   let prefsDirtyUntil = 0;
@@ -1188,7 +1309,7 @@
     if (
       timerRegistry.size === 0 ||
       document.hidden ||
-      (isHudMode && hudPrefs.viewMode === "pill") ||
+      (isHudMode && (hudPrefs.viewMode === "pill" || hudPrefs.viewMode === "icon" || edgeHidden)) ||
       (!isHudMode && (hudRuntimeRunning || embedCollapsed))
     ) {
       stopTickTimer();
@@ -1213,7 +1334,7 @@
     const shouldRun =
       timerRegistry.size > 0 &&
       !document.hidden &&
-      !(isHudMode && hudPrefs.viewMode === "pill") &&
+      !(isHudMode && (hudPrefs.viewMode === "pill" || hudPrefs.viewMode === "icon" || edgeHidden)) &&
       !(!isHudMode && (hudRuntimeRunning || embedCollapsed));
     if (shouldRun) {
       if (tickTimerId === null) {
@@ -1417,6 +1538,14 @@
       }
     },
     setTopMost(alwaysOnTop) { postNativeCmd({ cmd: "setTopMost", alwaysOnTop: Boolean(alwaysOnTop) }); },
+    setEdgeAutoHide(edgeAutoHide) { postNativeCmd({ cmd: "setEdgeAutoHide", edgeAutoHide: Boolean(edgeAutoHide) }); },
+    setEdgeHold(hasAlert, holdOpen) {
+      const a = Boolean(hasAlert);
+      const h = Boolean(holdOpen);
+      if (lastSentEdgeHold.hasAlert === a && lastSentEdgeHold.holdOpen === h) return;
+      lastSentEdgeHold = { hasAlert: a, holdOpen: h };
+      postNativeCmd({ cmd: "setEdgeHold", hasAlert: a, holdOpen: h });
+    },
     close() {
       if (!postNativeCmd({ cmd: "close" })) {
         try { window.close(); } catch (_) {}
@@ -1467,12 +1596,37 @@
     if (!msg || typeof msg !== "object") return;
     const evtName = msg.event || msg.type || msg.cmd || "";
 
-    if (evtName === "workArea") {
+    if (evtName === "edgeState") {
+      const nextDock = (msg.dock === "left" || msg.dock === "right") ? msg.dock : "none";
+      const nextHidden = Boolean(msg.hidden && nextDock !== "none");
+      const dockChanged = edgeDockLive !== nextDock;
+      edgeDockLive = nextDock;
+      edgeHidden = nextHidden;
+      hudPrefs.edgeDock = nextDock;
+      if (typeof msg.edgeAutoHide === "boolean") hudPrefs.edgeAutoHide = msg.edgeAutoHide;
+      applyEdgeStripVisuals();
+      syncTickTimer();
+      syncCalmAnimationFreeze();
+      if (!nextHidden && lastPayloadCompact && !shouldRequestCompact()) {
+        pollNow(true);
+      }
+      if (dockChanged) {
+        saveHudPrefs({ edgeDock: nextDock });
+      }
+    } else if (evtName === "workArea") {
       syncHostWorkArea(msg);
       if (isValidHudCoord(msg.winX)) hudPrefs.x = Math.round(msg.winX);
       if (isValidHudCoord(msg.winY)) hudPrefs.y = Math.round(msg.winY);
       if (isValidPhysCoord(msg.physX)) hudPrefs.physX = Math.round(msg.physX);
       if (isValidPhysCoord(msg.physY)) hudPrefs.physY = Math.round(msg.physY);
+      if (msg.edgeDock === "left" || msg.edgeDock === "right" || msg.edgeDock === "none") {
+        edgeDockLive = msg.edgeDock;
+        hudPrefs.edgeDock = msg.edgeDock;
+      }
+      if (typeof msg.edgeHidden === "boolean") {
+        edgeHidden = Boolean(msg.edgeHidden && edgeDockLive !== "none");
+        applyEdgeStripVisuals();
+      }
       scheduleHudResize();
     } else if (evtName === "moved") {
       const availChanged = syncHostWorkArea(msg);
@@ -1485,13 +1639,21 @@
       if (hasValidPhysX) hudPrefs.physX = Math.round(msg.physX);
       if (hasValidPhysY) hudPrefs.physY = Math.round(msg.physY);
       if (typeof msg.anchorCorner === "string" && msg.anchorCorner) hudPrefs.anchorCorner = msg.anchorCorner;
+      if (msg.edgeDock === "left" || msg.edgeDock === "right" || msg.edgeDock === "none") {
+        edgeDockLive = msg.edgeDock;
+        hudPrefs.edgeDock = msg.edgeDock;
+      }
+      if (typeof msg.edgeHidden === "boolean") {
+        edgeHidden = Boolean(msg.edgeHidden && edgeDockLive !== "none");
+        applyEdgeStripVisuals();
+      }
       prefsDirtyUntil = Date.now() + 1600;
       if (hudPrefs.viewMode === "stack" && availChanged) scheduleHudResize();
       if (hasValidX || hasValidY || hasValidPhysX || hasValidPhysY) {
         if (moveSaveTimer) clearTimeout(moveSaveTimer);
         moveSaveTimer = setTimeout(() => {
           moveSaveTimer = null;
-          const patch = { anchorCorner: hudPrefs.anchorCorner };
+          const patch = { anchorCorner: hudPrefs.anchorCorner, edgeDock: hudPrefs.edgeDock || "none" };
           if (isValidHudCoord(hudPrefs.x)) patch.x = hudPrefs.x;
           if (isValidHudCoord(hudPrefs.y)) patch.y = hudPrefs.y;
           if (isValidPhysCoord(hudPrefs.physX)) patch.physX = hudPrefs.physX;
@@ -1761,9 +1923,33 @@
     return Math.ceil(Math.max(scrollH, node.style.maxHeight && node.style.maxHeight !== "none" ? 0 : rectH));
   }
 
+  function applyEdgeStripVisuals() {
+    const cu = el("capsuleUnit");
+    if (!cu) return;
+    const isStrip = Boolean(isHudMode && edgeHidden && (edgeDockLive === "left" || edgeDockLive === "right"));
+    cu.classList.toggle("mode-edge-strip", isStrip);
+    cu.classList.toggle("edge-left", isStrip && edgeDockLive === "left");
+    cu.classList.toggle("edge-right", isStrip && edgeDockLive === "right");
+    cu.classList.toggle("is-offline", Boolean(isConnOffline));
+  }
+
   function computeIntrinsicHudSize() {
-    const targetW = clamp(Math.round(num(hudPrefs.width, HUD_DEFAULT_WIDTH)), HUD_MIN_WIDTH, HUD_MAX_WIDTH);
     const capsuleEl = el("capsuleUnit");
+    if (hudPrefs.viewMode === "icon") {
+      if (isHudMode && !hasWebViewBridge()) {
+        capsuleEl.style.width = `${HUD_ICON_SIZE}px`;
+        capsuleEl.style.height = `${HUD_ICON_SIZE}px`;
+      }
+      return {
+        width: HUD_ICON_SIZE,
+        height: HUD_ICON_SIZE,
+        lockTop: true,
+        idleOpen: false,
+        minHeight: HUD_ICON_SIZE,
+      };
+    }
+
+    const targetW = clamp(Math.round(num(hudPrefs.width, HUD_DEFAULT_WIDTH)), HUD_MIN_WIDTH, HUD_MAX_WIDTH);
     if (isHudMode && !hasWebViewBridge()) {
       capsuleEl.style.width = `${targetW}px`;
     }
@@ -1963,6 +2149,9 @@
   function syncExpansionStateAfterUserAction() {
     el("settingsDrawer").classList.toggle("open", settingsOpen);
     el("pillSettingsBtn").classList.toggle("active", settingsOpen);
+    if (isHudMode) {
+      HostWindowBridge.setEdgeHold(lastAlertCount > 0, settingsOpen);
+    }
     if (lastFullPayload) {
       renderMultiTasks(lastFullPayload, { localOnlyPrefs: true });
       if (lastPayloadCompact && !shouldRequestCompact()) {
@@ -1972,7 +2161,7 @@
     }
     const shouldExpand = Boolean(settingsOpen);
     if (isHudMode) {
-      const nextVm = shouldExpand ? "stack" : "pill";
+      const nextVm = shouldExpand ? "stack" : ((manualIconMinimized || hudPrefs.idleAutoIcon !== false) ? "icon" : "pill");
       if (hudPrefs.viewMode !== nextVm) {
         hudPrefs.viewMode = nextVm;
         lastSentSize = { w: 0, h: 0, anchor: "", mode: "", idleOpen: false };
@@ -1980,6 +2169,7 @@
         saveHudPrefs({ viewMode: nextVm });
       }
       el("capsuleUnit").classList.toggle("expanded", shouldExpand);
+      el("capsuleUnit").classList.toggle("mode-icon", nextVm === "icon");
       if (!shouldExpand && !hasWebViewBridge()) el("capsuleUnit").style.height = "";
       scheduleHudResize();
     } else {
@@ -1991,15 +2181,42 @@
     }
   }
 
+  function enterMinimalIconMode() {
+    if (!isHudMode) return;
+    settingsOpen = false;
+    manualIdleExpanded = false;
+    manualIconMinimized = true;
+    syncExpansionStateAfterUserAction();
+  }
+
+  function exitMinimalIconMode() {
+    if (!isHudMode) return;
+    manualIconMinimized = false;
+    if (lastHasActiveCards) {
+      manualActiveCollapsed = false;
+    } else if (lastIdleCandidates.length > 0 || lastTotalIdleCount > 0) {
+      manualIdleExpanded = true;
+    } else {
+      settingsOpen = true;
+    }
+    syncExpansionStateAfterUserAction();
+  }
+
   function toggleCapsuleExpandCollapse() {
     const cu = el("capsuleUnit");
+    if (isHudMode && hudPrefs.viewMode === "icon") {
+      exitMinimalIconMode();
+      return;
+    }
     if (cu && cu.classList.contains("expanded")) {
       settingsOpen = false;
       if (lastHasActiveCards) manualActiveCollapsed = true;
       else manualIdleExpanded = false;
     } else {
+      manualIconMinimized = false;
       if (lastHasActiveCards) manualActiveCollapsed = false;
       else if (lastIdleCandidates.length > 0 || lastTotalIdleCount > 0) manualIdleExpanded = true;
+      else if (isHudMode) settingsOpen = true;
       else return;
     }
     syncExpansionStateAfterUserAction();
@@ -2011,11 +2228,25 @@
     let lastMouseUpHandledAt = 0;
     let lastDragTriggeredAt = 0;
 
+    const handlePillTap = (startedOnBrand) => {
+      if (isHudMode && edgeHidden) return;
+      if (isHudMode && hudPrefs.viewMode === "icon") {
+        exitMinimalIconMode();
+        return;
+      }
+      if (isHudMode && startedOnBrand) {
+        enterMinimalIconMode();
+        return;
+      }
+      toggleCapsuleExpandCollapse();
+    };
+
     if (isHudMode) {
       pillEl.addEventListener("mousedown", (e) => {
         if (e.button !== 0) return;
         if (e.target instanceof Element && e.target.closest("[data-no-drag]")) return;
         const downX = e.screenX, downY = e.screenY;
+        const startedOnBrand = Boolean(e.target instanceof Element && e.target.closest("#pillBrandMini"));
         let dragged = false;
         const cleanup = () => {
           window.removeEventListener("mousemove", onMove);
@@ -2035,7 +2266,7 @@
           if (ev.button === 0 && !dragged && Math.hypot(ev.screenX - downX, ev.screenY - downY) < 4) {
             if (!(ev.target instanceof Element && ev.target.closest("[data-no-drag]"))) {
               lastMouseUpHandledAt = Date.now();
-              toggleCapsuleExpandCollapse();
+              handlePillTap(startedOnBrand);
             }
           }
         };
@@ -2049,7 +2280,8 @@
       if (isHudMode) {
         if (Date.now() - lastMouseUpHandledAt < 250 || Date.now() - lastDragTriggeredAt < 400) return;
       }
-      toggleCapsuleExpandCollapse();
+      const clickedBrand = Boolean(e.target instanceof Element && e.target.closest("#pillBrandMini"));
+      handlePillTap(clickedBrand);
     });
   })();
 
@@ -2645,8 +2877,12 @@
       refs,
       task: null,
       drawerMode: "",
-      swarmExpanded: true,
+      swarmExpanded: false,
       swarmUserToggled: false,
+      inactiveSubsExpanded: false,
+      inactiveToggleEl: null,
+      inactiveLabelEl: null,
+      inactiveRightEl: null,
       openSubIds: new Set(),
       subNodes: new Map(),
       hintText: "",
@@ -3049,6 +3285,24 @@
     );
   }
 
+  function ensureInactiveToggleNode(rec) {
+    if (rec.inactiveToggleEl) return rec.inactiveToggleEl;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sub-inactive-toggle";
+    btn.innerHTML = `<span class="sub-inactive-toggle-left"></span><span class="sub-inactive-toggle-right"></span>`;
+    rec.inactiveToggleEl = btn;
+    rec.inactiveLabelEl = btn.querySelector(".sub-inactive-toggle-left");
+    rec.inactiveRightEl = btn.querySelector(".sub-inactive-toggle-right");
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      rec.inactiveSubsExpanded = !rec.inactiveSubsExpanded;
+      renderCardSubagents(rec);
+      scheduleHudResize();
+    });
+    return btn;
+  }
+
   function renderCardSubagents(rec) {
     const t = rec.task;
     const { subSection, swarmBar, swarmLeft, swarmSpeed, swarmChevron, subList } = rec.refs;
@@ -3063,8 +3317,12 @@
     subSection.classList.add("visible");
 
     const ss = t.swarmSummary;
-    if (!rec.swarmUserToggled && (t.bucket === "RUNNING" || t.bucket === "ALERT" || ss.runningCount > 0)) {
-      rec.swarmExpanded = true;
+    const hasActiveSub = ss.runningCount > 0;
+    if (!rec.swarmUserToggled) {
+      rec.swarmExpanded = hasActiveSub;
+    }
+    if (!hasActiveSub) {
+      rec.inactiveSubsExpanded = false;
     }
 
     swarmBar.classList.add("visible");
@@ -3076,8 +3334,25 @@
     applySwarmHeaderSpeedBadge(swarmSpeed, ss.liveTokensPerSec, ss.anyWaitingTtft, ss.anyGenerating, ss.runningCount);
     setTextIfChanged(swarmChevron, rec.swarmExpanded ? "▴" : "▾");
 
-    const visibleSubs = rec.swarmExpanded ? subs : subs.filter((s) => s.hasError);
-    if (visibleSubs.length === 0) {
+    let activeSubs = [];
+    let inactiveSubs = [];
+    let showInactiveFoldRow = false;
+    let visibleSubs = [];
+
+    if (!rec.swarmExpanded) {
+      visibleSubs = subs.filter((s) => s.hasError);
+    } else if (hasActiveSub) {
+      for (const s of subs) {
+        if (s.running || s.hasError) activeSubs.push(s);
+        else inactiveSubs.push(s);
+      }
+      showInactiveFoldRow = inactiveSubs.length > 0;
+      visibleSubs = rec.inactiveSubsExpanded ? activeSubs.concat(inactiveSubs) : activeSubs;
+    } else {
+      visibleSubs = subs;
+    }
+
+    if (visibleSubs.length === 0 && !showInactiveFoldRow) {
       subList.style.display = "none";
       return;
     }
@@ -3091,8 +3366,9 @@
 
     const nowPerf = performance.now();
     const activeIds = new Set();
+    const orderedNodes = [];
 
-    visibleSubs.forEach((sub, idx) => {
+    const bindSubNode = (sub, idx) => {
       const scid = sub.conversationId || `idx_${idx}`;
       activeIds.add(scid);
       let sNode = rec.subNodes.get(scid);
@@ -3192,10 +3468,33 @@
       } else {
         sNode.detEl.classList.remove("open");
       }
+      orderedNodes.push(sNode.wrap);
+    };
 
-      const curChild = subList.children[idx];
-      if (curChild !== sNode.wrap) {
-        subList.insertBefore(sNode.wrap, curChild || null);
+    if (showInactiveFoldRow) {
+      activeSubs.forEach((sub, idx) => bindSubNode(sub, idx));
+      const toggleBtn = ensureInactiveToggleNode(rec);
+      let inactiveTok = 0;
+      for (const s of inactiveSubs) inactiveTok += num(s.tokenUsage && s.tokenUsage.netTokens, 0);
+      const tokPart = inactiveTok > 0 ? ` · ${fmtTok(inactiveTok)}` : "";
+      setTextIfChanged(rec.inactiveLabelEl, `已结束 / 待命 ${inactiveSubs.length} 个${tokPart}`);
+      setTextIfChanged(rec.inactiveRightEl, rec.inactiveSubsExpanded ? "收起 ▴" : "展开 ▾");
+      toggleBtn.setAttribute("aria-expanded", String(Boolean(rec.inactiveSubsExpanded)));
+      orderedNodes.push(toggleBtn);
+      if (rec.inactiveSubsExpanded) {
+        inactiveSubs.forEach((sub, idx) => bindSubNode(sub, activeSubs.length + idx));
+      }
+    } else {
+      if (rec.inactiveToggleEl && rec.inactiveToggleEl.parentNode === subList) {
+        subList.removeChild(rec.inactiveToggleEl);
+      }
+      visibleSubs.forEach((sub, idx) => bindSubNode(sub, idx));
+    }
+
+    orderedNodes.forEach((domNode, i) => {
+      const curChild = subList.children[i];
+      if (curChild !== domNode) {
+        subList.insertBefore(domNode, curChild || null);
       }
     });
 
@@ -3489,6 +3788,9 @@
     if (!opts.localOnlyPrefs && Date.now() > prefsDirtyUntil && !isUserNativeResizing) {
       const src = { ...cfgHud, ...hw };
       if (typeof src.alwaysOnTop === "boolean") hudPrefs.alwaysOnTop = src.alwaysOnTop;
+      if (typeof src.idleAutoIcon === "boolean") hudPrefs.idleAutoIcon = src.idleAutoIcon;
+      if (typeof src.edgeAutoHide === "boolean") hudPrefs.edgeAutoHide = src.edgeAutoHide;
+      if (src.edgeDock === "none" || src.edgeDock === "left" || src.edgeDock === "right") hudPrefs.edgeDock = src.edgeDock;
       if (typeof src.opacity === "number" && src.opacity >= 0.5 && src.opacity <= 1) hudPrefs.opacity = src.opacity;
       if (typeof src.width === "number" && src.width >= HUD_MIN_WIDTH && src.width <= HUD_MAX_WIDTH) hudPrefs.width = Math.round(src.width);
       if (src.customHeight === null || src.customHeight === 0) hudPrefs.customHeight = null;
@@ -3580,16 +3882,29 @@
     if (prevHadActiveCards !== hasActiveCards) {
       manualIdleExpanded = false;
       manualActiveCollapsed = false;
+      if (hasActiveCards) {
+        manualIconMinimized = false;
+      }
       prevHadActiveCards = hasActiveCards;
     }
+    if (alertCount > 0 && alertCount > prevAlertCount) {
+      manualIconMinimized = false;
+      manualActiveCollapsed = false;
+    }
+    prevAlertCount = alertCount;
     if (lastTotalIdleCount === 0) {
       manualIdleExpanded = false;
     }
     lastHasActiveCards = hasActiveCards;
 
-    const showActiveStack = hasActiveCards && !manualActiveCollapsed;
-    const showIdleStandalone = !hasActiveCards && manualIdleExpanded && lastTotalIdleCount > 0;
+    const showActiveStack = hasActiveCards && !manualActiveCollapsed && !(isHudMode && manualIconMinimized);
+    const showIdleStandalone = !hasActiveCards && manualIdleExpanded && lastTotalIdleCount > 0 && !(isHudMode && manualIconMinimized);
     const shouldBeExpanded = Boolean(settingsOpen || showActiveStack || showIdleStandalone);
+    const isIconMode = Boolean(
+      isHudMode &&
+      !shouldBeExpanded &&
+      (manualIconMinimized || (!hasActiveCards && hudPrefs.idleAutoIcon !== false))
+    );
     const isCollapsed = !shouldBeExpanded;
 
     lastRunningCount = runningCount;
@@ -3681,13 +3996,14 @@
     }
 
     if (isHudMode) {
-      const nextVm = shouldBeExpanded ? "stack" : "pill";
+      const nextVm = shouldBeExpanded ? "stack" : (isIconMode ? "icon" : "pill");
       if (hudPrefs.viewMode !== nextVm) {
         hudPrefs.viewMode = nextVm;
         lastSentSize = { w: 0, h: 0, anchor: "", mode: "", idleOpen: false };
         if (nextVm === "stack") stackDomDirty = false;
         saveHudPrefs({ viewMode: nextVm });
       }
+      HostWindowBridge.setEdgeHold(alertCount > 0, settingsOpen);
     } else {
       embedCollapsed = !shouldBeExpanded;
     }
@@ -3698,14 +4014,22 @@
     const capsuleUnit = el("capsuleUnit");
     capsuleUnit.classList.add("visible");
     capsuleUnit.classList.toggle("expanded", shouldBeExpanded);
+    capsuleUnit.classList.toggle("mode-icon", isIconMode);
+    capsuleUnit.classList.toggle("is-running", runningCount > 0);
     capsuleUnit.classList.toggle("has-global-alert", alertCount > 0);
-    if (!shouldBeExpanded && isHudMode && !hasWebViewBridge()) {
+    applyEdgeStripVisuals();
+    if (!shouldBeExpanded && !isIconMode && isHudMode && !hasWebViewBridge()) {
       capsuleUnit.style.height = "";
     }
 
+    const connDotEl = el("connDot");
+    if (connDotEl) {
+      connDotEl.classList.toggle("alert", !isConnOffline && alertCount > 0);
+    }
+
     const pill = el("pillShell");
-    pill.classList.toggle("no-expand", !hasActiveCards && lastTotalIdleCount === 0 && !settingsOpen);
-    pill.classList.toggle("idle-dim", isCollapsed && alertCount === 0 && runningCount === 0);
+    pill.classList.toggle("no-expand", !isHudMode && !hasActiveCards && lastTotalIdleCount === 0 && !settingsOpen);
+    pill.classList.toggle("idle-dim", isCollapsed && !isIconMode && alertCount === 0 && runningCount === 0);
     el("pillDot").className = "pill-dot" + (alertCount > 0 ? " alert" : (runningCount > 0 ? " running" : ""));
 
     const alertTag = el("pillAlertTag");
@@ -3729,6 +4053,15 @@
     const tpsGroupEl = el("pillTpsGroup");
     const nextTpsCls = "pill-tps-group" + (globalTpsStateCls === "idle" ? "" : " " + globalTpsStateCls);
     if (tpsGroupEl.className !== nextTpsCls) tpsGroupEl.className = nextTpsCls;
+    if (isHudMode) {
+      const brandEl = el("pillBrandMini");
+      const iconTip = isIconMode
+        ? `Flow Pilot · ${pillStatusStr}${displayLiveTps > 0 ? " · " + globalTpsValText : ""}（单击展开，拖动可贴边隐藏）`
+        : "单击缩为最小图标";
+      if (brandEl && brandEl.title !== iconTip) brandEl.title = iconTip;
+      if (isIconMode && pill.title !== iconTip) pill.title = iconTip;
+      else if (!isIconMode && pill.title) pill.title = "";
+    }
 
     /* Short-Circuit when Collapsed */
     if (isCollapsed) {
@@ -3813,7 +4146,7 @@
     if (!isHudMode) {
       return Boolean(hudRuntimeRunning || embedCollapsed);
     }
-    return hudPrefs.viewMode === "pill";
+    return hudPrefs.viewMode === "pill" || hudPrefs.viewMode === "icon" || edgeHidden;
   }
 
   function buildEventsUrl() {
@@ -3950,6 +4283,7 @@
         el("connDot").classList.remove("offline");
         el("dockConnDot").classList.remove("offline");
         el("connDot").title = "实时流运行正常";
+        applyEdgeStripVisuals();
         if (!sseSource) {
           sseBackoffMs = SSE_BACKOFF_MIN_MS;
           connectEventStream();
@@ -3986,6 +4320,7 @@
         isConnOffline = true;
         el("connDot").classList.add("offline");
         el("dockConnDot").classList.add("offline");
+        applyEdgeStripVisuals();
       }
       if (err && err.status === 401) {
         if (tryAuthRecoveryReload()) return;
@@ -4015,6 +4350,14 @@
 
     el("toggleAlwaysOnTop").classList.toggle("on", Boolean(hudPrefs.alwaysOnTop));
     el("toggleAlwaysOnTop").setAttribute("aria-checked", String(Boolean(hudPrefs.alwaysOnTop)));
+
+    const autoIconOn = hudPrefs.idleAutoIcon !== false;
+    el("toggleIdleAutoIcon").classList.toggle("on", autoIconOn);
+    el("toggleIdleAutoIcon").setAttribute("aria-checked", String(autoIconOn));
+
+    const edgeHideOn = hudPrefs.edgeAutoHide !== false;
+    el("toggleEdgeAutoHide").classList.toggle("on", edgeHideOn);
+    el("toggleEdgeAutoHide").setAttribute("aria-checked", String(edgeHideOn));
 
     const isManualH = typeof hudPrefs.customHeight === "number" && hudPrefs.customHeight >= HUD_STACK_MIN_H;
     const resetBtn = el("resetHeightBtn");
@@ -4156,6 +4499,27 @@
     const next = !hudPrefs.alwaysOnTop;
     HostWindowBridge.setTopMost(next);
     saveHudPrefs({ alwaysOnTop: next });
+  });
+  bindSwitchKey(el("toggleIdleAutoIcon"), () => {
+    const next = !(hudPrefs.idleAutoIcon !== false);
+    hudPrefs.idleAutoIcon = next;
+    if (!next && !lastHasActiveCards && !manualIconMinimized) {
+      hudPrefs.viewMode = "pill";
+    }
+    saveHudPrefs({ idleAutoIcon: next });
+    if (lastFullPayload) renderMultiTasks(lastFullPayload, { localOnlyPrefs: true });
+  });
+  bindSwitchKey(el("toggleEdgeAutoHide"), () => {
+    const next = !(hudPrefs.edgeAutoHide !== false);
+    hudPrefs.edgeAutoHide = next;
+    HostWindowBridge.setEdgeAutoHide(next);
+    const patch = next ? { edgeAutoHide: true } : { edgeAutoHide: false, edgeDock: "none" };
+    if (!next) {
+      edgeDockLive = "none";
+      edgeHidden = false;
+      applyEdgeStripVisuals();
+    }
+    saveHudPrefs(patch);
   });
 
   el("thresholdGroup").querySelectorAll(".seg-btn").forEach((btn) => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.9.0 (`python -S -B -u` ready)."""
+"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.10.0 (`python -S -B -u` ready)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "3.9.1"
+SERVER_VERSION = "3.10.0"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
 MAX_BATCH_ITEMS = 15

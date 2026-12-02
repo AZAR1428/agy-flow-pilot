@@ -229,5 +229,11 @@ sc_p.write_text(json.dumps(sc, ensure_ascii=False, indent=2) + '\n', 'utf-8')
 '@ | & $pyExe -S -B - $destDir $pyExe $globalHooksPath
 if ($LASTEXITCODE -ne 0) { throw "Flow Pilot 配置写入失败 (exit $LASTEXITCODE)" }
 
-Write-Host "[Flow Pilot v3.9.1] 安装完成: $destDir" -ForegroundColor Green
-Write-Host "[Flow Pilot v3.9.1] 已绑定 Python: $pyExe" -ForegroundColor Cyan
+$installedVer = 'unknown'
+try {
+    $mObj = Get-Content -LiteralPath (Join-Path $destDir 'plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($mObj -and $mObj.version) { $installedVer = [string]$mObj.version }
+} catch {}
+
+Write-Host "[Flow Pilot v$installedVer] 安装完成: $destDir" -ForegroundColor Green
+Write-Host "[Flow Pilot v$installedVer] 已绑定 Python: $pyExe" -ForegroundColor Cyan

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultra-lightweight HTTP Sidecar Gateway, Peer Bus & Desktop HUD Supervisor for Flow Pilot v3.9.1."""
+"""Ultra-lightweight HTTP Sidecar Gateway, Peer Bus & Desktop HUD Supervisor for Flow Pilot v3.10.0."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ if str(THIS_DIR) not in sys.path:
 
 from engine import FlowPilotEngine, _stat_mtime_ns  # noqa: E402
 
-APP_VERSION = "3.9.1"
+APP_VERSION = "3.10.0"
 HUD_MUTEX_NAME = "Local\\AgyFlowPilot_DesktopHud_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000
 _FALLBACK_HTML = (
@@ -708,7 +708,10 @@ class _DesktopHudManager:
             popen_kwargs["creationflags"] = CREATE_NO_WINDOW
 
         if host_exe.is_file():
-            cmd = [str(host_exe), "--parent-pid", str(os.getpid()), "--port", str(self.bound_port), "--view-mode", "pill"]
+            hud_cfg = self.engine.get_config_snapshot().get("hud") or {}
+            saved_vm = str(hud_cfg.get("viewMode") or "").strip().lower()
+            init_vm = saved_vm if saved_vm in ("icon", "pill", "stack") else ("icon" if bool(hud_cfg.get("idleAutoIcon", True)) else "pill")
+            cmd = [str(host_exe), "--parent-pid", str(os.getpid()), "--port", str(self.bound_port), "--view-mode", init_vm]
             popen_kwargs["cwd"] = str(host_exe.parent)
             kind = "webview2_native"
         else:
@@ -975,7 +978,7 @@ class _DesktopHudManager:
             return {"ok": True, "action": "flash", "hudWindow": self.get_status()}
 
         if action == "reset_position":
-            cfg_res = self.engine.update_config({"x": None, "y": None, "physX": None, "physY": None, "anchorCorner": "top-right", "width": 388, "customHeight": None})
+            cfg_res = self.engine.update_config({"x": None, "y": None, "physX": None, "physY": None, "anchorCorner": "top-right", "width": 388, "customHeight": None, "edgeDock": "none"})
             enabled_after = bool((cfg_res.get("config", {}).get("hud") or {}).get("enabled", False))
             self._log_hud_event(
                 "action_reset_position",
@@ -1000,6 +1003,10 @@ class _DesktopHudManager:
             top_val = bool(cfg_res["config"]["hud"].get("alwaysOnTop", True))
             if not self._send_stdin_cmd({"cmd": "setTopMost", "alwaysOnTop": top_val}) and not local_only and self.peer_coord.has_remote_peers():
                 self._forward_to_hud_owner({"action": "update_prefs", "alwaysOnTop": top_val})
+        if "edgeAutoHide" in prefs_dict or "edgeAutoHide" in body:
+            edge_val = bool(cfg_res["config"]["hud"].get("edgeAutoHide", True))
+            if not self._send_stdin_cmd({"cmd": "setEdgeAutoHide", "edgeAutoHide": edge_val}) and not local_only and self.peer_coord.has_remote_peers():
+                self._forward_to_hud_owner({"action": "update_prefs", "edgeAutoHide": edge_val})
         if "enabled" in prefs_dict or "enabled" in body:
             self._wake_event.set()
         return self._cfg_resp(action, cfg_res)
