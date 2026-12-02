@@ -478,11 +478,19 @@ namespace AgyFlowPilot
         private DateTime? _edgeHoverOutsideSinceUtc;
         private System.Windows.Forms.Timer _edgePollTimer;
         private System.Windows.Forms.Timer _edgeAnimTimer;
-        private NativeMethods.RECT _edgeAnimStartRect;
-        private NativeMethods.RECT _edgeAnimTargetRect;
+        private System.Windows.Forms.Timer _edgeReadyTimeoutTimer;
+        private int _edgeAnimStartX;
+        private int _edgeAnimTargetX;
+        private int _edgeAnimY;
+        private NativeMethods.RECT _edgeAnimWork;
+        private uint _edgeAnimDpi;
+        private NativeMethods.RECT _edgeAnimStripFinalRect;
+        private bool _edgeAnimHiding;
         private int _edgeAnimStep;
         private int _edgeAnimTotalSteps;
         private bool _edgeAnimActive;
+        private bool _edgeWaitingReady;
+        private int _edgeReadySeq;
         private string _viewMode;
         private string _anchorCorner;
         private int _logicalWidth;
@@ -1096,6 +1104,15 @@ namespace AgyFlowPilot
                     }
                     break;
 
+                case "edgeready":
+                case "edge_ready":
+                    if (payload != null)
+                    {
+                        int seq = (int)Math.Round(GetDoubleField(payload, 0, "seq"));
+                        OnEdgeWebReady(seq);
+                    }
+                    break;
+
                 case "flashlocate":
                 case "flash":
                     LogHostEvent("cmd_received", "cmd=" + normalizedCmd);
@@ -1470,11 +1487,10 @@ namespace AgyFlowPilot
                 ? "top-left"
                 : ((_edgeDock == "right") ? "top-right" : NormalizeAnchor(!string.IsNullOrEmpty(anchorOverride) ? anchorOverride : _anchorCorner));
 
-            if (_edgeHidden && _edgeDock != "none" && !_edgeAlertHold)
+            if (_edgeAnimActive || (_edgeHidden && _edgeDock != "none" && !_edgeAlertHold))
             {
                 return;
             }
-            StopEdgeAnimation();
 
             _currentDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
             double scale = (_currentDpi >= 72 ? _currentDpi : 96u) / 96.0;
@@ -1785,12 +1801,22 @@ namespace AgyFlowPilot
 
         private void EmitEdgeStateEvent()
         {
+            EmitEdgeStateEvent(false, 0);
+        }
+
+        private void EmitEdgeStateEvent(bool awaitReady, int seq)
+        {
             Dictionary<string, object> dict = new Dictionary<string, object>();
             dict["event"] = "edgeState";
             dict["dock"] = _edgeDock ?? "none";
             dict["edgeDock"] = _edgeDock ?? "none";
             dict["hidden"] = _edgeHidden;
             dict["edgeAutoHide"] = _edgeAutoHide;
+            if (awaitReady)
+            {
+                dict["awaitReady"] = true;
+                dict["seq"] = seq;
+            }
             PostJsonToWeb(_json.Serialize(dict));
         }
 
@@ -2585,7 +2611,14 @@ namespace AgyFlowPilot
                 try { _edgeAnimTimer.Dispose(); } catch { }
                 _edgeAnimTimer = null;
             }
+            if (_edgeReadyTimeoutTimer != null)
+            {
+                try { _edgeReadyTimeoutTimer.Stop(); } catch { }
+                try { _edgeReadyTimeoutTimer.Dispose(); } catch { }
+                _edgeReadyTimeoutTimer = null;
+            }
             _edgeAnimActive = false;
+            _edgeWaitingReady = false;
         }
 
         private void ApplyEdgeAutoHideSetting(bool enabled)
@@ -2648,9 +2681,14 @@ namespace AgyFlowPilot
         private void StopEdgeAnimation()
         {
             _edgeAnimActive = false;
+            _edgeWaitingReady = false;
             if (_edgeAnimTimer != null)
             {
                 try { _edgeAnimTimer.Stop(); } catch { }
+            }
+            if (_edgeReadyTimeoutTimer != null)
+            {
+                try { _edgeReadyTimeoutTimer.Stop(); } catch { }
             }
         }
 
@@ -2662,11 +2700,23 @@ namespace AgyFlowPilot
                 SyncEdgePollTimer();
                 return;
             }
-            if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove || _edgeAnimActive) return;
+            if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove) return;
+            if (_edgeAnimActive && !_edgeAnimHiding) return;
 
             NativeMethods.POINT pt;
             NativeMethods.RECT winRect;
             if (!NativeMethods.GetCursorPos(out pt) || !NativeMethods.GetWindowRect(this.Handle, out winRect)) return;
+
+            if (_edgeAnimActive && _edgeAnimHiding)
+            {
+                bool backInside = (pt.X >= winRect.Left - 4 && pt.X <= winRect.Right + 4
+                    && pt.Y >= winRect.Top - 4 && pt.Y <= winRect.Bottom + 4);
+                if (backInside || _edgeAlertHold || _edgeInteractionHold)
+                {
+                    SetEdgeHidden(false, true, "hover_reverse");
+                }
+                return;
+            }
 
             DateTime now = DateTime.UtcNow;
             if (_edgeHidden)
@@ -2742,46 +2792,180 @@ namespace AgyFlowPilot
             return new NativeMethods.RECT { Left = newX, Top = newY, Right = newX + targetW, Bottom = newY + targetH };
         }
 
+        internal static int ComputeEdgeTuckedX(
+            string edgeDock,
+            int windowPhysW,
+            NativeMethods.RECT work,
+            uint dpi)
+        {
+            uint safeDpi = dpi >= 72 ? dpi : 96u;
+            double scale = safeDpi / 96.0;
+            int stripW = Math.Max(4, (int)Math.Ceiling(EdgeStripLogicalWidth * scale - 1e-6));
+            int safeW = Math.Max(stripW, windowPhysW);
+            return string.Equals(edgeDock, "left", StringComparison.OrdinalIgnoreCase)
+                ? (work.Left - safeW + stripW)
+                : (work.Right - stripW);
+        }
+
+        private void StartEdgeGlideTimer()
+        {
+            _edgeWaitingReady = false;
+            if (_edgeReadyTimeoutTimer != null)
+            {
+                try { _edgeReadyTimeoutTimer.Stop(); } catch { }
+            }
+            if (!_edgeAnimActive || IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            _edgeAnimStep = 0;
+            _edgeAnimTotalSteps = (Math.Abs(_edgeAnimTargetX - _edgeAnimStartX) <= 64) ? 6 : 8;
+            if (_edgeAnimTimer == null)
+            {
+                _edgeAnimTimer = new System.Windows.Forms.Timer { Interval = 12 };
+                _edgeAnimTimer.Tick += OnEdgeAnimTick;
+            }
+            _edgeAnimTimer.Start();
+        }
+
+        private void OnEdgeWebReady(int seq)
+        {
+            if (!_edgeAnimActive || !_edgeWaitingReady) return;
+            if (seq != 0 && seq != _edgeReadySeq) return;
+            StartEdgeGlideTimer();
+        }
+
+        private void MoveWindowPositionOnly(int x, int y)
+        {
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            _suppressDpiSuggestedRect = true;
+            _dpiTransitionTargetDpi = (_edgeAnimDpi >= 72) ? _edgeAnimDpi : _currentDpi;
+            _dpiTransitionTargetWork = _edgeAnimWork;
+            _hasDpiTransitionWork = (_edgeAnimWork.Width > 0 && _edgeAnimWork.Height > 0);
+            try
+            {
+                NativeMethods.SetWindowPos(
+                    this.Handle,
+                    _alwaysOnTop ? NativeMethods.HWND_TOPMOST : IntPtr.Zero,
+                    x, y, 0, 0,
+                    NativeMethods.SWP_NOSIZE
+                    | (_alwaysOnTop ? 0u : NativeMethods.SWP_NOZORDER)
+                    | NativeMethods.SWP_NOACTIVATE
+                    | NativeMethods.SWP_NOOWNERZORDER);
+            }
+            finally
+            {
+                _hasDpiTransitionWork = false;
+                _dpiTransitionTargetDpi = 0;
+                _suppressDpiSuggestedRect = false;
+            }
+        }
+
         private void SetEdgeHidden(bool hide, bool animate, string reason)
         {
             if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
             if (hide && (!_edgeAutoHide || _edgeDock == "none")) return;
+
+            bool wasMidHide = (_edgeAnimActive && _edgeAnimHiding);
             if (_edgeHidden == hide && !_edgeAnimActive) return;
 
             StopEdgeAnimation();
-            _edgeHidden = hide;
             _edgeHoverInsideSinceUtc = null;
             _edgeHoverOutsideSinceUtc = null;
 
             NativeMethods.RECT curRect = GetCurrentWindowRectSafe();
-            _currentDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
-            NativeMethods.RECT work = GetSafeWindowWorkArea();
-            NativeMethods.RECT targetRect = hide
-                ? ComputeEdgeStripRect(_edgeDock, curRect.Top, work, _currentDpi)
-                : ComputeExpandedEdgeRect(curRect, work, _currentDpi);
+            uint dpi = (_edgeAnimDpi >= 72 && wasMidHide) ? _edgeAnimDpi : NativeMethods.GetSafeDpiForWindow(this.Handle);
+            _currentDpi = dpi;
+            NativeMethods.RECT work = (wasMidHide && _edgeAnimWork.Width > 0 && _edgeAnimWork.Height > 0)
+                ? _edgeAnimWork
+                : GetSafeWindowWorkArea();
 
-            EmitEdgeStateEvent();
+            bool canAnim = animate && SystemInformation.IsMenuAnimationEnabled;
 
-            bool useAnim = animate && SystemInformation.IsMenuAnimationEnabled
-                && (Math.Abs(targetRect.Width - curRect.Width) > 4 || Math.Abs(targetRect.Height - curRect.Height) > 4);
-            if (!useAnim)
+            if (hide)
             {
-                ApplyWindowRectImmediate(targetRect, work, _currentDpi);
-                if (!hide) EmitWorkAreaIfChanged(false);
+                NativeMethods.RECT stripRect = ComputeEdgeStripRect(_edgeDock, curRect.Top, work, dpi);
+                int tuckedX = ComputeEdgeTuckedX(_edgeDock, curRect.Width, work, dpi);
+                _edgeHidden = true;
+
+                if (!canAnim || Math.Abs(tuckedX - curRect.Left) <= 2)
+                {
+                    EmitEdgeStateEvent(false, 0);
+                    ApplyWindowRectImmediate(stripRect, work, dpi);
+                    return;
+                }
+
+                // Tear-free hide: keep full pre-rendered panel intact, glide via pure SWP_NOSIZE,
+                // then silently switch to 6x36 strip once off the outer bezel.
+                _edgeAnimHiding = true;
+                _edgeAnimStartX = curRect.Left;
+                _edgeAnimTargetX = tuckedX;
+                _edgeAnimY = curRect.Top;
+                _edgeAnimWork = work;
+                _edgeAnimDpi = dpi;
+                _edgeAnimStripFinalRect = stripRect;
+                _edgeAnimActive = true;
+                StartEdgeGlideTimer();
                 return;
             }
 
-            _edgeAnimStartRect = curRect;
-            _edgeAnimTargetRect = targetRect;
-            _edgeAnimStep = 0;
-            _edgeAnimTotalSteps = 6;
-            _edgeAnimActive = true;
-            if (_edgeAnimTimer == null)
+            // Expand (hide == false)
+            _edgeHidden = false;
+            NativeMethods.RECT expandedRect = ComputeExpandedEdgeRect(curRect, work, dpi);
+
+            if (wasMidHide && canAnim && curRect.Width == expandedRect.Width && curRect.Height == expandedRect.Height)
             {
-                _edgeAnimTimer = new System.Windows.Forms.Timer { Interval = 16 };
-                _edgeAnimTimer.Tick += OnEdgeAnimTick;
+                // Mid-hide reversal: surface is already full-size & rendered — pure SWP_NOSIZE glide right back!
+                _edgeAnimHiding = false;
+                _edgeAnimStartX = curRect.Left;
+                _edgeAnimTargetX = expandedRect.Left;
+                _edgeAnimY = curRect.Top;
+                _edgeAnimWork = work;
+                _edgeAnimDpi = dpi;
+                _edgeAnimActive = true;
+                StartEdgeGlideTimer();
+                return;
             }
-            _edgeAnimTimer.Start();
+
+            if (!canAnim)
+            {
+                EmitEdgeStateEvent(false, 0);
+                ApplyWindowRectImmediate(expandedRect, work, dpi);
+                EmitWorkAreaIfChanged(false);
+                return;
+            }
+
+            // Tear-free expand: perform ONE single resize invisibly off the outer bezel (only 6px on screen),
+            // wait up to 48ms for WebView2 double-rAF paint commit, then glide out with pure SWP_NOSIZE.
+            int expandStartX = ComputeEdgeTuckedX(_edgeDock, expandedRect.Width, work, dpi);
+            _edgeAnimHiding = false;
+            _edgeAnimStartX = expandStartX;
+            _edgeAnimTargetX = expandedRect.Left;
+            _edgeAnimY = expandedRect.Top;
+            _edgeAnimWork = work;
+            _edgeAnimDpi = dpi;
+            _edgeAnimActive = true;
+            _edgeWaitingReady = true;
+            _edgeReadySeq++;
+
+            NativeMethods.RECT preSizeRect = new NativeMethods.RECT
+            {
+                Left = expandStartX,
+                Top = expandedRect.Top,
+                Right = expandStartX + expandedRect.Width,
+                Bottom = expandedRect.Top + expandedRect.Height
+            };
+            ApplyWindowRectImmediate(preSizeRect, work, dpi);
+            EmitEdgeStateEvent(true, _edgeReadySeq);
+
+            if (_edgeReadyTimeoutTimer == null)
+            {
+                _edgeReadyTimeoutTimer = new System.Windows.Forms.Timer { Interval = 48 };
+                _edgeReadyTimeoutTimer.Tick += delegate
+                {
+                    if (_edgeReadyTimeoutTimer != null) { try { _edgeReadyTimeoutTimer.Stop(); } catch { } }
+                    if (_edgeAnimActive && _edgeWaitingReady) StartEdgeGlideTimer();
+                };
+            }
+            _edgeReadyTimeoutTimer.Stop();
+            _edgeReadyTimeoutTimer.Start();
         }
 
         private void OnEdgeAnimTick(object sender, EventArgs e)
@@ -2793,31 +2977,37 @@ namespace AgyFlowPilot
             }
             _edgeAnimStep++;
             double t = (_edgeAnimTotalSteps > 0) ? Math.Min(1.0, (double)_edgeAnimStep / _edgeAnimTotalSteps) : 1.0;
-            double ease = 1.0 - (1.0 - t) * (1.0 - t);
+            double inv = 1.0 - t;
+            double ease = _edgeAnimHiding
+                ? (t < 0.5 ? 2.0 * t * t : 1.0 - 2.0 * inv * inv)
+                : (1.0 - inv * inv * inv);
 
-            int x, y, w, h;
             if (t >= 1.0)
             {
-                x = _edgeAnimTargetRect.Left;
-                y = _edgeAnimTargetRect.Top;
-                w = _edgeAnimTargetRect.Width;
-                h = _edgeAnimTargetRect.Height;
+                bool wasHiding = _edgeAnimHiding;
+                int finalX = _edgeAnimTargetX;
+                int finalY = _edgeAnimY;
+                NativeMethods.RECT stripFinal = _edgeAnimStripFinalRect;
+                NativeMethods.RECT work = _edgeAnimWork;
+                uint dpi = _edgeAnimDpi >= 72 ? _edgeAnimDpi : _currentDpi;
+
+                MoveWindowPositionOnly(finalX, finalY);
                 StopEdgeAnimation();
-            }
-            else
-            {
-                w = Math.Max(4, (int)Math.Round(_edgeAnimStartRect.Width + (_edgeAnimTargetRect.Width - _edgeAnimStartRect.Width) * ease));
-                h = Math.Max(24, (int)Math.Round(_edgeAnimStartRect.Height + (_edgeAnimTargetRect.Height - _edgeAnimStartRect.Height) * ease));
-                y = (int)Math.Round(_edgeAnimStartRect.Top + (_edgeAnimTargetRect.Top - _edgeAnimStartRect.Top) * ease);
-                x = (_edgeDock == "right") ? (_edgeAnimTargetRect.Right - w) : _edgeAnimTargetRect.Left;
+
+                if (wasHiding)
+                {
+                    EmitEdgeStateEvent(false, 0);
+                    ApplyWindowRectImmediate(stripFinal, work, dpi);
+                }
+                else
+                {
+                    EmitWorkAreaIfChanged(false);
+                }
+                return;
             }
 
-            NativeMethods.RECT work = GetSafeWindowWorkArea();
-            ApplyWindowRectImmediate(new NativeMethods.RECT { Left = x, Top = y, Right = x + w, Bottom = y + h }, work, _currentDpi);
-            if (!_edgeAnimActive && !_edgeHidden)
-            {
-                EmitWorkAreaIfChanged(false);
-            }
+            int nextX = (int)Math.Round(_edgeAnimStartX + (_edgeAnimTargetX - _edgeAnimStartX) * ease);
+            MoveWindowPositionOnly(nextX, _edgeAnimY);
         }
 
         private void ApplyWindowRectImmediate(NativeMethods.RECT rect, NativeMethods.RECT work, uint dpi)
@@ -4146,11 +4336,15 @@ namespace AgyFlowPilot
             // Disabled edgeAutoHide MUST NOT snap even at outer edge
             if (HudForm.DetectOuterEdgeDock(nearOuterRight, monRight, dual, 96, false) != "none") return false;
 
-            // 3. Edge strip geometry at 150% DPI (144): 6px -> 9px wide, 36px -> 54px tall, flush to edge
+            // 3. Edge strip & off-bezel tucked X geometry at 100%/150% DPI
             NativeMethods.RECT stripR = HudForm.ComputeEdgeStripRect("right", 120, monRight.WorkRect, 144);
             if (stripR.Right != 1920 || stripR.Width != 9 || stripR.Height != 54 || stripR.Top != 120) return false;
             NativeMethods.RECT stripL = HudForm.ComputeEdgeStripRect("left", 120, monLeft.WorkRect, 96);
             if (stripL.Left != -1920 || stripL.Width != 6 || stripL.Height != 36 || stripL.Top != 120) return false;
+            if (HudForm.ComputeEdgeTuckedX("right", 388, monRight.WorkRect, 96) != 1914) return false;
+            if (HudForm.ComputeEdgeTuckedX("left", 388, monLeft.WorkRect, 96) != -2302) return false;
+            if (HudForm.ComputeEdgeTuckedX("right", 582, monRight.WorkRect, 144) != 1911) return false;
+            if (HudForm.ComputeEdgeTuckedX("left", 582, monRight.WorkRect, 144) != -573) return false;
 
             // 4. Icon initial bounds (36x36 at 96 DPI must NOT inflate to 64px)
             int ix, iy, iw, ih;

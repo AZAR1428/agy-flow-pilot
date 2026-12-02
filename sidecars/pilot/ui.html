@@ -280,7 +280,7 @@
     border: none;
     box-shadow: none;
     background: rgba(43, 68, 255, 0.58);
-    transition: background-color 0.16s ease;
+    transition: none;
   }
   body.mode-hud .capsule-unit.mode-edge-strip.edge-right {
     border-radius: 6px 0 0 6px;
@@ -1607,6 +1607,16 @@
       applyEdgeStripVisuals();
       syncTickTimer();
       syncCalmAnimationFreeze();
+      if (msg.awaitReady && typeof msg.seq === "number") {
+        const readySeq = msg.seq;
+        const cu = el("capsuleUnit");
+        if (cu) void cu.offsetWidth;
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            postNativeCmd({ cmd: "edgeReady", seq: readySeq });
+          });
+        });
+      }
       if (!nextHidden && lastPayloadCompact && !shouldRequestCompact()) {
         pollNow(true);
       }
