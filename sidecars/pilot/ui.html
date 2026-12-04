@@ -6,7 +6,7 @@
   <link rel="icon" href="data:," />
   <title>Flow Pilot · 实时监控</title>
   <style>
-  /* Flow Pilot v3.10.2 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
+  /* Flow Pilot v3.10.3 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
   :root,
   html[data-theme="light"] {
     color-scheme: light;
@@ -909,6 +909,13 @@
   .idle-item.host-focused { border-color: var(--fp-accent-med); }
   .idle-item-title { flex: 1 1 0; min-width: 0; white-space: normal; word-break: break-word; line-height: 1.35; color: var(--fp-text-sec); font-weight: 500; }
   .idle-item-meta { font-size: 11px; color: var(--fp-text-muted); flex-shrink: 0; white-space: nowrap; }
+  .idle-item-actions { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .idle-hide-btn { font-size: 10px; }
+  .idle-hide-btn:hover { color: var(--fp-danger); border-color: var(--fp-danger-border); background: var(--fp-danger-bg); }
+  .idle-list-footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 3px 0; }
+  .idle-list-hint { font-size: 10px; color: var(--fp-text-muted); }
+  .idle-clear-btn { appearance: none; border: 1px solid var(--fp-border); background: rgb(var(--fp-card-rgb)); color: var(--fp-text-sec); border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 600; font-family: inherit; cursor: pointer; transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease; }
+  .idle-clear-btn:hover { color: var(--fp-danger); border-color: var(--fp-danger-border); background: var(--fp-danger-bg); }
 
   /* ---------- Embedded HUD Dock Controller (Light-Only) ---------- */
   .dock-panel { display: none; flex-direction: column; gap: 10px; padding: 12px 13px; border-radius: 14px; background: rgb(var(--fp-card-rgb)); border: 1px solid var(--fp-border); box-shadow: var(--fp-card-shadow); }
@@ -1030,6 +1037,11 @@
               <input id="opacitySlider" class="alpha-slider" type="range" min="72" max="100" step="2" value="97" />
               <span id="opacityVal" class="alpha-val mono-num">97%</span>
             </div>
+          </div>
+
+          <div id="hiddenRestoreRow" class="set-row" style="display:none;">
+            <span>已隐藏空闲会话</span>
+            <button id="restoreHiddenBtn" class="fit-reset-btn" type="button">↺ 恢复全部 (0)</button>
           </div>
 
           <div id="drawerBottomActions" class="drawer-bottom-actions">
@@ -1221,7 +1233,9 @@
     physY: null,
     anchorCorner: "top-right",
     pinnedIds: [],
+    hiddenIds: [],
   };
+  let lastHiddenCount = 0;
 
   let hudRuntimeRunning = false;
   let embedCollapsed = true;
@@ -4048,10 +4062,10 @@
     }
 
     const topIdle = lastIdleCandidates.slice(0, 24);
-    const sig = topIdle.map((t) => `${t.cid}:${t.title}:${t.workspaceName}:${t.isPinned}:${t.modelLabel}:${t.tokenUsage.netTokens}:${t.tokenUsage.hasCacheData ? Math.round(t.tokenUsage.cacheHitPct) : "x"}:${!isHudMode && hostConversationId === t.cid ? 1 : 0}`).join("|");
+    const sig = topIdle.map((t) => `${t.cid}:${t.title}:${t.workspaceName}:${t.isPinned}:${t.modelLabel}:${t.tokenUsage.netTokens}:${t.tokenUsage.hasCacheData ? Math.round(t.tokenUsage.cacheHitPct) : "x"}:${!isHudMode && hostConversationId === t.cid ? 1 : 0}`).join("|") + `|len:${topIdle.length}`;
     if (idleList.dataset.sig !== sig) {
       idleList.dataset.sig = sig;
-      idleList.innerHTML = topIdle.map((t) => {
+      const rowsHtml = topIdle.map((t) => {
         const tu = t.tokenUsage;
         const metaStr = `${fmtTok(tu.netTokens)} · 缓存 ${tu.hasCacheData ? Math.round(tu.cacheHitPct) + "%" : "--"}`;
         const isFocused = !isHudMode && hostConversationId && t.cid === hostConversationId;
@@ -4059,10 +4073,17 @@
           `<div class="idle-item${isFocused ? " host-focused" : ""}" data-cid="${esc(t.cid)}">` +
             `<span class="idle-item-title">${t.workspaceName ? `[${esc(t.workspaceName)}] ` : ""}${esc(t.title)}</span>` +
             `<span class="idle-item-meta mono-num">${metaStr}</span>` +
-            `<button class="tiny-icon-btn idle-pin-btn" data-pin-cid="${esc(t.cid)}" type="button" title="固定至主栈">☆</button>` +
+            `<span class="idle-item-actions">` +
+              `<button class="tiny-icon-btn idle-pin-btn" data-pin-cid="${esc(t.cid)}" type="button" title="固定至主栈">☆</button>` +
+              `<button class="tiny-icon-btn idle-hide-btn" data-hide-cid="${esc(t.cid)}" type="button" title="从列表隐藏（不删原对话）">✕</button>` +
+            `</span>` +
           `</div>`
         );
       }).join("");
+      const clearFooterHtml = topIdle.length >= 2
+        ? `<div class="idle-list-footer"><span class="idle-list-hint">仅从列表隐藏，不删原对话</span><button class="idle-clear-btn" data-action="clear-all-idle" type="button">清空全部</button></div>`
+        : "";
+      idleList.innerHTML = rowsHtml + clearFooterHtml;
     }
   }
 
@@ -4155,15 +4176,26 @@
       else if (isValidPhysCoord(src.physY)) hudPrefs.physY = Math.round(src.physY);
       if (typeof src.anchorCorner === "string" && src.anchorCorner) hudPrefs.anchorCorner = src.anchorCorner;
       if (Array.isArray(src.pinnedIds)) hudPrefs.pinnedIds = src.pinnedIds.slice();
+      if (Array.isArray(src.hiddenIds)) hudPrefs.hiddenIds = src.hiddenIds.slice();
+    }
+
+    const sumRawPre = payload.summary && typeof payload.summary === "object" ? payload.summary : null;
+    if (!opts.localOnlyPrefs) {
+      lastHiddenCount = (sumRawPre && sumRawPre.hiddenCount !== undefined)
+        ? Math.max(0, Math.round(num(sumRawPre.hiddenCount, 0)))
+        : (Array.isArray(hudPrefs.hiddenIds) ? hudPrefs.hiddenIds.length : 0);
     }
 
     applyAppearance();
     syncSettingControlsUI();
 
     const rawTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
-    const sumRaw = payload.summary && typeof payload.summary === "object" ? payload.summary : null;
+    const sumRaw = sumRawPre;
     const pinnedSet = new Set(hudPrefs.pinnedIds || []);
-    const allTasks = rawTasks.map((r) => normalizeTask(r, nowSec, pinnedSet)).filter((t) => Boolean(t.cid));
+    const hiddenSet = new Set((hudPrefs.hiddenIds || []).filter((id) => !pinnedSet.has(id)));
+    const allTasks = rawTasks
+      .map((r) => normalizeTask(r, nowSec, pinnedSet))
+      .filter((t) => Boolean(t.cid) && !(hiddenSet.has(t.cid) && !t.isPinned && t.bucket !== "RUNNING" && t.bucket !== "ALERT"));
 
     const bucketRank = (t) => (t.bucket === "ALERT" ? 0 : t.isPinned ? 1 : t.bucket === "RUNNING" ? 2 : t.bucket === "RECENT" ? 3 : 4);
     const sorted = allTasks.slice().sort((a, b) => {
@@ -4217,7 +4249,7 @@
     const totalLiveTps = sumRaw && sumRaw.totalLiveTps !== undefined ? num(sumRaw.totalLiveTps, calcLiveTps) : calcLiveTps;
     const anyGlobalWaitingTtft = sumRaw && sumRaw.anyWaitingTtft !== undefined ? Boolean(sumRaw.anyWaitingTtft) : calcWaitTtft;
     const anyGlobalGenerating = sumRaw && sumRaw.anyGenerating !== undefined ? Boolean(sumRaw.anyGenerating) : calcAnyGen;
-    const summaryIdleCount = (sumRaw && sumRaw.idleCount !== undefined)
+    const summaryIdleCount = (!opts.localOnlyPrefs && sumRaw && sumRaw.idleCount !== undefined)
       ? Math.round(num(sumRaw.idleCount, 0))
       : idleCandidates.length;
     const isCompactPayload = Boolean(payload.compact || lastPayloadCompact);
@@ -4725,6 +4757,15 @@
     const pctVal = Math.round((Number(hudPrefs.opacity) || 0.97) * 100);
     if (document.activeElement !== el("opacitySlider")) el("opacitySlider").value = String(pctVal);
     setTextIfChanged(el("opacityVal"), `${pctVal}%`);
+
+    const effHiddenCnt = Math.max(lastHiddenCount, Array.isArray(hudPrefs.hiddenIds) ? hudPrefs.hiddenIds.length : 0);
+    const hiddenRow = el("hiddenRestoreRow");
+    if (hiddenRow) {
+      hiddenRow.style.display = effHiddenCnt > 0 ? "flex" : "none";
+      if (effHiddenCnt > 0) {
+        setTextIfChanged(el("restoreHiddenBtn"), `↺ 恢复全部 (${effHiddenCnt})`);
+      }
+    }
   }
 
   async function saveWatchdogConfig(patch) {
@@ -4769,11 +4810,46 @@
     if (!cid) return;
     const list = Array.isArray(hudPrefs.pinnedIds) ? hudPrefs.pinnedIds.slice() : [];
     const idx = list.indexOf(cid);
-    if (idx >= 0) list.splice(idx, 1);
-    else list.push(cid);
+    const patch = { pinnedIds: list };
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    } else {
+      list.push(cid);
+      const hList = Array.isArray(hudPrefs.hiddenIds) ? hudPrefs.hiddenIds.filter((x) => x !== cid) : [];
+      if (hList.length !== (hudPrefs.hiddenIds || []).length) {
+        hudPrefs.hiddenIds = hList;
+        patch.hiddenIds = hList;
+      }
+    }
     hudPrefs.pinnedIds = list;
     if (lastFullPayload) renderMultiTasks(lastFullPayload, { localOnlyPrefs: true });
-    saveHudPrefs({ pinnedIds: list }).finally(() => pollNow(true));
+    saveHudPrefs(patch).finally(() => pollNow(true));
+  }
+
+  function hideIdleConversations(cids) {
+    const clean = (Array.isArray(cids) ? cids : []).map((x) => String(x || "").trim()).filter(Boolean);
+    if (!clean.length) return;
+    const pinnedSet = new Set(hudPrefs.pinnedIds || []);
+    const next = Array.isArray(hudPrefs.hiddenIds) ? hudPrefs.hiddenIds.slice() : [];
+    let added = 0;
+    for (const id of clean) {
+      if (pinnedSet.has(id) || next.includes(id)) continue;
+      next.push(id);
+      added++;
+    }
+    if (!added) return;
+    const trimmed = next.slice(-256);
+    hudPrefs.hiddenIds = trimmed;
+    lastHiddenCount = Math.max(lastHiddenCount + added, trimmed.length);
+    if (lastFullPayload) renderMultiTasks(lastFullPayload, { localOnlyPrefs: true });
+    saveHudPrefs({ hiddenIds: trimmed }).finally(() => pollNow(true));
+  }
+
+  function restoreHiddenConversations() {
+    hudPrefs.hiddenIds = [];
+    lastHiddenCount = 0;
+    syncSettingControlsUI();
+    saveHudPrefs({ hiddenIds: [] }).finally(() => pollNow(true));
   }
 
   async function dockBackToSidebar() {
@@ -4803,6 +4879,7 @@
   });
 
   el("resetHeightBtn").addEventListener("click", () => resetCustomHeight());
+  el("restoreHiddenBtn").addEventListener("click", () => restoreHiddenConversations());
   el("dockAutoFitBtn").addEventListener("click", () => {
     saveHudPrefs({ customHeight: null }, "reset_auto_height");
   });
@@ -4909,6 +4986,19 @@
 
   el("idleList").addEventListener("click", (e) => {
     if (!(e.target instanceof Element)) return;
+    const clearBtn = e.target.closest("[data-action='clear-all-idle']");
+    if (clearBtn) {
+      e.stopPropagation();
+      const cids = lastIdleCandidates.filter((t) => !t.isPinned).map((t) => t.cid);
+      hideIdleConversations(cids);
+      return;
+    }
+    const hideBtn = e.target.closest("[data-hide-cid]");
+    if (hideBtn) {
+      e.stopPropagation();
+      hideIdleConversations([hideBtn.getAttribute("data-hide-cid") || ""]);
+      return;
+    }
     const btn = e.target.closest("[data-pin-cid]");
     if (btn) {
       e.stopPropagation();

@@ -68,7 +68,7 @@ DEFAULT_HUD_CONFIG: dict[str, Any] = {
     "enabled": False, "viewMode": "icon", "alwaysOnTop": True,
     "idleAutoIcon": True, "edgeAutoHide": True, "edgeDock": "none",
     "opacity": 0.96, "theme": "light", "width": 388, "customHeight": None,
-    "x": None, "y": None, "physX": None, "physY": None, "anchorCorner": "top-right", "pinnedIds": [],
+    "x": None, "y": None, "physX": None, "physY": None, "anchorCorner": "top-right", "pinnedIds": [], "hiddenIds": [],
 }
 
 DEFAULT_FAST_IO_CONFIG: dict[str, Any] = {"mcpEnabled": True}
@@ -340,6 +340,7 @@ def _sanitize_hud_config(raw: Any, base: Optional[dict[str, Any]] = None) -> dic
             if k in base:
                 out[k] = base[k]
         out["pinnedIds"] = list(base.get("pinnedIds") or [])
+        out["hiddenIds"] = list(base.get("hiddenIds") or [])
     out["theme"] = "light"
     if isinstance(raw, dict):
         for bk in ("enabled", "alwaysOnTop", "idleAutoIcon", "edgeAutoHide"):
@@ -398,6 +399,20 @@ def _sanitize_hud_config(raw: Any, base: Optional[dict[str, Any]] = None) -> dic
                     if len(cleaned_p) >= 32:
                         break
             out["pinnedIds"] = cleaned_p
+        if isinstance(raw.get("hiddenIds"), list):
+            seen_h: set[str] = set()
+            cleaned_h: list[str] = []
+            for item in raw["hiddenIds"]:
+                if isinstance(item, str) and (s := item.strip()) and s not in seen_h:
+                    seen_h.add(s)
+                    cleaned_h.append(s)
+                    if len(cleaned_h) >= 256:
+                        break
+            out["hiddenIds"] = cleaned_h
+
+    pinned_guard = set(out.get("pinnedIds") or [])
+    if pinned_guard and out.get("hiddenIds"):
+        out["hiddenIds"] = [x for x in out["hiddenIds"] if x not in pinned_guard]
 
     if out.get("viewMode") not in ("icon", "pill", "stack"):
         out["viewMode"] = "icon" if bool(out.get("idleAutoIcon", True)) else "pill"
@@ -1465,6 +1480,7 @@ class FlowPilotEngine:
         with self._lock:
             hud_copy = dict(self.config.get("hud") or DEFAULT_HUD_CONFIG)
             hud_copy["pinnedIds"] = list(hud_copy.get("pinnedIds") or [])
+            hud_copy["hiddenIds"] = list(hud_copy.get("hiddenIds") or [])
             return {
                 "stallThresholdSec": int(self.config.get("stallThresholdSec", 90)),
                 "hud": hud_copy,
@@ -1560,6 +1576,7 @@ class FlowPilotEngine:
 
             cur_hud = _sanitize_hud_config(hud_patch, self.config.get("hud"))
             cur_hud["pinnedIds"] = list(cur_hud.get("pinnedIds") or [])[:32]
+            cur_hud["hiddenIds"] = list(cur_hud.get("hiddenIds") or [])[:256]
             self.config["hud"] = cur_hud
 
             fast_io_patch: dict[str, Any] = {}
@@ -1578,7 +1595,7 @@ class FlowPilotEngine:
             self._bump_rev_locked()
             snapshot = {
                 "stallThresholdSec": int(self.config["stallThresholdSec"]),
-                "hud": {**cur_hud, "pinnedIds": list(cur_hud["pinnedIds"])},
+                "hud": {**cur_hud, "pinnedIds": list(cur_hud["pinnedIds"]), "hiddenIds": list(cur_hud["hiddenIds"])},
                 "fastIo": dict(cur_fast_io),
             }
 
@@ -1894,6 +1911,7 @@ class FlowPilotEngine:
         pinned_changed = False
         cur_hud = self.config.get("hud")
         cur_pinned = list((cur_hud or {}).get("pinnedIds") or [])
+        cur_hidden = list((cur_hud or {}).get("hiddenIds") or [])
 
         for pcid in cids_to_purge:
             if not pcid:
@@ -1920,6 +1938,9 @@ class FlowPilotEngine:
             if not aged_out_only and pcid in cur_pinned:
                 cur_pinned = [x for x in cur_pinned if x != pcid]
                 pinned_changed = True
+            if not aged_out_only and pcid in cur_hidden:
+                cur_hidden = [x for x in cur_hidden if x != pcid]
+                pinned_changed = True
 
             if not aged_out_only:
                 sk = safe_cid(pcid)
@@ -1933,6 +1954,7 @@ class FlowPilotEngine:
                 self._removed_cids.pop(old_k, None)
         if pinned_changed and isinstance(cur_hud, dict):
             cur_hud["pinnedIds"] = cur_pinned
+            cur_hud["hiddenIds"] = cur_hidden
         return stopped_handles, unlink_paths, pinned_changed
 
     def _record_model_max_tokens_locked(self, max_tokens: int, *keys: str) -> None:
@@ -2227,7 +2249,7 @@ class FlowPilotEngine:
                     cur_hud = dict(self.config.get("hud") or DEFAULT_HUD_CONFIG)
                     pinned_changed_snap = {
                         "stallThresholdSec": int(self.config.get("stallThresholdSec", 90)),
-                        "hud": {**cur_hud, "pinnedIds": list(cur_hud.get("pinnedIds") or [])},
+                        "hud": {**cur_hud, "pinnedIds": list(cur_hud.get("pinnedIds") or []), "hiddenIds": list(cur_hud.get("hiddenIds") or [])},
                         "fastIo": _sanitize_fast_io_config(self.config.get("fastIo")),
                     }
 
@@ -6257,6 +6279,7 @@ class FlowPilotEngine:
         cfg_snap = self.get_config_snapshot()
         stall_sec = int(cfg_snap.get("stallThresholdSec") or 90)
         pinned_set = set((cfg_snap.get("hud") or {}).get("pinnedIds") or [])
+        hidden_set = set((cfg_snap.get("hud") or {}).get("hiddenIds") or []) - pinned_set
 
         pre_build_fs_sig = self._compute_fast_fs_sig() if did_sync else fs_sig_before
         pre_build_conv_entries = self._compute_conv_entry_sig(conv_dir_ns=pre_build_fs_sig[0])
@@ -6289,6 +6312,8 @@ class FlowPilotEngine:
                 selected_roots.append((sort_ts, cid, s))
 
         tasks_out: list[dict[str, Any]] = []
+        auto_unhidden_cids: set[str] = set()
+        hidden_active_count = 0
         for sort_ts, cid, s in selected_roots:
             self._diagnose_sqlite_if_needed(cid, now, stall_sec)
             root_raw_stat = str(s.get("status") or "CASCADE_RUN_STATUS_IDLE")
@@ -6387,6 +6412,13 @@ class FlowPilotEngine:
                 if bucket == "RUNNING" and rt.run_batch_started_at <= 0.0:
                     rt.run_batch_started_at = (bg_script["startedAt"] if bg_script and bg_script.get("startedAt") else 0.0) or rt.last_modified_at or sort_ts or now
 
+                if cid in hidden_set:
+                    if bucket in ("RUNNING", "ALERT") or cid in pinned_set:
+                        auto_unhidden_cids.add(cid)
+                    else:
+                        hidden_active_count += 1
+                        continue
+
                 tasks_out.append({
                     "taskKey": f"{self.ls_instance_id}:{cid}", "lsInstanceId": self.ls_instance_id, "conversationId": cid,
                     "title": rt.title or self._extract_title(cid, s),
@@ -6413,7 +6445,29 @@ class FlowPilotEngine:
                     "tokenSpeed": token_speed, "tokenUsage": token_usage, "heartbeat": hb, "swarmSummary": swarm_sum, "activeSubagents": subs,
                 })
 
+        if auto_unhidden_cids:
+            unhidden_snap: Optional[dict[str, Any]] = None
+            with self._lock:
+                cur_hud = self.config.get("hud")
+                if isinstance(cur_hud, dict):
+                    old_h = list(cur_hud.get("hiddenIds") or [])
+                    new_h = [x for x in old_h if x not in auto_unhidden_cids]
+                    if new_h != old_h:
+                        cur_hud["hiddenIds"] = new_h
+                        self._bump_rev_locked()
+                        unhidden_snap = {
+                            "stallThresholdSec": int(self.config.get("stallThresholdSec", 90)),
+                            "hud": {**cur_hud, "pinnedIds": list(cur_hud.get("pinnedIds") or []), "hiddenIds": list(new_h)},
+                            "fastIo": _sanitize_fast_io_config(self.config.get("fastIo")),
+                        }
+                        cfg_snap = unhidden_snap
+            if unhidden_snap is not None:
+                self._write_json_atomic(self.config_path, unhidden_snap)
+                with self._lock:
+                    self._config_mtime_ns = _stat_mtime_ns(str(self.config_path))
+
         summary_block = self.finalize_tasks_and_summary(tasks_out)
+        summary_block["hiddenCount"] = hidden_active_count
         fast_io_cfg = _sanitize_fast_io_config(cfg_snap.get("fastIo"))
         fast_io_stats = self.get_fast_io_stats()
         recent_expiries = [float(t["justFinishedAt"]) + self.RECENT_HOLD_SEC for t in tasks_out if t.get("bucket") == "RECENT" and float(t.get("justFinishedAt") or 0.0) > 0.0]
@@ -6423,6 +6477,7 @@ class FlowPilotEngine:
             summary_block["alertCount"],
             summary_block["recentCount"],
             summary_block["idleCount"],
+            int(summary_block.get("hiddenCount") or 0),
             summary_block["totalLiveTps"],
             bool(summary_block["anyWaitingTtft"]),
             bool(summary_block["anyGenerating"]),
