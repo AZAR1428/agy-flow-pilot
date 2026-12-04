@@ -71,7 +71,7 @@ cd agy-flow-pilot
 
 ```text
 agy-flow-pilot/
-├── plugin.json                # 插件清单与元信息 (v3.10.4)
+├── plugin.json                # 插件清单与元信息 (v3.10.5)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -102,6 +102,7 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v3.10.5**：彻底修复桌面悬浮窗与贴边细条偶尔被其他窗口顶掉、失去置顶的问题——新增系统前台窗口切换监听（`EVENT_SYSTEM_FOREGROUND`）与 2.5s 轻量 Z-order 遮挡巡检，仅在真正丢失 `WS_EX_TOPMOST` 或被实心窗口覆盖时无焦点重申置顶（自动跳过 `WS_EX_TRANSPARENT` 透明浮层、右键菜单、输入法与开始菜单，避免闪烁与冲突）；同步消除拖拽/缩放落位时 `SWP_NOZORDER` 导致的置顶滞后。
 - **v3.10.4**：历史空闲列表新增 **24 小时近期时间窗**（超过 24 小时的陈年已结束对话不再刷屏）与**清空时间水位线（`clearIdleBeforeTs`）**，点「清空全部」一次性清空所有历史空闲不再顺位顶补，后续重新活跃或点设置「恢复全部」均可即时还原。
 - **v3.10.3**：历史空闲列表新增每行 `✕` 单个隐藏与「清空全部」按钮（仅在 Flow Pilot 列表内持久化隐藏，绝不触碰 Antigravity 原始对话记录）；已隐藏的会话若之后重新进入运行或告警态会自动恢复显示，设置抽屉按需提供「恢复全部」入口。
 - **v3.10.2**：在 `rules/AGENTS.md` 集成跨 Shell 安全的 `Work Efficiently` 批处理并行规则（兼容 Windows PS 5.1），避免串行单次工具调用反复重发上下文；修复冷启动 `maxExact` 持久化与切模型时的上下文分母滞后、支持上下文显式清零与未探测占位（`-- / 512k`），并在上下文抽屉中展示官方原生细分组（`Rules / Skills / Subagents / MCP Tools` 等）。
