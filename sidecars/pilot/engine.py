@@ -285,9 +285,9 @@ def _infer_model_max_tokens(model_str: str, live_max_tokens: Optional[dict[str, 
     if "claude" in low:
         return 200000
     if "gpt" in low:
-        return 128000
+        return 200000
     if "flash" in low:
-        return 256000
+        return DEFAULT_CONTEXT_MAX_TOKENS
     if "gemini" in low:
         return DEFAULT_CONTEXT_MAX_TOKENS
     return DEFAULT_CONTEXT_MAX_TOKENS
@@ -957,7 +957,7 @@ class ConversationRuntime:
         "run_batch_started_at", "just_finished_at", "dismissed_recent_at",
         "snapshot_probed_steps", "raw_status", "raw_executor_loop_status",
         "stream_connected", "last_stream_frame_at", "model_id", "model_name", "model_display_name", "model_label", "routed_model_label",
-        "tokens_used", "max_tokens", "max_tokens_exact", "last_step_index", "total_steps", "groups", "compaction_count",
+        "tokens_used", "max_tokens", "max_tokens_exact", "last_step_index", "total_steps", "groups", "raw_groups", "compaction_count",
         "estimated_after_compaction", "context_top_children", "context_top_children_from_breakdown",
         "bg_tasks_by_idx", "steps_by_idx", "had_db_on_disk", "has_error_step_hint",
         "db_sig", "db_latest_error", "db_recent_steps", "db_bg_sig", "db_bg_script", "last_user_input_idx",
@@ -991,6 +991,7 @@ class ConversationRuntime:
         self.max_tokens_exact = False
         self.last_step_index, self.total_steps = -1, 0
         self.groups = {"systemPrompt": 0, "extensions": 0, "tools": 0, "chatMessages": 0}
+        self.raw_groups: list[dict[str, Any]] = []
         self.compaction_count: int = 0
         self.estimated_after_compaction: bool = False
         self.context_top_children: list[dict[str, Any]] = []
@@ -2937,7 +2938,7 @@ class FlowPilotEngine:
                     "stepCount": max(int(summary.get("stepCount") or 0), sub_rt.total_steps),
                     "elapsedSec": elapsed,
                     "errorReason": err_clean,
-                    "context": {"used": sub_used, "max": sub_max, "percent": sub_pct},
+                    "context": {"used": sub_used, "max": sub_max, "percent": sub_pct, "hasData": bool(sub_used > 0)},
                     "tokenSpeed": sub_ts,
                     "tokenUsage": sub_token_usage,
                 }
@@ -3620,8 +3621,8 @@ class FlowPilotEngine:
             cwu_reported_max = 0
             cwu = upd.get("contextWindowUsage")
             if isinstance(cwu, dict) and (cwu.get("estimatedTokensUsed") is not None or cwu.get("maxContextTokens") is not None or "estimatedAfterCompaction" in cwu or "tokenGroups" in cwu):
-                if (new_used := int(cwu.get("estimatedTokensUsed") or 0)) > 0:
-                    rt.tokens_used = new_used
+                if cwu.get("estimatedTokensUsed") is not None:
+                    rt.tokens_used = max(0, _to_int_safe(cwu.get("estimatedTokensUsed")))
                 if (raw_cwu_max := int(cwu.get("maxContextTokens") or 0)) > 0:
                     rt.max_tokens = raw_cwu_max
                     rt.max_tokens_exact = True
@@ -3636,6 +3637,8 @@ class FlowPilotEngine:
                     rt.estimated_after_compaction = False
                 if isinstance(raw_groups := cwu.get("tokenGroups"), list):
                     sys_tok = ext_tok = tools_tok = chat_tok = 0
+                    raw_agg: dict[tuple[str, str], int] = {}
+                    raw_order: list[tuple[str, str]] = []
                     for g in raw_groups:
                         if not isinstance(g, dict):
                             continue
@@ -3646,13 +3649,28 @@ class FlowPilotEngine:
                             continue
                         if "SYSTEM_PROMPT" in g_type or g_name == "System Prompt":
                             sys_tok += g_num
+                            g_cat = "sys"
+                            g_lbl = g_name or "System Prompt"
                         elif "TOOLS" in g_type or g_name in ("Tools", "MCP Tools"):
                             tools_tok += g_num
+                            g_cat = "tools"
+                            g_lbl = g_name or "Tools"
                         elif "CHAT" in g_type or g_name == "Chat Messages":
                             chat_tok += g_num
+                            g_cat = "chat"
+                            g_lbl = g_name or "Chat Messages"
                         else:
                             ext_tok += g_num
+                            g_cat = "ext"
+                            g_lbl = g_name or g_type.replace("TOKEN_GROUP_TYPE_", "").replace("_", " ").strip().title() or "Extensions"
+                        rk = (g_lbl[:32], g_cat)
+                        if rk not in raw_agg:
+                            raw_order.append(rk)
+                            raw_agg[rk] = g_num
+                        else:
+                            raw_agg[rk] += g_num
                     rt.groups = {"systemPrompt": sys_tok, "extensions": ext_tok, "tools": tools_tok, "chatMessages": chat_tok}
+                    rt.raw_groups = [{"name": n, "cat": c, "tokens": raw_agg[(n, c)]} for n, c in raw_order[:8]]
                     cwu_children = self._extract_top_children_from_groups(raw_groups, limit=6, fallback_non_chat_groups=False)
                     if cwu_children:
                         rt.context_top_children = cwu_children
@@ -4273,6 +4291,7 @@ class FlowPilotEngine:
                 rt.model_name = ""
                 rt.ts_calibrated_once = rt.ts_cal_think_once = rt.ts_cal_resp_once = False
                 rt.tok_calibration = rt.tok_cal_think = rt.tok_cal_resp = 1.0
+            rt.max_tokens = self._resolve_model_max_tokens_locked(new_mid, rt.model_name, "")
         rt.model_id = new_mid
         self._seed_runtime_cal_from_model_locked(rt)
 
@@ -5301,7 +5320,8 @@ class FlowPilotEngine:
                         rt.snapshot_probed_steps = max(rt.snapshot_probed_steps, rt.total_steps)
                 if (d_max := int(cwu.get("max") or 0)) > 0 and (was_unprobed or not rt.max_tokens_exact or rt.max_tokens == DEFAULT_CONTEXT_MAX_TOKENS):
                     rt.max_tokens = d_max
-                    rt.max_tokens_exact = True
+                    if cwu.get("maxExact") is True:
+                        rt.max_tokens_exact = True
                 if isinstance(grp := cwu.get("groups"), dict) and sum(rt.groups.values()) == 0:
                     rt.groups = {
                         "systemPrompt": max(0, int(grp.get("systemPrompt") or 0)),
@@ -5309,6 +5329,12 @@ class FlowPilotEngine:
                         "tools": max(0, int(grp.get("tools") or 0)),
                         "chatMessages": max(0, int(grp.get("chatMessages") or 0)),
                     }
+                if not rt.raw_groups and isinstance(d_rg := cwu.get("rawGroups"), list):
+                    rt.raw_groups = [
+                        {"name": str(g.get("name") or "")[:32], "cat": str(g.get("cat") or "ext")[:8], "tokens": max(0, _to_int_safe(g.get("tokens")))}
+                        for g in d_rg[:8]
+                        if isinstance(g, dict) and str(g.get("name") or "").strip() and _to_int_safe(g.get("tokens")) > 0
+                    ]
                 if (d_comp := max(0, _to_int_safe(cwu.get("compactionCount")))) > rt.compaction_count:
                     rt.compaction_count = d_comp
                 if was_unprobed and bool(cwu.get("estimatedAfterCompaction", False)):
@@ -5365,12 +5391,14 @@ class FlowPilotEngine:
                 "contextWindowUsage": {
                     "used": rt.tokens_used,
                     "max": rt.max_tokens,
+                    "maxExact": bool(rt.max_tokens_exact),
                     "groups": {
                         "systemPrompt": max(0, int(rt.groups.get("systemPrompt") or 0)),
                         "extensions": max(0, int(rt.groups.get("extensions") or 0)),
                         "tools": max(0, int(rt.groups.get("tools") or 0)),
                         "chatMessages": max(0, int(rt.groups.get("chatMessages") or 0)),
                     },
+                    "rawGroups": [dict(g) for g in rt.raw_groups[:8]],
                     "compactionCount": max(0, int(rt.compaction_count)),
                     "estimatedAfterCompaction": bool(rt.estimated_after_compaction),
                     "topChildren": list(rt.context_top_children[:6]),
@@ -6374,7 +6402,10 @@ class FlowPilotEngine:
                     "anyWaitingTtft": bool((token_speed.get("active") and token_speed.get("phase") == "waiting_ttft") or swarm_sum.get("anyWaitingTtft")),
                     "anyGenerating": bool((token_speed.get("active") and token_speed.get("phase") != "waiting_ttft" and self_live_tps > 0.0) or swarm_sum.get("anyGenerating")),
                     "context": {
-                        "used": used_tok, "max": max_tok, "percent": pct, "groups": groups_copy,
+                        "used": used_tok, "max": max_tok, "percent": pct,
+                        "hasData": bool(used_tok > 0 or sum(groups_copy.values()) > 0),
+                        "groups": groups_copy,
+                        "rawGroups": [dict(g) for g in rt.raw_groups[:8]],
                         "compactionCount": compaction_cnt,
                         "estimatedAfterCompaction": bool(rt.estimated_after_compaction),
                         "topChildren": list(rt.context_top_children),
@@ -6398,7 +6429,8 @@ class FlowPilotEngine:
             tuple(
                 (t["taskKey"], t["bucket"], t["status"], t["title"], t["workspaceName"], t["branchName"], t["modelLabel"], t["routedModelLabel"], t["isPinned"],
                  t["effectiveLiveTps"],
-                 t["context"]["used"], t["context"]["max"], t["context"]["compactionCount"], t["context"]["estimatedAfterCompaction"],
+                 t["context"]["used"], t["context"]["max"], bool(t["context"]["hasData"]), t["context"]["compactionCount"], t["context"]["estimatedAfterCompaction"],
+                 tuple((g["name"], g["tokens"]) for g in t["context"]["rawGroups"]),
                  tuple((c["group"], c["name"], c["tokens"]) for c in t["context"]["topChildren"]),
                  bool(t["tokenSpeed"]["active"]), t["tokenSpeed"]["phase"], t["tokenSpeed"]["displayTokensPerSec"],
                  t["tokenSpeed"]["outputTokens"], t["tokenSpeed"]["isExact"], t["tokenSpeed"]["ttftMs"],

@@ -34,8 +34,8 @@ Flow Pilot 就只做这两件事，而且尽量保持克制——**纯本机 `12
   - `fast_io_outline`：一次提取最多 30 个文件的顶层符号与行号，支持常见前后端语言以及 JSON、YAML、Vue。
 - 纯 Python 标准库实现、零第三方依赖；自带 `--cli` 模式供没有挂载 MCP 的 Swarm Worker 直接调用；内置安全护栏，拒绝扫描裸盘符（如 `C:\`）或整个用户家目录。
 
-### 3. 轻量规则集（`rules/AGENTS.md`，约 1.4 KB）
-- 只留三条每天都会用到的规则：文件读写分流、Windows PowerShell 5.1 避坑（不写 `&&`、跳过 WindowsApps 空 `python` 占位），以及「干活时边做边说」的简短进度播报（联动原生进度条，告别闷头干活半天没回音）。
+### 3. 轻量规则集（`rules/AGENTS.md`，约 2.2 KB）
+- 只留四条每天都会用到的高价值规则：文件读写分流、Windows PowerShell 5.1 避坑（不写 `&&`、跳过 WindowsApps 空 `python` 占位）、「干活时边做边说」的简短进度播报，以及跨 Shell 安全的 `Work Efficiently` 批处理并行约束（减少串行单次调用带来的重复上下文与思考开销）。
 - 零 Hook 设计（已彻底移除旧版 `hooks.json`），每轮对话不再冷启动 Python 脚本。
 
 ![Fast I/O 零溢盘引擎与轻量化架构](docs/fast-io-overview.png)
@@ -71,7 +71,7 @@ cd agy-flow-pilot
 
 ```text
 agy-flow-pilot/
-├── plugin.json                # 插件清单与元信息 (v3.10.1)
+├── plugin.json                # 插件清单与元信息 (v3.10.2)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -80,7 +80,7 @@ agy-flow-pilot/
 │   └── logo.svg               # 插件图标
 ├── docs/                      # README 展示图（安装时不会拷贝到运行目录）
 ├── rules/
-│   └── AGENTS.md              # 读写分流、PS 5.1 护栏与进度播报规则 (~1.4 KB)
+│   └── AGENTS.md              # 读写分流、PS 5.1 护栏、进度播报与 Work Efficiently 批处理规则 (~2.2 KB)
 ├── scripts/
 │   ├── fast_io_mcp.py         # 零依赖 <=8.8 KB Fast I/O MCP 与 --cli 引擎
 │   ├── build_host.ps1         # 宿主编译脚本（先跑自测再出无符号生产二进制）
@@ -102,6 +102,7 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v3.10.2**：在 `rules/AGENTS.md` 集成跨 Shell 安全的 `Work Efficiently` 批处理并行规则（兼容 Windows PS 5.1），避免串行单次工具调用反复重发上下文；修复冷启动 `maxExact` 持久化与切模型时的上下文分母滞后、支持上下文显式清零与未探测占位（`-- / 512k`），并在上下文抽屉中展示官方原生细分组（`Rules / Skills / Subagents / MCP Tools` 等）。
 - **v3.10.1**：将主会话与非监控子代理中未取消、非守护（`IsDaemon != true`）的活跃 `schedule` 定时等待纳入 `RUNNING` 活跃状态（支持实时倒计时 `⏱ 定时等待 <剩余> ▾` 与抽屉详情，自动排除 `swarm_monitor` 内部定时器和常驻守护 Cron），避免任务等待定时唤醒期间被 `idleAutoIcon` 提前收成小图标。
 - **v3.10.0**：新增三项轻量交互——有活跃子代理运行时将不活跃子代理折成 1 行点击展开、全部结束自动收起；桌面悬浮窗新增 `36×36` 最小纯图标模式（全部空闲立刻缩起、点左上蓝标手动切、新任务与卡顿告警自动弹回）；新增左 / 右屏幕外边缘自动贴边隐藏（多屏内接缝不误触，隐藏为 `6×36px` 状态细条，悬停滑出、告警滑出、拖离即解除）。
 - **v3.9.1**：在 `rules/AGENTS.md` 集成「边做边说」简短进度播报与原生进度条同步规则；对齐 `fast_io_mcp.py` 版本号与构建脚本动态版本读取。
