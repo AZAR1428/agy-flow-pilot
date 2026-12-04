@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultra-lightweight HTTP Sidecar Gateway, Peer Bus & Desktop HUD Supervisor for Flow Pilot v3.10.3."""
+"""Ultra-lightweight HTTP Sidecar Gateway, Peer Bus & Desktop HUD Supervisor for Flow Pilot v3.10.4."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ if str(THIS_DIR) not in sys.path:
 
 from engine import FlowPilotEngine, _stat_mtime_ns  # noqa: E402
 
-APP_VERSION = "3.10.3"
+APP_VERSION = "3.10.4"
 HUD_MUTEX_NAME = "Local\\AgyFlowPilot_DesktopHud_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000
 _FALLBACK_HTML = (
@@ -447,17 +447,28 @@ class _PeerNodeCoordinator:
         local_hud = (local_payload.get("config") or {}).get("hud") or {}
         pinned_set = set(local_hud.get("pinnedIds") or [])
         hidden_set = set(local_hud.get("hiddenIds") or []) - pinned_set
+        clear_before = float(local_hud.get("clearIdleBeforeTs") or 0.0)
+        now_merge = float(local_payload.get("timestamp") or time.time())
         extra_hidden = 0
-        if hidden_set:
-            filtered_tasks: list[dict[str, Any]] = []
-            for mt in merged_tasks:
-                mcid = str(mt.get("conversationId") or "")
-                mbucket = str(mt.get("bucket") or "").upper()
-                if mcid in hidden_set and mbucket not in ("RUNNING", "ALERT") and not bool(mt.get("isPinned")):
+        filtered_tasks: list[dict[str, Any]] = []
+        for mt in merged_tasks:
+            mcid = str(mt.get("conversationId") or "")
+            mbucket = str(mt.get("bucket") or "").upper()
+            if mbucket in ("RUNNING", "ALERT") or bool(mt.get("isPinned")) or mcid in pinned_set:
+                filtered_tasks.append(mt)
+                continue
+            if mbucket == "IDLE":
+                m_mod = float(mt.get("lastModifiedAt") or 0.0)
+                if m_mod > 0.0 and (now_merge - m_mod) > FlowPilotEngine.IDLE_RECENT_WINDOW_SEC:
+                    continue
+                if mcid in hidden_set or (clear_before > 0.0 and (m_mod <= 0.0 or m_mod <= clear_before)):
                     extra_hidden += 1
                     continue
-                filtered_tasks.append(mt)
-            merged_tasks = filtered_tasks
+            elif mcid in hidden_set:
+                extra_hidden += 1
+                continue
+            filtered_tasks.append(mt)
+        merged_tasks = filtered_tasks
         summary_block = FlowPilotEngine.finalize_tasks_and_summary(merged_tasks)
         local_hidden_cnt = int((local_payload.get("summary") or {}).get("hiddenCount") or 0)
         peer_hidden_cnt = max(

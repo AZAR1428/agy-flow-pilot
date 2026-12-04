@@ -6,7 +6,7 @@
   <link rel="icon" href="data:," />
   <title>Flow Pilot · 实时监控</title>
   <style>
-  /* Flow Pilot v3.10.3 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
+  /* Flow Pilot v3.10.4 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
   :root,
   html[data-theme="light"] {
     color-scheme: light;
@@ -1234,6 +1234,7 @@
     anchorCorner: "top-right",
     pinnedIds: [],
     hiddenIds: [],
+    clearIdleBeforeTs: 0,
   };
   let lastHiddenCount = 0;
 
@@ -4177,6 +4178,9 @@
       if (typeof src.anchorCorner === "string" && src.anchorCorner) hudPrefs.anchorCorner = src.anchorCorner;
       if (Array.isArray(src.pinnedIds)) hudPrefs.pinnedIds = src.pinnedIds.slice();
       if (Array.isArray(src.hiddenIds)) hudPrefs.hiddenIds = src.hiddenIds.slice();
+      if (typeof src.clearIdleBeforeTs === "number" && Number.isFinite(src.clearIdleBeforeTs) && src.clearIdleBeforeTs >= 0) {
+        hudPrefs.clearIdleBeforeTs = src.clearIdleBeforeTs;
+      }
     }
 
     const sumRawPre = payload.summary && typeof payload.summary === "object" ? payload.summary : null;
@@ -4193,9 +4197,16 @@
     const sumRaw = sumRawPre;
     const pinnedSet = new Set(hudPrefs.pinnedIds || []);
     const hiddenSet = new Set((hudPrefs.hiddenIds || []).filter((id) => !pinnedSet.has(id)));
+    const clearBeforeTs = num(hudPrefs.clearIdleBeforeTs, 0);
     const allTasks = rawTasks
       .map((r) => normalizeTask(r, nowSec, pinnedSet))
-      .filter((t) => Boolean(t.cid) && !(hiddenSet.has(t.cid) && !t.isPinned && t.bucket !== "RUNNING" && t.bucket !== "ALERT"));
+      .filter((t) => {
+        if (!t.cid) return false;
+        if (t.isPinned || t.bucket === "RUNNING" || t.bucket === "ALERT") return true;
+        if (hiddenSet.has(t.cid)) return false;
+        if (t.bucket === "IDLE" && clearBeforeTs > 0 && (t.lastModifiedAt <= 0 || t.lastModifiedAt <= clearBeforeTs)) return false;
+        return true;
+      });
 
     const bucketRank = (t) => (t.bucket === "ALERT" ? 0 : t.isPinned ? 1 : t.bucket === "RUNNING" ? 2 : t.bucket === "RECENT" ? 3 : 4);
     const sorted = allTasks.slice().sort((a, b) => {
@@ -4758,12 +4769,17 @@
     if (document.activeElement !== el("opacitySlider")) el("opacitySlider").value = String(pctVal);
     setTextIfChanged(el("opacityVal"), `${pctVal}%`);
 
-    const effHiddenCnt = Math.max(lastHiddenCount, Array.isArray(hudPrefs.hiddenIds) ? hudPrefs.hiddenIds.length : 0);
+    const hasClearWatermark = num(hudPrefs.clearIdleBeforeTs, 0) > 0;
+    const hasHiddenIds = Array.isArray(hudPrefs.hiddenIds) && hudPrefs.hiddenIds.length > 0;
+    const showRestoreRow = lastHiddenCount > 0 || hasHiddenIds || hasClearWatermark;
     const hiddenRow = el("hiddenRestoreRow");
     if (hiddenRow) {
-      hiddenRow.style.display = effHiddenCnt > 0 ? "flex" : "none";
-      if (effHiddenCnt > 0) {
-        setTextIfChanged(el("restoreHiddenBtn"), `↺ 恢复全部 (${effHiddenCnt})`);
+      hiddenRow.style.display = showRestoreRow ? "flex" : "none";
+      if (showRestoreRow) {
+        setTextIfChanged(
+          el("restoreHiddenBtn"),
+          lastHiddenCount > 0 ? `↺ 恢复全部 (${lastHiddenCount})` : "↺ 恢复已隐藏列表"
+        );
       }
     }
   }
@@ -4845,11 +4861,25 @@
     saveHudPrefs({ hiddenIds: trimmed }).finally(() => pollNow(true));
   }
 
+  function clearAllIdleConversations() {
+    const unpinned = lastIdleCandidates.filter((t) => !t.isPinned);
+    let maxTs = Date.now() / 1000;
+    for (const t of unpinned) {
+      if (t.lastModifiedAt > maxTs) maxTs = t.lastModifiedAt;
+    }
+    const watermark = Math.ceil(maxTs + 1);
+    hudPrefs.clearIdleBeforeTs = watermark;
+    lastHiddenCount = Math.max(lastHiddenCount + unpinned.length, unpinned.length);
+    if (lastFullPayload) renderMultiTasks(lastFullPayload, { localOnlyPrefs: true });
+    saveHudPrefs({ clearIdleBeforeTs: watermark }).finally(() => pollNow(true));
+  }
+
   function restoreHiddenConversations() {
     hudPrefs.hiddenIds = [];
+    hudPrefs.clearIdleBeforeTs = 0;
     lastHiddenCount = 0;
     syncSettingControlsUI();
-    saveHudPrefs({ hiddenIds: [] }).finally(() => pollNow(true));
+    saveHudPrefs({ hiddenIds: [], clearIdleBeforeTs: 0 }).finally(() => pollNow(true));
   }
 
   async function dockBackToSidebar() {
@@ -4989,8 +5019,7 @@
     const clearBtn = e.target.closest("[data-action='clear-all-idle']");
     if (clearBtn) {
       e.stopPropagation();
-      const cids = lastIdleCandidates.filter((t) => !t.isPinned).map((t) => t.cid);
-      hideIdleConversations(cids);
+      clearAllIdleConversations();
       return;
     }
     const hideBtn = e.target.closest("[data-hide-cid]");

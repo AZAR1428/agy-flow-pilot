@@ -68,7 +68,7 @@ DEFAULT_HUD_CONFIG: dict[str, Any] = {
     "enabled": False, "viewMode": "icon", "alwaysOnTop": True,
     "idleAutoIcon": True, "edgeAutoHide": True, "edgeDock": "none",
     "opacity": 0.96, "theme": "light", "width": 388, "customHeight": None,
-    "x": None, "y": None, "physX": None, "physY": None, "anchorCorner": "top-right", "pinnedIds": [], "hiddenIds": [],
+    "x": None, "y": None, "physX": None, "physY": None, "anchorCorner": "top-right", "pinnedIds": [], "hiddenIds": [], "clearIdleBeforeTs": 0.0,
 }
 
 DEFAULT_FAST_IO_CONFIG: dict[str, Any] = {"mcpEnabled": True}
@@ -341,6 +341,8 @@ def _sanitize_hud_config(raw: Any, base: Optional[dict[str, Any]] = None) -> dic
                 out[k] = base[k]
         out["pinnedIds"] = list(base.get("pinnedIds") or [])
         out["hiddenIds"] = list(base.get("hiddenIds") or [])
+        cb0 = _finite_float(base.get("clearIdleBeforeTs"))
+        out["clearIdleBeforeTs"] = round(max(0.0, cb0), 3) if cb0 is not None else 0.0
     out["theme"] = "light"
     if isinstance(raw, dict):
         for bk in ("enabled", "alwaysOnTop", "idleAutoIcon", "edgeAutoHide"):
@@ -409,10 +411,15 @@ def _sanitize_hud_config(raw: Any, base: Optional[dict[str, Any]] = None) -> dic
                     if len(cleaned_h) >= 256:
                         break
             out["hiddenIds"] = cleaned_h
+        if "clearIdleBeforeTs" in raw:
+            cb_raw = _finite_float(raw.get("clearIdleBeforeTs"))
+            out["clearIdleBeforeTs"] = round(max(0.0, cb_raw), 3) if cb_raw is not None else 0.0
 
     pinned_guard = set(out.get("pinnedIds") or [])
     if pinned_guard and out.get("hiddenIds"):
         out["hiddenIds"] = [x for x in out["hiddenIds"] if x not in pinned_guard]
+    cb_norm = _finite_float(out.get("clearIdleBeforeTs"))
+    out["clearIdleBeforeTs"] = round(max(0.0, cb_norm), 3) if cb_norm is not None else 0.0
 
     if out.get("viewMode") not in ("icon", "pill", "stack"):
         out["viewMode"] = "icon" if bool(out.get("idleAutoIcon", True)) else "pill"
@@ -1094,6 +1101,7 @@ class FlowPilotEngine:
     MAX_WARM_SUB_STREAMS = 4
     WARM_SUB_WINDOW_SEC = 300.0
     BG_SCAN_RECENT_WINDOW_SEC = 86400.0
+    IDLE_RECENT_WINDOW_SEC = 86400.0
     RECENT_HOLD_SEC = 180.0
     MAX_RECENT_CARDS = 2
     DISK_STATE_TTL_SEC = 7 * 86400.0
@@ -6280,6 +6288,7 @@ class FlowPilotEngine:
         stall_sec = int(cfg_snap.get("stallThresholdSec") or 90)
         pinned_set = set((cfg_snap.get("hud") or {}).get("pinnedIds") or [])
         hidden_set = set((cfg_snap.get("hud") or {}).get("hiddenIds") or []) - pinned_set
+        clear_before = float((cfg_snap.get("hud") or {}).get("clearIdleBeforeTs") or 0.0)
 
         pre_build_fs_sig = self._compute_fast_fs_sig() if did_sync else fs_sig_before
         pre_build_conv_entries = self._compute_conv_entry_sig(conv_dir_ns=pre_build_fs_sig[0])
@@ -6412,12 +6421,20 @@ class FlowPilotEngine:
                 if bucket == "RUNNING" and rt.run_batch_started_at <= 0.0:
                     rt.run_batch_started_at = (bg_script["startedAt"] if bg_script and bg_script.get("startedAt") else 0.0) or rt.last_modified_at or sort_ts or now
 
-                if cid in hidden_set:
-                    if bucket in ("RUNNING", "ALERT") or cid in pinned_set:
+                eff_mod_ts = max(rt.last_modified_at, sort_ts)
+                is_pinned_now = cid in pinned_set
+                if bucket in ("RUNNING", "ALERT") or is_pinned_now:
+                    if cid in hidden_set:
                         auto_unhidden_cids.add(cid)
-                    else:
+                elif bucket == "IDLE":
+                    if eff_mod_ts > 0.0 and (now - eff_mod_ts) > self.IDLE_RECENT_WINDOW_SEC:
+                        continue
+                    if cid in hidden_set or (clear_before > 0.0 and (eff_mod_ts <= 0.0 or eff_mod_ts <= clear_before)):
                         hidden_active_count += 1
                         continue
+                elif cid in hidden_set:
+                    hidden_active_count += 1
+                    continue
 
                 tasks_out.append({
                     "taskKey": f"{self.ls_instance_id}:{cid}", "lsInstanceId": self.ls_instance_id, "conversationId": cid,
