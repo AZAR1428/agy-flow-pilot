@@ -16,8 +16,8 @@ using Microsoft.Web.WebView2.Core;
 
 [assembly: AssemblyTitle("FlowPilotHost")]
 [assembly: AssemblyProduct("Flow Pilot")]
-[assembly: AssemblyVersion("3.10.5.0")]
-[assembly: AssemblyFileVersion("3.10.5.0")]
+[assembly: AssemblyVersion("3.10.6.0")]
+[assembly: AssemblyFileVersion("3.10.6.0")]
 
 namespace AgyFlowPilot
 {
@@ -77,15 +77,18 @@ namespace AgyFlowPilot
         public const int HTBOTTOMLEFT = 16;
         public const int HTBOTTOMRIGHT = 17;
 
+        public static readonly IntPtr HWND_TOP = IntPtr.Zero;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
 
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOZORDER = 0x0004;
+        public const uint SWP_NOREDRAW = 0x0008;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_NOOWNERZORDER = 0x0200;
+        public const int DWMWA_CLOAKED = 14;
 
         public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
         public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
@@ -232,6 +235,8 @@ namespace AgyFlowPilot
         public static extern bool DeleteObject(IntPtr hObject);
         [DllImport("dwmapi.dll")]
         public static extern int DwmIsCompositionEnabled(out bool enabled);
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr CreateMutexW(IntPtr lpMutexAttributes, bool bInitialOwner, string lpName);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -269,6 +274,34 @@ namespace AgyFlowPilot
             return (GetWindowExStyle(hWnd) & WS_EX_TOPMOST) != 0;
         }
 
+        public static bool IsWindowCloaked(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            try
+            {
+                int cloaked = 0;
+                int hr = DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int)));
+                return hr == 0 && cloaked != 0;
+            }
+            catch { return false; }
+        }
+
+        public static bool ForceReassertTopMost(IntPtr hWnd, bool alreadyHasTopMostStyle)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            const uint baseFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if (alreadyHasTopMostStyle)
+            {
+                SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, baseFlags | SWP_NOREDRAW);
+            }
+            bool ok = SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, baseFlags);
+            if (ok)
+            {
+                SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0, baseFlags);
+            }
+            return ok;
+        }
+
         internal static bool ShouldTreatHigherWindowAsOccluder(
             bool isVisible,
             bool isIconic,
@@ -289,9 +322,7 @@ namespace AgyFlowPilot
                     || string.Equals(className, "tooltips_class32", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(className, "IME", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(className, "MSCTFIME UI", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(className, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(className, "Progman", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(className, "WorkerW", StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(className, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase))
                 {
                     return false;
                 }
@@ -302,19 +333,23 @@ namespace AgyFlowPilot
                 && myRect.Bottom > otherRect.Top;
         }
 
-        public static bool IsOccludedBySolidHigherWindow(IntPtr hWnd, uint ownPid)
+        public static bool IsOccludedBySolidHigherWindow(
+            IntPtr hWnd, uint ownPid, out string occluderClass, out uint occluderPid, out long occluderExStyle)
         {
+            occluderClass = string.Empty;
+            occluderPid = 0;
+            occluderExStyle = 0;
             if (hWnd == IntPtr.Zero) return false;
             RECT myRect;
             if (!GetWindowRect(hWnd, out myRect) || myRect.Width <= 0 || myRect.Height <= 0) return false;
 
             IntPtr cur = GetWindow(hWnd, GW_HWNDPREV);
             StringBuilder clsBuf = new StringBuilder(64);
-            int steps = 0;
-            while (cur != IntPtr.Zero && steps < 96)
+            int totalSteps = 0;
+            while (cur != IntPtr.Zero && totalSteps < 2048)
             {
-                steps++;
-                if (IsWindowVisible(cur) && !IsIconic(cur))
+                totalSteps++;
+                if (IsWindowVisible(cur) && !IsIconic(cur) && !IsWindowCloaked(cur))
                 {
                     uint pid;
                     GetWindowThreadProcessId(cur, out pid);
@@ -334,6 +369,9 @@ namespace AgyFlowPilot
                                 string cls = GetClassName(cur, clsBuf, clsBuf.Capacity) > 0 ? clsBuf.ToString() : string.Empty;
                                 if (ShouldTreatHigherWindowAsOccluder(true, false, pid, ownPid, exStyle, cls, myRect, otherRect))
                                 {
+                                    occluderClass = cls;
+                                    occluderPid = pid;
+                                    occluderExStyle = exStyle;
                                     return true;
                                 }
                             }
@@ -611,6 +649,11 @@ namespace AgyFlowPilot
                 m.Result = new IntPtr(NativeMethods.MA_NOACTIVATE);
                 return;
             }
+            if (m.Msg == NativeMethods.WM_DPICHANGED)
+            {
+                m.Result = IntPtr.Zero;
+                return;
+            }
             base.WndProc(ref m);
         }
 
@@ -647,6 +690,17 @@ namespace AgyFlowPilot
                     0, 0, 0, 0,
                     NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
             }
+        }
+
+        public bool ForceReassertTopMost()
+        {
+            _topMost = true;
+            if (!IsDisposed && IsHandleCreated && NativeMethods.IsWindowVisible(this.Handle))
+            {
+                bool hadStyle = NativeMethods.HasTopMostExStyle(this.Handle);
+                return NativeMethods.ForceReassertTopMost(this.Handle, hadStyle);
+            }
+            return false;
         }
 
         public void BringAboveOwner(bool topMost)
@@ -838,7 +892,7 @@ namespace AgyFlowPilot
 
     internal sealed class HudForm : Form
     {
-        public const string HostVersion = "3.10.5";
+        public const string HostVersion = "3.10.6";
         public const string LightweightBrowserArgs =
             "--disable-features=msSmartScreenProtection,Translate,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess --renderer-process-limit=1 --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check";
 
@@ -933,8 +987,10 @@ namespace AgyFlowPilot
         private IntPtr _foregroundEventHook = IntPtr.Zero;
         private NativeMethods.WinEventDelegate _foregroundEventDelegate;
         private DateTime _lastTopMostReassertUtc = DateTime.MinValue;
+        private DateTime _lastTopMostLogUtc = DateTime.MinValue;
         private System.Windows.Forms.Timer _tempTopMostTimer;
         private System.Windows.Forms.Timer _topMostGuardTimer;
+        private System.Windows.Forms.Timer _foregroundRecheckTimer;
         private System.Windows.Forms.Timer _visibilityGuardTimer;
         private System.Windows.Forms.Timer _navRetryTimer;
 
@@ -2377,31 +2433,73 @@ namespace AgyFlowPilot
             if (!_alwaysOnTop || IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
             if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove || _edgeAnimActive) return;
             EnsureTopMostIfLost(true, true);
+            ScheduleForegroundTopMostRecheck();
+        }
+
+        private void ScheduleForegroundTopMostRecheck()
+        {
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            try
+            {
+                if (_foregroundRecheckTimer == null)
+                {
+                    _foregroundRecheckTimer = new System.Windows.Forms.Timer { Interval = 160 };
+                    _foregroundRecheckTimer.Tick += delegate
+                    {
+                        if (_foregroundRecheckTimer != null) _foregroundRecheckTimer.Stop();
+                        if (_alwaysOnTop && !IsDisposed && IsHandleCreated && _closingFlag == 0
+                            && !_inInteractiveMove && !_inInteractiveResize && !_inExternalSizeMove && !_edgeAnimActive)
+                        {
+                            ReassertActiveSurfaceTopMost(true);
+                        }
+                    };
+                }
+                _foregroundRecheckTimer.Stop();
+                _foregroundRecheckTimer.Start();
+            }
+            catch { }
         }
 
         private void StartTopMostGuardTimer()
         {
             if (_topMostGuardTimer != null) return;
-            _topMostGuardTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+            _topMostGuardTimer = new System.Windows.Forms.Timer { Interval = 1500 };
             _topMostGuardTimer.Tick += delegate
             {
                 if (!_alwaysOnTop || IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
                 if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove || _edgeAnimActive) return;
+                if (_hudSurfaceHiddenByEdge && _edgeHidden && _edgeDock != "none"
+                    && (_edgeStripForm == null || _edgeStripForm.IsDisposed || !_edgeStripForm.IsStripVisible))
+                {
+                    EnsureVisibleInWorkAreaAndTopMost("topmost_guard_strip_missing");
+                    return;
+                }
+                if (!_hudSurfaceHiddenByEdge && (!this.Visible || !NativeMethods.IsWindowVisible(this.Handle) || this.WindowState == FormWindowState.Minimized))
+                {
+                    EnsureVisibleInWorkAreaAndTopMost("topmost_guard_hud_hidden");
+                    return;
+                }
                 EnsureTopMostIfLost(false, true);
             };
             _topMostGuardTimer.Start();
         }
 
-        private bool NeedsTopMostReassert(IntPtr targetHwnd, bool checkOcclusion, out bool styleLost)
+        private bool NeedsTopMostReassert(
+            IntPtr targetHwnd, bool checkOcclusion, out bool styleLost,
+            out string occluderClass, out uint occluderPid, out long occluderExStyle)
         {
             styleLost = false;
+            occluderClass = string.Empty;
+            occluderPid = 0;
+            occluderExStyle = 0;
             if (targetHwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(targetHwnd)) return false;
             if (!NativeMethods.HasTopMostExStyle(targetHwnd))
             {
                 styleLost = true;
                 return true;
             }
-            if (checkOcclusion && NativeMethods.IsOccludedBySolidHigherWindow(targetHwnd, _ownPid))
+            if (checkOcclusion && NativeMethods.IsOccludedBySolidHigherWindow(
+                targetHwnd, _ownPid, out occluderClass, out occluderPid, out occluderExStyle))
             {
                 return true;
             }
@@ -2415,21 +2513,49 @@ namespace AgyFlowPilot
 
             bool stripActive = _hudSurfaceHiddenByEdge && _edgeHidden && _edgeDock != "none"
                 && _edgeStripForm != null && !_edgeStripForm.IsDisposed && _edgeStripForm.IsStripVisible;
+            if (_hudSurfaceHiddenByEdge && !stripActive) return;
+
             IntPtr targetHwnd = stripActive ? _edgeStripForm.Handle : this.Handle;
             bool styleLost;
-            if (!NeedsTopMostReassert(targetHwnd, checkOcclusion, out styleLost)) return;
+            string occCls;
+            uint occPid;
+            long occEx;
+            if (!NeedsTopMostReassert(targetHwnd, checkOcclusion, out styleLost, out occCls, out occPid, out occEx)) return;
 
             DateTime now = DateTime.UtcNow;
             if (!styleLost && (now - _lastTopMostReassertUtc).TotalMilliseconds < 350.0) return;
             _lastTopMostReassertUtc = now;
 
+            bool swpOk;
             if (stripActive)
             {
-                _edgeStripForm.BringAboveOwner(true);
+                swpOk = _edgeStripForm.ForceReassertTopMost();
             }
-            else if (!_hudSurfaceHiddenByEdge)
+            else
             {
-                ApplyTopMostNative(true);
+                swpOk = NativeMethods.ForceReassertTopMost(this.Handle, !styleLost);
+                if (_edgeStripForm != null && !_edgeStripForm.IsDisposed) _edgeStripForm.SetTopMost(true);
+                CoreWebView2Controller ctrl = _controller;
+                if (ctrl != null)
+                {
+                    try { ctrl.NotifyParentWindowPositionChanged(); } catch { }
+                }
+            }
+
+            string stillCls;
+            uint stillPid;
+            long stillEx;
+            bool stillOccluded = NativeMethods.IsOccludedBySolidHigherWindow(
+                targetHwnd, _ownPid, out stillCls, out stillPid, out stillEx);
+            if ((now - _lastTopMostLogUtc).TotalSeconds >= 10.0)
+            {
+                _lastTopMostLogUtc = now;
+                LogHostEvent("topmost_reassert", string.Format(
+                    CultureInfo.InvariantCulture,
+                    "surface={0} styleLost={1} occCls={2} occPid={3} occEx=0x{4:X} swpOk={5} stillOcc={6}",
+                    stripActive ? "strip" : "hud", styleLost,
+                    string.IsNullOrEmpty(occCls) ? "-" : occCls, occPid, occEx & 0xFFFFFFFFL,
+                    swpOk, stillOccluded));
             }
         }
 
@@ -3190,6 +3316,12 @@ namespace AgyFlowPilot
         private void DisposeTimers()
         {
             UninstallForegroundEventHook();
+            if (_foregroundRecheckTimer != null)
+            {
+                try { _foregroundRecheckTimer.Stop(); } catch { }
+                try { _foregroundRecheckTimer.Dispose(); } catch { }
+                _foregroundRecheckTimer = null;
+            }
             if (_topMostGuardTimer != null)
             {
                 try { _topMostGuardTimer.Stop(); } catch { }
@@ -3292,7 +3424,17 @@ namespace AgyFlowPilot
             {
                 NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_SHOWNA);
             }
-            if (_alwaysOnTop) ApplyTopMostNative(true);
+            CoreWebView2Controller ctrl = _controller;
+            if (ctrl != null)
+            {
+                try
+                {
+                    if (!ctrl.IsVisible) ctrl.IsVisible = true;
+                    ctrl.NotifyParentWindowPositionChanged();
+                }
+                catch { }
+            }
+            if (_alwaysOnTop) NativeMethods.ForceReassertTopMost(this.Handle, NativeMethods.HasTopMostExStyle(this.Handle));
         }
 
         internal static string NormalizeEdgeVisualState(string raw)
@@ -4915,8 +5057,10 @@ namespace AgyFlowPilot
                 true, false, 1234u, 1234u, NativeMethods.WS_EX_TOPMOST, "WindowsForms10.Window", hud, overlapping);
             bool disjointIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
                 true, false, 9999u, 1234u, 0L, "Chrome_WidgetWin_1", hud, disjoint);
+            bool workerWDetected = NativeMethods.ShouldTreatHigherWindowAsOccluder(
+                true, false, 9999u, 1234u, 0L, "WorkerW", hud, overlapping);
 
-            return solidOverlap && watermarkIgnored && contextMenuIgnored && startMenuIgnored && ownProcessIgnored && disjointIgnored;
+            return solidOverlap && watermarkIgnored && contextMenuIgnored && startMenuIgnored && ownProcessIgnored && disjointIgnored && workerWDetected;
         }
 
         private static bool VerifyLoopbackUrlGuardLogic()
@@ -5306,7 +5450,7 @@ namespace AgyFlowPilot
                 bool mmiOk = (mmiSize == 40);
 
                 bool lowMemEnumOk = ((int)CoreWebView2MemoryUsageTargetLevel.Low == 1);
-                bool equalWidthOk = string.Equals(HudForm.HostVersion, "3.10.5", StringComparison.Ordinal)
+                bool equalWidthOk = string.Equals(HudForm.HostVersion, "3.10.6", StringComparison.Ordinal)
                     && (HudForm.DefaultPillLogicalWidth == HudForm.DefaultStackLogicalWidth)
                     && (HudForm.DefaultPillLogicalWidth == 388)
                     && (HudForm.MinPillLogicalWidth == HudForm.MinStackLogicalWidth)

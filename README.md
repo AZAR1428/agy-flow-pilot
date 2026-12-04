@@ -71,7 +71,7 @@ cd agy-flow-pilot
 
 ```text
 agy-flow-pilot/
-├── plugin.json                # 插件清单与元信息 (v3.10.5)
+├── plugin.json                # 插件清单与元信息 (v3.10.6)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -102,6 +102,7 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v3.10.6**：彻底加固 Windows 10/11 置顶稳定性——将 Z-order 遮挡遍历上限放宽至 `2048` 并过滤 `DWMWA_CLOAKED` 隐身 UWP 窗，防止后台隐藏窗口导致提前漏判；改用 `HWND_NOTOPMOST → HWND_TOPMOST → HWND_TOP` 无焦点强制重排穿透 DWM 缓存；补齐前台切换后 `160ms` 二次复核与 `Win+D`（`WorkerW`）自动浮出；为贴边细条增加跨 DPI 保护与 1.5s 失踪即愈，并在本机 `hud_lifecycle.log` 记录节流后的置顶诊断轨迹。
 - **v3.10.5**：彻底修复桌面悬浮窗与贴边细条偶尔被其他窗口顶掉、失去置顶的问题——新增系统前台窗口切换监听（`EVENT_SYSTEM_FOREGROUND`）与 2.5s 轻量 Z-order 遮挡巡检，仅在真正丢失 `WS_EX_TOPMOST` 或被实心窗口覆盖时无焦点重申置顶（自动跳过 `WS_EX_TRANSPARENT` 透明浮层、右键菜单、输入法与开始菜单，避免闪烁与冲突）；同步消除拖拽/缩放落位时 `SWP_NOZORDER` 导致的置顶滞后。
 - **v3.10.4**：历史空闲列表新增 **24 小时近期时间窗**（超过 24 小时的陈年已结束对话不再刷屏）与**清空时间水位线（`clearIdleBeforeTs`）**，点「清空全部」一次性清空所有历史空闲不再顺位顶补，后续重新活跃或点设置「恢复全部」均可即时还原。
 - **v3.10.3**：历史空闲列表新增每行 `✕` 单个隐藏与「清空全部」按钮（仅在 Flow Pilot 列表内持久化隐藏，绝不触碰 Antigravity 原始对话记录）；已隐藏的会话若之后重新进入运行或告警态会自动恢复显示，设置抽屉按需提供「恢复全部」入口。
