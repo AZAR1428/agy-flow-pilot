@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultra-lightweight HTTP Sidecar Gateway, Peer Bus & Desktop HUD Supervisor for Flow Pilot v3.10.6."""
+"""Ultra-lightweight HTTP Sidecar Gateway, Peer Bus & Desktop HUD Supervisor for Flow Pilot v3.11.0."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ if str(THIS_DIR) not in sys.path:
 
 from engine import FlowPilotEngine, _stat_mtime_ns  # noqa: E402
 
-APP_VERSION = "3.10.6"
+APP_VERSION = "3.11.0"
 HUD_MUTEX_NAME = "Local\\AgyFlowPilot_DesktopHud_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000
 _FALLBACK_HTML = (
@@ -168,12 +168,14 @@ class _PeerNodeCoordinator:
     SINGLE_WINDOW_HEARTBEAT_INTERVAL_SEC = 35.0
     NODE_ALIVE_TTL_SEC = 45.0
     STALE_CLEANUP_TTL_SEC = 50.0
+    HARD_STALE_UNLINK_TTL_SEC = 180.0
 
     def __init__(self, engine: FlowPilotEngine, bound_port: int) -> None:
         self.engine = engine
         self.sidecar_addr = f"127.0.0.1:{bound_port}"
         self.ls_instance_id = engine.ls_instance_id
         self.pid, self.ppid = os.getpid(), os.getppid()
+        self.ctime = WIN32.get_process_creation_time(self.pid)
         self.peer_token = secrets.token_hex(24)
         self.node_file = engine.nodes_dir / f"{self.ls_instance_id}.json"
 
@@ -189,14 +191,17 @@ class _PeerNodeCoordinator:
         self._thread: Optional[threading.Thread] = None
 
     def _make_self_payload(self, owns_hud: bool, now: float) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "lsInstanceId": self.ls_instance_id, "pid": self.pid, "ppid": self.ppid,
             "sidecarAddr": self.sidecar_addr, "lsAddr": self.engine.ls_address,
             "ownsHud": owns_hud, "peerToken": self.peer_token, "updatedAt": round(now, 3),
         }
+        if self.ctime is not None:
+            payload["ctime"] = int(self.ctime)
+        return payload
 
     def start(self) -> None:
-        self.write_heartbeat(owns_hud=False, force_scan=True)
+        self.write_heartbeat(owns_hud=False, cleanup_stale=True, force_scan=True)
         self._thread = threading.Thread(target=self._heartbeat_loop, name="flow-pilot-node-reg", daemon=True)
         self._thread.start()
 
@@ -225,6 +230,7 @@ class _PeerNodeCoordinator:
             self._self_node = payload
             can_skip_scan = (
                 not force_scan
+                and not cleanup_stale
                 and not self._remote_peers
                 and pre_dir_ns > 0
                 and pre_dir_ns == self._nodes_dir_mtime_ns
@@ -284,25 +290,39 @@ class _PeerNodeCoordinator:
         remotes: list[dict[str, Any]] = []
         seen_ids: set[str] = {self.ls_instance_id}
         for fpath in peer_entries:
+            p_obj = Path(fpath)
             try:
-                p_obj = Path(fpath)
                 raw = json.loads(p_obj.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
+                    if cleanup_stale and (t_now - p_obj.stat().st_mtime) > self.HARD_STALE_UNLINK_TTL_SEC:
+                        p_obj.unlink(missing_ok=True)
                     continue
                 nid = str(raw.get("lsInstanceId") or "").strip()
                 p_pid = int(raw.get("pid") or 0)
+                raw_ctime = raw.get("ctime")
+                p_ctime = int(raw_ctime) if isinstance(raw_ctime, int) and not isinstance(raw_ctime, bool) and raw_ctime > 0 else None
                 addr = str(raw.get("sidecarAddr") or "").strip()
                 upd = float(raw.get("updatedAt") or 0.0)
                 age = t_now - upd
-                if cleanup_stale and age > self.STALE_CLEANUP_TTL_SEC and not WIN32.is_pid_alive(p_pid):
+                pid_alive = WIN32.is_pid_alive(p_pid, expected_ctime=p_ctime)
+                if cleanup_stale and (
+                    (age > self.STALE_CLEANUP_TTL_SEC and not pid_alive)
+                    or age > self.HARD_STALE_UNLINK_TTL_SEC
+                ):
                     p_obj.unlink(missing_ok=True)
                     continue
                 if not nid or not addr or nid in seen_ids or addr == self.sidecar_addr:
                     continue
-                if age <= self.NODE_ALIVE_TTL_SEC and WIN32.is_pid_alive(p_pid):
+                if age <= self.NODE_ALIVE_TTL_SEC and pid_alive:
                     seen_ids.add(nid)
                     remotes.append(raw)
             except Exception:
+                if cleanup_stale:
+                    try:
+                        if (t_now - p_obj.stat().st_mtime) > self.HARD_STALE_UNLINK_TTL_SEC:
+                            p_obj.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 continue
 
         post_ns = _stat_mtime_ns(dir_str)
@@ -1046,6 +1066,7 @@ class _DesktopHudManager:
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    MAX_SSE_CLIENTS = 16
 
     def __init__(
         self,
@@ -1054,26 +1075,40 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
         engine: Optional[FlowPilotEngine] = None,
     ) -> None:
         self._sse_lock = threading.Lock()
-        self._sse_conns: set[socket.socket] = set()
+        self._sse_conns: dict[socket.socket, float] = {}
         self._sse_closing = False
         self._engine = engine
         super().__init__(server_address, RequestHandlerClass)
 
     def register_sse_conn(self, sock: socket.socket) -> bool:
+        evicted: list[socket.socket] = []
         with self._sse_lock:
             if self._sse_closing:
                 return False
-            self._sse_conns.add(sock)
-            return True
+            while len(self._sse_conns) >= self.MAX_SSE_CLIENTS:
+                oldest = min(self._sse_conns.items(), key=lambda kv: kv[1])[0]
+                self._sse_conns.pop(oldest, None)
+                evicted.append(oldest)
+            self._sse_conns[sock] = time.monotonic()
+        for old_s in evicted:
+            try:
+                old_s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                old_s.close()
+            except OSError:
+                pass
+        return True
 
     def unregister_sse_conn(self, sock: socket.socket) -> None:
         with self._sse_lock:
-            self._sse_conns.discard(sock)
+            self._sse_conns.pop(sock, None)
 
     def close_sse_clients(self) -> None:
         with self._sse_lock:
             self._sse_closing = True
-            conns = list(self._sse_conns)
+            conns = list(self._sse_conns.keys())
             self._sse_conns.clear()
         if self._engine is not None:
             self._engine.wake_sse_waiters()
@@ -1210,6 +1245,7 @@ def make_handler(
         def setup(self) -> None:
             super().setup()
             try:
+                self.connection.settimeout(float(self.timeout))
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
@@ -1353,7 +1389,7 @@ def make_handler(
 
                 self.close_connection = True
                 try:
-                    self.connection.settimeout(None)
+                    self.connection.settimeout(15.0)
                 except OSError:
                     pass
                 header_bytes = (

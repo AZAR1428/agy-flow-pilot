@@ -661,15 +661,25 @@ def _extract_full_usage(chat_m: dict[str, Any]) -> Optional[tuple[int, int, int,
     return _extract_usage_dict_5(chat_m.get("usage"))
 
 
-def _sum_usage_by_gm(usage_by_gm: dict[str, tuple[int, int, int, int, int]]) -> tuple[int, int, int, int, int, int]:
+def _sum_usage_by_gm(
+    usage_by_gm: dict[str, tuple[int, int, int, int, int]],
+    folded_turn_count: int = 0,
+) -> tuple[int, int, int, int, int, int]:
     s_in = s_cache = s_out = s_think = s_resp = 0
-    for u in usage_by_gm.values():
+    non_folded_turns = 0
+    has_folded = False
+    for k, u in usage_by_gm.items():
         s_in += u[0]
         s_cache += u[1]
         s_out += u[2]
         s_think += u[3]
         s_resp += u[4]
-    return (s_in, s_cache, s_out, s_think, s_resp, len(usage_by_gm))
+        if k == "_folded":
+            has_folded = True
+        else:
+            non_folded_turns += 1
+    extra_turns = max(0, int(folded_turn_count)) if folded_turn_count > 0 else (1 if has_folded else 0)
+    return (s_in, s_cache, s_out, s_think, s_resp, non_folded_turns + extra_turns)
 
 
 def _build_root_token_usage(
@@ -677,8 +687,11 @@ def _build_root_token_usage(
     last_turn: Optional[tuple[int, int, int, int, int]],
     children_usage: dict[str, tuple[int, int, int, int, int, int]],
     cache_miss_streak: int = 0,
+    folded_turn_count: int = 0,
 ) -> dict[str, Any]:
-    s_in, s_cache, s_out, s_think, s_resp, s_turns = _sum_usage_by_gm(self_usage_by_gm)
+    s_in, s_cache, s_out, s_think, s_resp, s_turns = _sum_usage_by_gm(
+        self_usage_by_gm, folded_turn_count=folded_turn_count
+    )
     sub_in = sub_cache = sub_out = sub_think = sub_resp = sub_turns = sub_cnt = 0
     for cu in children_usage.values():
         sub_in += cu[0]
@@ -981,7 +994,7 @@ class ConversationRuntime:
         "stream_connected", "last_stream_frame_at", "model_id", "model_name", "model_display_name", "model_label", "routed_model_label",
         "tokens_used", "max_tokens", "max_tokens_exact", "last_step_index", "total_steps", "groups", "raw_groups", "compaction_count",
         "estimated_after_compaction", "context_top_children", "context_top_children_from_breakdown",
-        "bg_tasks_by_idx", "steps_by_idx", "had_db_on_disk", "has_error_step_hint",
+        "bg_tasks_by_idx", "steps_by_idx", "had_db_on_disk", "has_error_step_hint", "last_error_step_idx",
         "db_sig", "db_latest_error", "db_recent_steps", "db_bg_sig", "db_bg_script", "last_user_input_idx",
         "disk_hydrated", "dirty_state", "last_state_persist_at", "last_requested_at",
         "stream_initial_seen", "tok_calibration", "tok_cal_think", "tok_cal_resp",
@@ -993,8 +1006,10 @@ class ConversationRuntime:
         "ts_est_think_tokens", "ts_est_resp_tokens", "ts_est_output_tokens", "ts_cum_points",
         "ts_window_ready", "ts_live_tps", "ts_peak_tps", "ts_ttft_ms",
         "ts_step_raw_chars_by_idx", "ts_step_peak_by_idx", "ts_last_completed",
-        "usage_by_gm", "last_turn_usage", "archived_children_usage", "usage_hydrated",
-        "cache_miss_streak", "last_cache_gm_key",
+        "usage_by_gm", "folded_turn_count", "usage_step_to_idx", "last_turn_usage",
+        "archived_children_usage", "usage_hydrated",
+        "cache_miss_streak", "last_cache_gm_key", "gm_exempt_cache_keys", "cache_exempt_next_turn",
+        "probe_fail_count", "probe_retry_after",
     )
 
     def __init__(self, cid: str) -> None:
@@ -1021,6 +1036,7 @@ class ConversationRuntime:
         self.bg_tasks_by_idx: dict[int, tuple[int, ...]] = {}
         self.steps_by_idx: dict[int, dict[str, Any]] = {}
         self.had_db_on_disk = self.has_error_step_hint = False
+        self.last_error_step_idx = -1
         self.db_sig: tuple[int, int, int] = (-1, -1, -1)
         self.db_latest_error: Optional[dict[str, Any]] = None
         self.db_recent_steps: list[dict[str, Any]] = []
@@ -1051,11 +1067,17 @@ class ConversationRuntime:
         self.ts_step_peak_by_idx: dict[int, float] = {}
         self.ts_last_completed: Optional[dict[str, Any]] = None
         self.usage_by_gm: dict[str, tuple[int, int, int, int, int]] = {}
+        self.folded_turn_count: int = 0
+        self.usage_step_to_idx: dict[int, str] = {}
         self.last_turn_usage: Optional[tuple[int, int, int, int, int]] = None
         self.archived_children_usage: dict[str, tuple[int, int, int, int, int, int]] = {}
         self.usage_hydrated: bool = False
         self.cache_miss_streak: int = 0
         self.last_cache_gm_key: str = ""
+        self.gm_exempt_cache_keys: set[str] = set()
+        self.cache_exempt_next_turn: bool = False
+        self.probe_fail_count: int = 0
+        self.probe_retry_after: float = 0.0
 
 
 class _StreamWorkerHandle:
@@ -1133,8 +1155,8 @@ class FlowPilotEngine:
         self._sync_wake_event = threading.Event()
         self._poller_started = False
         self._on_config_change: Optional[Callable[[], None]] = None
-        self._rpc_local = threading.local()
         self._rpc_conns_lock = threading.Lock()
+        self._rpc_pool: list[tuple[tuple[str, int], http.client.HTTPConnection, float]] = []
         self._rpc_conns: set[http.client.HTTPConnection] = set()
 
         self.ls_address = normalize_ls_address(os.environ.get("ANTIGRAVITY_LS_ADDRESS", ""))
@@ -1167,6 +1189,7 @@ class FlowPilotEngine:
         self._model_max_tokens: dict[str, int] = {}
         self._default_model_id = ""
         self._last_model_sync_at = 0.0
+        self._model_sync_in_flight = False
 
         self._trajectories: dict[str, dict[str, Any]] = {}
         self._all_ls_cids: set[str] = set()
@@ -1184,6 +1207,7 @@ class FlowPilotEngine:
         self._raw_parent_map: dict[str, tuple[str, int]] = {}
         self._raw_all_children_by_root: dict[str, list[tuple[str, int]]] = {}
         self._probed_historical_subs: set[str] = set()
+        self._child_probe_backoff: dict[str, tuple[int, float]] = {}
 
         self._db_seen_cids: dict[str, float] = {}
         self._ls_seen_cids: dict[str, float] = {}
@@ -1204,6 +1228,7 @@ class FlowPilotEngine:
         self._last_ws_trim_at = 0.0
 
         self._state_rev = 0
+        self._last_stream_rev_bump_at = 0.0
         self._last_built_rev = 0
         self._has_built_once = False
         self._last_built_at = 0.0
@@ -1311,7 +1336,9 @@ class FlowPilotEngine:
             h.stop()
         with self._rpc_conns_lock:
             rpc_conns = list(self._rpc_conns)
+            rpc_conns.extend(c for _, c, _ in self._rpc_pool)
             self._rpc_conns.clear()
+            self._rpc_pool.clear()
         for conn in rpc_conns:
             try:
                 conn.close()
@@ -1619,69 +1646,107 @@ class FlowPilotEngine:
             headers["x-codeium-csrf-token"] = self.csrf_token
         return headers
 
-    def _close_local_rpc_conn(self) -> None:
-        conn = getattr(self._rpc_local, "conn", None)
-        self._rpc_local.conn = None
-        self._rpc_local.key = None
-        if conn is not None:
+    def _acquire_rpc_conn(self, host: str, port: int, timeout: float, force_new: bool = False) -> http.client.HTTPConnection:
+        key = (host, port)
+        now_m = time.monotonic()
+        stale_conns: list[http.client.HTTPConnection] = []
+        reused: Optional[http.client.HTTPConnection] = None
+        if not force_new:
             with self._rpc_conns_lock:
-                self._rpc_conns.discard(conn)
+                kept: list[tuple[tuple[str, int], http.client.HTTPConnection, float]] = []
+                for idx in range(len(self._rpc_pool) - 1, -1, -1):
+                    c_key, c_obj, c_ts = self._rpc_pool[idx]
+                    if (now_m - c_ts) > 30.0:
+                        stale_conns.append(c_obj)
+                    elif reused is None and c_key == key:
+                        reused = c_obj
+                    else:
+                        kept.append((c_key, c_obj, c_ts))
+                kept.reverse()
+                self._rpc_pool = kept
+                if reused is not None:
+                    self._rpc_conns.add(reused)
+        for sc in stale_conns:
+            try:
+                sc.close()
+            except Exception:
+                pass
+        if reused is not None:
+            reused.timeout = timeout
+            sock = getattr(reused, "sock", None)
+            if sock is not None:
+                try:
+                    sock.settimeout(timeout)
+                    return reused
+                except OSError:
+                    self._discard_rpc_conn(reused)
+            else:
+                return reused
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        with self._rpc_conns_lock:
+            self._rpc_conns.add(conn)
+        return conn
+
+    def _release_rpc_conn(self, key: tuple[str, int], conn: http.client.HTTPConnection, reusable: bool) -> None:
+        drop = not reusable
+        evicted: Optional[http.client.HTTPConnection] = None
+        with self._rpc_conns_lock:
+            self._rpc_conns.discard(conn)
+            if not drop and not self._stop_event.is_set():
+                if len(self._rpc_pool) >= 8:
+                    _, evicted, _ = self._rpc_pool.pop(0)
+                self._rpc_pool.append((key, conn, time.monotonic()))
+            else:
+                drop = True
+        if drop:
             try:
                 conn.close()
             except Exception:
                 pass
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
 
-    def _get_rpc_conn(self, host: str, port: int, timeout: float, force_new: bool = False) -> http.client.HTTPConnection:
-        key = (host, port)
-        conn = None if force_new else getattr(self._rpc_local, "conn", None)
-        if conn is not None and getattr(self._rpc_local, "key", None) == key:
-            conn.timeout = timeout
-            sock = getattr(conn, "sock", None)
-            if sock is not None:
-                try:
-                    sock.settimeout(timeout)
-                    return conn
-                except OSError:
-                    self._close_local_rpc_conn()
-            else:
-                return conn
-        else:
-            self._close_local_rpc_conn()
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
-        self._rpc_local.conn = conn
-        self._rpc_local.key = key
+    def _discard_rpc_conn(self, conn: http.client.HTTPConnection) -> None:
         with self._rpc_conns_lock:
-            self._rpc_conns.add(conn)
-        return conn
+            self._rpc_conns.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     def rpc_call(
         self,
         method: str,
         payload: Optional[dict[str, Any]] = None,
         timeout: float = 4.0,
+        allow_retry: bool = True,
     ) -> dict[str, Any]:
         if not self.ls_address:
             raise RuntimeError("ANTIGRAVITY_LS_ADDRESS is not configured")
         host, port = self._parse_host_port()
+        key = (host, port)
         path = f"/exa.language_server_pb.LanguageServerService/{method}"
         data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
         headers = self._build_ls_headers("application/json")
         headers["Connection"] = "keep-alive"
-        for attempt in range(2):
-            conn = self._get_rpc_conn(host, port, timeout, force_new=(attempt > 0))
+        max_attempts = 2 if allow_retry else 1
+        for attempt in range(max_attempts):
+            conn = self._acquire_rpc_conn(host, port, timeout, force_new=(attempt > 0 or not allow_retry))
             try:
                 conn.request("POST", path, body=data, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read()
                 status, reason, will_close = resp.status, resp.reason, resp.will_close
-                if will_close:
-                    self._close_local_rpc_conn()
+                self._release_rpc_conn(key, conn, reusable=(not will_close))
                 if status >= 400:
                     err_body = raw.decode("utf-8", errors="replace") if raw else ""
                     raise RuntimeError(f"RPC {method} HTTP {status}: {err_body or reason}")
                 return _loads_json_buf(raw) if raw else {}
             except TimeoutError:
-                self._close_local_rpc_conn()
+                self._discard_rpc_conn(conn)
                 raise
             except (
                 http.client.RemoteDisconnected,
@@ -1694,8 +1759,8 @@ class FlowPilotEngine:
                 ConnectionAbortedError,
                 OSError,
             ):
-                self._close_local_rpc_conn()
-                if attempt == 0:
+                self._discard_rpc_conn(conn)
+                if allow_retry and attempt == 0:
                     continue
                 raise
         return {}
@@ -2010,8 +2075,12 @@ class FlowPilotEngine:
         if not self.ls_address:
             return
         now = time.time()
-        if not force and (now - self._last_model_sync_at) < 60.0:
-            return
+        with self._lock:
+            if self._model_sync_in_flight:
+                return
+            if not force and (now - self._last_model_sync_at) < 60.0:
+                return
+            self._model_sync_in_flight = True
         try:
             data = self.rpc_call("GetCascadeModelConfigData", {}, timeout=3.0)
             mapping: dict[str, str] = {}
@@ -2082,6 +2151,9 @@ class FlowPilotEngine:
         except Exception:
             with self._lock:
                 self._last_model_sync_at = now - 50.0
+        finally:
+            with self._lock:
+                self._model_sync_in_flight = False
 
     def _sync_trajectories(self, force: bool = False, reason: str = "poll") -> bool:
         now_req = time.time()
@@ -2513,17 +2585,27 @@ class FlowPilotEngine:
                 pass
             raise
 
-    def _probe_snapshot_once(self, cid: str, timeout: float = 2.2) -> bool:
+    def _probe_snapshot_once(self, cid: str, timeout: float = 8.0) -> bool:
         if not cid or not self.ls_address:
             return False
+        now = time.time()
         with self._lock:
             if cid in self._streams or cid in self._probing_cids:
+                return False
+            rt_pre = self._runtimes.get(cid)
+            if rt_pre is not None and rt_pre.probe_retry_after > now:
                 return False
             self._probing_cids.add(cid)
 
         conn: Optional[http.client.HTTPConnection] = None
         got_frame = False
         sem_held = self._init_conn_sem.acquire(timeout=2.5)
+        if not sem_held:
+            with self._lock:
+                self._probing_cids.discard(cid)
+                if (rt := self._runtimes.get(cid)) is not None:
+                    rt.probe_retry_after = time.time() + 15.0
+            return False
         try:
             conn, resp, hdr = self._open_stream_frame0(cid, timeout)
             if hdr is not None:
@@ -2544,19 +2626,30 @@ class FlowPilotEngine:
             with self._lock:
                 self._probing_cids.discard(cid)
                 if (rt := self._runtimes.get(cid)) is not None:
-                    s = self._trajectories.get(cid)
-                    step_cnt = int(s.get("stepCount") or 0) if isinstance(s, dict) else rt.total_steps
-                    rt.snapshot_probed_steps = max(rt.snapshot_probed_steps, step_cnt, rt.total_steps)
+                    if got_frame:
+                        s = self._trajectories.get(cid)
+                        step_cnt = int(s.get("stepCount") or 0) if isinstance(s, dict) else rt.total_steps
+                        rt.snapshot_probed_steps = max(rt.snapshot_probed_steps, step_cnt, rt.total_steps)
+                        rt.probe_fail_count = 0
+                        rt.probe_retry_after = 0.0
+                    else:
+                        rt.probe_fail_count += 1
+                        delay = min(300.0, 15.0 * (2 ** min(4, rt.probe_fail_count - 1)))
+                        rt.probe_retry_after = time.time() + delay
         if got_frame and not self._is_subagent_cid(cid):
             self._persist_runtime_state(cid)
         return got_frame
 
-    def _probe_child_usage_once(self, r_cid: str, sub_cid: str, timeout: float = 2.2) -> bool:
+    def _probe_child_usage_once(self, r_cid: str, sub_cid: str, timeout: float = 6.0) -> bool:
         """Fetch Frame 0 for a historical/killed child and roll its usage directly into root_rt.archived_children_usage."""
         if not r_cid or not sub_cid or not self.ls_address:
             return False
+        now = time.time()
         with self._lock:
             if sub_cid in self._streams or sub_cid in self._probing_cids or sub_cid in self._probed_historical_subs:
+                return False
+            b_entry = self._child_probe_backoff.get(sub_cid)
+            if b_entry is not None and b_entry[1] > now:
                 return False
             self._probing_cids.add(sub_cid)
 
@@ -2564,6 +2657,12 @@ class FlowPilotEngine:
         sub_usage_by_gm: dict[str, tuple[int, int, int, int, int]] = {}
         conn: Optional[http.client.HTTPConnection] = None
         sem_held = self._init_conn_sem.acquire(timeout=2.5)
+        if not sem_held:
+            with self._lock:
+                self._probing_cids.discard(sub_cid)
+                prev_f = self._child_probe_backoff.get(sub_cid, (0, 0.0))[0]
+                self._child_probe_backoff[sub_cid] = (prev_f, time.time() + 15.0)
+            return False
         try:
             conn, resp, hdr = self._open_stream_frame0(sub_cid, timeout)
             if hdr is not None:
@@ -2588,7 +2687,17 @@ class FlowPilotEngine:
                     pass
             with self._lock:
                 self._probing_cids.discard(sub_cid)
-                self._probed_historical_subs.add(sub_cid)
+                if got_frame:
+                    self._probed_historical_subs.add(sub_cid)
+                    self._child_probe_backoff.pop(sub_cid, None)
+                else:
+                    fails = self._child_probe_backoff.get(sub_cid, (0, 0.0))[0] + 1
+                    delay = min(300.0, 15.0 * (2 ** min(4, fails - 1)))
+                    self._child_probe_backoff[sub_cid] = (fails, time.time() + delay)
+                    if len(self._child_probe_backoff) > 256:
+                        oldest = sorted(self._child_probe_backoff.items(), key=lambda kv: kv[1][1])[:64]
+                        for ok_k, _ in oldest:
+                            self._child_probe_backoff.pop(ok_k, None)
 
         if got_frame and sub_usage_by_gm:
             root_rt = self._get_or_create_runtime(r_cid)
@@ -3059,6 +3168,7 @@ class FlowPilotEngine:
         if len(alive) < self.MAX_ACTIVE_STREAMS:
             return evicted
         candidates: list[tuple[int, int, float, str]] = []
+        pinned_set = set((self.config.get("hud") or {}).get("pinnedIds") or [])
         for k in alive:
             if k in (exclude_cid, self._active_main_cid):
                 continue
@@ -3067,10 +3177,12 @@ class FlowPilotEngine:
             if is_sub and isinstance(s, dict):
                 s_st = short_run_status(str(s.get("status") or ""))
                 is_running_now = self._is_subagent_live_running_locked(rt, s, s_st)
+                tier = 2 if is_running_now else 0
             else:
                 s_stat = short_run_status(str(s.get("status") or "")) if isinstance(s, dict) else ""
                 is_running_now = bool((rt and rt.composite_running) or s_stat in ACTIVE_ROOT_STATUSES)
-            candidates.append((0 if is_running_now else -1, -is_sub, rt.last_requested_at if rt else 0.0, k))
+                tier = 4 if is_running_now else (3 if k in pinned_set else 1)
+            candidates.append((tier, -is_sub, rt.last_requested_at if rt else 0.0, k))
         candidates.sort(key=lambda x: (x[0], x[1], x[2]))
         while len(self._streams) >= self.MAX_ACTIVE_STREAMS and candidates:
             _, _, _, victim = candidates.pop(0)
@@ -3143,10 +3255,15 @@ class FlowPilotEngine:
             if gk in g:
                 out[gk] = g[gk]
         if isinstance(g_ris := g.get("retryInfos"), list):
-            out["retryInfos"] = [
-                {rk: r[rk] for rk in ("responseId", "messageId", "usage", "error", "errorMessage", "statusCode", "status", "retryDelay", "duration") if rk in r}
-                for r in g_ris if isinstance(r, dict)
-            ]
+            slim_g_ris: list[dict[str, Any]] = []
+            for r in g_ris:
+                if not isinstance(r, dict):
+                    continue
+                sr = {rk: r[rk] for rk in ("responseId", "messageId", "usage", "error", "errorMessage", "statusCode", "status", "retryDelay", "duration") if rk in r}
+                if isinstance(r_cm := r.get("chatModel"), dict) and isinstance(r_cm.get("usage"), dict):
+                    sr["chatModel"] = {"usage": r_cm["usage"]}
+                slim_g_ris.append(sr)
+            out["retryInfos"] = slim_g_ris
             out["retryCount"] = len(g_ris)
         if isinstance(cm := g.get("chatModel"), dict):
             cm_slim: dict[str, Any] = {}
@@ -3154,10 +3271,15 @@ class FlowPilotEngine:
                 if ck in cm:
                     cm_slim[ck] = cm[ck]
             if isinstance(ris := cm.get("retryInfos"), list):
-                cm_slim["retryInfos"] = [
-                    {rk: r[rk] for rk in ("responseId", "messageId", "usage", "error", "errorMessage", "statusCode", "status", "retryDelay", "duration") if rk in r}
-                    for r in ris if isinstance(r, dict)
-                ]
+                slim_cm_ris: list[dict[str, Any]] = []
+                for r in ris:
+                    if not isinstance(r, dict):
+                        continue
+                    sr = {rk: r[rk] for rk in ("responseId", "messageId", "usage", "error", "errorMessage", "statusCode", "status", "retryDelay", "duration") if rk in r}
+                    if isinstance(r_cm := r.get("chatModel"), dict) and isinstance(r_cm.get("usage"), dict):
+                        sr["chatModel"] = {"usage": r_cm["usage"]}
+                    slim_cm_ris.append(sr)
+                cm_slim["retryInfos"] = slim_cm_ris
                 cm_slim["retryCount"] = len(ris)
             if keep_token_breakdown and (tb_groups := FlowPilotEngine._get_gm_token_breakdown_groups(g)):
                 slim_groups: list[dict[str, Any]] = []
@@ -3318,12 +3440,12 @@ class FlowPilotEngine:
         do_gc = False
         trim_above = 0
         with self._lock:
-            if (now - self._last_gc_collect_at) >= 2.0:
+            if (now - self._last_gc_collect_at) >= 5.0:
                 self._last_gc_collect_at = now
                 do_gc = True
-            if (now - self._last_ws_trim_at) >= 4.0:
+            if (now - self._last_ws_trim_at) >= 30.0:
                 self._last_ws_trim_at = now
-                trim_above = 38 * 1024 * 1024
+                trim_above = 96 * 1024 * 1024
         if do_gc or trim_above > 0:
             _reclaim_native_heap(trim_ws_above_bytes=trim_above, run_gc=do_gc)
 
@@ -3338,10 +3460,10 @@ class FlowPilotEngine:
 
         if frame_len > LARGE_FRAME_BYTES:
             needs_arena_reclaim = is_initial_snapshot or frame_len >= (4 * 1024 * 1024)
+            payload_buf = _read_exact(resp, frame_len)
+            if payload_buf is None:
+                return False, None
             if not needs_arena_reclaim:
-                payload_buf = _read_exact(resp, frame_len)
-                if payload_buf is None:
-                    return False, None
                 msg: Any = _loads_json_buf(payload_buf)
                 payload_buf = None
                 if not isinstance(msg, dict):
@@ -3355,9 +3477,6 @@ class FlowPilotEngine:
 
             slim_bytes: Optional[bytes] = None
             with self._large_frame_lock:
-                payload_buf = _read_exact(resp, frame_len)
-                if payload_buf is None:
-                    return False, None
                 msg = _loads_json_buf(payload_buf)
                 payload_buf = None
                 if not isinstance(msg, dict):
@@ -3414,7 +3533,13 @@ class FlowPilotEngine:
         backoff = 0.4
         while not self._stop_event.is_set() and not handle.stop_event.is_set():
             conn: Optional[http.client.HTTPConnection] = None
-            init_sem_held = self._init_conn_sem.acquire(timeout=2.5)
+            init_sem_held = self._init_conn_sem.acquire(timeout=3.0)
+            if not init_sem_held:
+                if self._stop_event.is_set() or handle.stop_event.is_set():
+                    break
+                handle.stop_event.wait(timeout=min(2.0, backoff))
+                backoff = min(4.0, backoff * 1.5)
+                continue
             try:
                 if self._stop_event.is_set() or handle.stop_event.is_set():
                     break
@@ -3432,7 +3557,6 @@ class FlowPilotEngine:
 
                 with self._lock:
                     self._get_or_create_runtime(cid).stream_connected = True
-                backoff = 0.4
                 is_first_conn_frame = True
 
                 while not self._stop_event.is_set() and not handle.stop_event.is_set():
@@ -3449,6 +3573,7 @@ class FlowPilotEngine:
                     if not ok_conn:
                         break
                     if applied:
+                        backoff = 0.4
                         is_first_conn_frame = False
                         handle.first_frame_event.set()
             except Exception:
@@ -3605,6 +3730,15 @@ class FlowPilotEngine:
 
         with self._lock:
             rt = self._get_or_create_runtime(cid)
+            pre_rev_sig = (
+                rt.raw_status, rt.raw_executor_loop_status, rt.tokens_used, rt.max_tokens,
+                rt.compaction_count, rt.estimated_after_compaction, rt.model_label, rt.routed_model_label,
+                rt.last_step_index, rt.total_steps, len(rt.bg_tasks_by_idx), len(rt.usage_by_gm),
+                rt.last_turn_usage, rt.cache_miss_streak, rt.ts_active_step_idx, rt.ts_phase,
+                rt.has_error_step_hint, len(rt.raw_groups),
+                int((rt.ts_last_completed or {}).get("stepIndex", -1)),
+                int((rt.ts_last_completed or {}).get("outputTokens", 0)),
+            )
             was_loop_active = (
                 short_run_status(rt.raw_status) == "RUNNING"
                 or short_run_status(rt.raw_executor_loop_status) == "RUNNING"
@@ -3623,7 +3757,12 @@ class FlowPilotEngine:
                 rt.raw_executor_loop_status = str(upd["executorLoopStatus"])
 
             if isinstance(ci := upd.get("compactionInfo"), dict) and isinstance(indices := ci.get("compactedAtStepIndices"), list):
-                rt.compaction_count = len(indices)
+                new_comp = len(indices)
+                if not is_initial and new_comp > rt.compaction_count:
+                    rt.cache_exempt_next_turn = True
+                rt.compaction_count = new_comp
+            elif is_initial and "compactionInfo" not in upd:
+                rt.compaction_count = 0
 
             had_exec_plan_model = False
             if isinstance(exec_meta := upd.get("executorMetadata"), dict):
@@ -3700,7 +3839,7 @@ class FlowPilotEngine:
                         else:
                             raw_agg[rk] += g_num
                     rt.groups = {"systemPrompt": sys_tok, "extensions": ext_tok, "tools": tools_tok, "chatMessages": chat_tok}
-                    rt.raw_groups = [{"name": n, "cat": c, "tokens": raw_agg[(n, c)]} for n, c in raw_order[:8]]
+                    rt.raw_groups = [{"name": n, "cat": c, "tokens": raw_agg[(n, c)]} for n, c in raw_order[:16]]
                     cwu_children = self._extract_top_children_from_groups(raw_groups, limit=6, fallback_non_chat_groups=False)
                     if cwu_children:
                         rt.context_top_children = cwu_children
@@ -3758,12 +3897,32 @@ class FlowPilotEngine:
                     if tot_hint > 80:
                         min_gm_idx = max(0, tot_hint - 84)
                 gm_by_step, latest_gm = self._parse_generator_metadatas_update(main_upd, min_step_idx=min_gm_idx)
-                usage_items, latest_u5, starts_from_zero = self._parse_generator_usage_items(main_upd, is_initial=is_initial)
+                usage_items, latest_u5, starts_from_zero, step_idx_pairs = self._parse_generator_usage_items_with_steps(main_upd, is_initial=is_initial)
                 if starts_from_zero:
-                    rt.usage_by_gm.pop("_folded", None)
+                    rt.usage_by_gm.clear()
+                    rt.folded_turn_count = 0
+                    rt.usage_step_to_idx.clear()
+                for st_i, idx_key in step_idx_pairs:
+                    rt.usage_step_to_idx[st_i] = idx_key
+                    rt.usage_by_gm.pop(f"st:{st_i}", None)
+                resolved_usage_items: list[tuple[str, tuple[int, int, int, int, int]]] = []
                 for gm_key, u5 in usage_items:
-                    rt.usage_by_gm[gm_key] = u5
-                self._update_turn_usage_and_cache_streak_locked(rt, usage_items, latest_u5)
+                    canon_key = gm_key
+                    if gm_key.startswith("st:"):
+                        try:
+                            st_num = int(gm_key[3:])
+                            if (mapped_idx := rt.usage_step_to_idx.get(st_num)) is not None:
+                                canon_key = mapped_idx
+                        except ValueError:
+                            pass
+                    if canon_key not in rt.usage_by_gm and rt.cache_exempt_next_turn and not is_initial:
+                        rt.gm_exempt_cache_keys.add(canon_key)
+                        rt.cache_exempt_next_turn = False
+                    rt.usage_by_gm[canon_key] = u5
+                    resolved_usage_items.append((canon_key, u5))
+                if len(rt.gm_exempt_cache_keys) > 64:
+                    rt.gm_exempt_cache_keys = {k for k in rt.gm_exempt_cache_keys if k in rt.usage_by_gm}
+                self._update_turn_usage_and_cache_streak_locked(rt, resolved_usage_items, latest_u5)
                 if latest_gm:
                     if isinstance(gm_top := latest_gm.get("topChildren"), list) and gm_top:
                         rt.context_top_children = gm_top
@@ -3894,6 +4053,7 @@ class FlowPilotEngine:
                                 if idx > rt.last_user_input_idx:
                                     rt.last_user_input_idx = idx
                                     rt.has_error_step_hint = False
+                                    rt.last_error_step_idx = -1
                                 if not is_initial:
                                     rt.ts_waiting_turn_since = now
                         elif stype != "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and short_st == "DONE" and not is_initial:
@@ -3901,6 +4061,9 @@ class FlowPilotEngine:
 
                         if ("ERROR" in stype or short_st in ("ERROR", "FAILED")) and idx >= rt.last_user_input_idx:
                             rt.has_error_step_hint = True
+                            rt.last_error_step_idx = max(rt.last_error_step_idx, idx)
+                        elif short_st == "DONE" and "ERROR" not in stype and rt.has_error_step_hint and idx > rt.last_error_step_idx:
+                            rt.has_error_step_hint = False
 
                         created_ts = parse_iso_ts(str(meta.get("createdAt") or ""))
                         started_raw_ts = parse_iso_ts(str(meta.get("startedAt") or ""))
@@ -4025,7 +4188,7 @@ class FlowPilotEngine:
             if rt.usage_by_gm:
                 root_cid = self._resolve_child_root_locked(cid)
                 if root_cid and root_cid not in self._removed_cids:
-                    summary_6 = _sum_usage_by_gm(rt.usage_by_gm)
+                    summary_6 = _sum_usage_by_gm(rt.usage_by_gm, folded_turn_count=rt.folded_turn_count)
                     root_rt = self._get_or_create_runtime(root_cid)
                     if root_rt.archived_children_usage.get(cid) != summary_6:
                         root_rt.archived_children_usage[cid] = summary_6
@@ -4042,8 +4205,26 @@ class FlowPilotEngine:
                 self._record_model_max_tokens_locked(cwu_reported_max, rt.model_id, rt.model_name, rt.model_label)
             elif not rt.max_tokens_exact and (rt.model_id or rt.model_name or rt.model_label):
                 rt.max_tokens = self._resolve_model_max_tokens_locked(rt.model_id, rt.model_name, rt.model_label)
-            rt.dirty_state = True
-            self._bump_rev_locked()
+            post_rev_sig = (
+                rt.raw_status, rt.raw_executor_loop_status, rt.tokens_used, rt.max_tokens,
+                rt.compaction_count, rt.estimated_after_compaction, rt.model_label, rt.routed_model_label,
+                rt.last_step_index, rt.total_steps, len(rt.bg_tasks_by_idx), len(rt.usage_by_gm),
+                rt.last_turn_usage, rt.cache_miss_streak, rt.ts_active_step_idx, rt.ts_phase,
+                rt.has_error_step_hint, len(rt.raw_groups),
+                int((rt.ts_last_completed or {}).get("stepIndex", -1)),
+                int((rt.ts_last_completed or {}).get("outputTokens", 0)),
+            )
+            structural_changed = (post_rev_sig != pre_rev_sig) or is_initial
+            if structural_changed:
+                rt.dirty_state = True
+                self._last_stream_rev_bump_at = time.monotonic()
+                self._bump_rev_locked()
+            elif active_step_updated:
+                rt.dirty_state = True
+                now_m = time.monotonic()
+                if (now_m - self._last_stream_rev_bump_at) >= 0.25:
+                    self._last_stream_rev_bump_at = now_m
+                    self._bump_rev_locked()
 
             # Zero periodic streaming disk writes: persist only on RUNNING -> IDLE stop or initial Frame-0 hydration.
             if not self._is_subagent_cid(cid) and from_live_stream:
@@ -4098,52 +4279,49 @@ class FlowPilotEngine:
         usage_items: list[tuple[str, tuple[int, int, int, int, int]]],
         fallback_latest: Optional[tuple[int, int, int, int, int]],
     ) -> None:
-        if not usage_items:
+        if not usage_items and not rt.usage_by_gm:
             if fallback_latest is not None and not rt.last_cache_gm_key:
                 rt.last_turn_usage = fallback_latest
             return
-        ordered = [
-            item for _, item in sorted(
-                enumerate(usage_items),
-                key=lambda pair: (cls._gm_key_rank(pair[1][0]), pair[0]),
-            )
+        ranked_items = [
+            (k, v)
+            for k, v in rt.usage_by_gm.items()
+            if k != "_folded"
         ]
-        for gm_key, u5 in ordered:
-            prev_key = rt.last_cache_gm_key
-            cur_rank = cls._gm_key_rank(gm_key)
-            prev_rank = cls._gm_key_rank(prev_key) if prev_key else (-1, -1)
-            if not prev_key:
-                is_newer = True
-                is_same_or_newer = True
-            elif gm_key == prev_key:
-                is_newer = False
-                is_same_or_newer = True
-            elif cur_rank[0] > 0 and prev_rank[0] == cur_rank[0]:
-                is_newer = cur_rank[1] > prev_rank[1]
-                is_same_or_newer = cur_rank[1] >= prev_rank[1]
-            else:
-                is_newer = True
-                is_same_or_newer = True
-
-            if is_same_or_newer:
-                rt.last_turn_usage = u5
-            if is_newer:
-                rt.last_cache_gm_key = gm_key
+        if ranked_items:
+            ranked_items.sort(key=lambda kv: (cls._gm_key_rank(kv[0]), kv[0]))
+            newest_key, newest_u5 = ranked_items[-1]
+            rt.last_cache_gm_key = newest_key
+            rt.last_turn_usage = newest_u5
+            streak = 0
+            for gm_key, u5 in reversed(ranked_items):
+                if gm_key in rt.gm_exempt_cache_keys:
+                    break
                 denom = int(u5[0]) + int(u5[1])
-                if denom >= 40_000:
-                    hit_pct = (float(u5[1]) / float(denom)) * 100.0
-                    if hit_pct < 10.0:
-                        rt.cache_miss_streak += 1
-                    elif hit_pct >= 20.0:
-                        rt.cache_miss_streak = 0
+                if denom < 40_000:
+                    continue
+                hit_pct = (float(u5[1]) / float(denom)) * 100.0
+                if hit_pct < 10.0:
+                    streak += 1
+                else:
+                    break
+            rt.cache_miss_streak = streak
+        elif fallback_latest is not None:
+            rt.last_turn_usage = fallback_latest
 
     @classmethod
-    def _parse_generator_usage_items(
+    def _parse_generator_usage_items_with_steps(
         cls, main_upd: dict[str, Any], is_initial: bool
-    ) -> tuple[list[tuple[str, tuple[int, int, int, int, int]]], Optional[tuple[int, int, int, int, int]], bool]:
-        """Parse ALL generatorMetadatasUpdate items for cumulative & last-turn tokenUsage."""
+    ) -> tuple[
+        list[tuple[str, tuple[int, int, int, int, int]]],
+        Optional[tuple[int, int, int, int, int]],
+        bool,
+        list[tuple[int, str]],
+    ]:
+        """Parse ALL generatorMetadatasUpdate items for cumulative & last-turn tokenUsage, plus step->idx map."""
         raw_items, indices = cls._extract_gm_raw_items(main_upd)
         parsed: list[tuple[str, tuple[int, int, int, int, int]]] = []
+        step_idx_pairs: list[tuple[int, str]] = []
         latest_usage: Optional[tuple[int, int, int, int, int]] = None
         best_order: Optional[tuple[int, int, int, int]] = None
         for pos_i, gm in enumerate(raw_items):
@@ -4156,23 +4334,29 @@ class FlowPilotEngine:
             if full_u is None:
                 continue
             u = chat_m.get("usage") if isinstance(chat_m.get("usage"), dict) else (gm.get("usage") if isinstance(gm.get("usage"), dict) else {})
+            int_steps: list[int] = []
             max_step_idx = -1
             if isinstance(step_idxs_all := gm.get("stepIndices"), list):
                 int_steps = [s for s in step_idxs_all if isinstance(s, int) and not isinstance(s, bool)]
                 if int_steps:
                     max_step_idx = max(int_steps)
             elif isinstance(gm.get("stepIndex"), int) and not isinstance(gm.get("stepIndex"), bool):
-                max_step_idx = int(gm["stepIndex"])
+                int_steps = [int(gm["stepIndex"])]
+                max_step_idx = int_steps[0]
 
             if indices is not None and pos_i < len(indices) and isinstance(indices[pos_i], int) and not isinstance(indices[pos_i], bool):
                 gm_idx = int(indices[pos_i])
                 gm_key = f"idx:{gm_idx}"
                 order_key = (2, gm_idx, max_step_idx, pos_i)
+                for si in int_steps:
+                    step_idx_pairs.append((si, gm_key))
             elif indices is None and is_initial:
                 gm_key = f"idx:{pos_i}"
                 order_key = (2, pos_i, max_step_idx, pos_i)
+                for si in int_steps:
+                    step_idx_pairs.append((si, gm_key))
             elif max_step_idx >= 0:
-                step_key = int(gm["stepIndices"][0]) if (isinstance(gm.get("stepIndices"), list) and gm["stepIndices"] and isinstance(gm["stepIndices"][0], int)) else max_step_idx
+                step_key = int_steps[0] if int_steps else max_step_idx
                 gm_key = f"st:{step_key}"
                 order_key = (1, max_step_idx, -1, pos_i)
             else:
@@ -4184,6 +4368,13 @@ class FlowPilotEngine:
                 best_order = order_key
                 latest_usage = full_u
         starts_from_zero = bool(parsed) and is_initial and (indices is None or (len(indices) > 0 and indices[0] == 0))
+        return parsed, latest_usage, starts_from_zero, step_idx_pairs
+
+    @classmethod
+    def _parse_generator_usage_items(
+        cls, main_upd: dict[str, Any], is_initial: bool
+    ) -> tuple[list[tuple[str, tuple[int, int, int, int, int]]], Optional[tuple[int, int, int, int, int]], bool]:
+        parsed, latest_usage, starts_from_zero, _ = cls._parse_generator_usage_items_with_steps(main_upd, is_initial=is_initial)
         return parsed, latest_usage, starts_from_zero
 
     @classmethod
@@ -4321,6 +4512,7 @@ class FlowPilotEngine:
                 rt.model_name = ""
                 rt.ts_calibrated_once = rt.ts_cal_think_once = rt.ts_cal_resp_once = False
                 rt.tok_calibration = rt.tok_cal_think = rt.tok_cal_resp = 1.0
+                rt.cache_exempt_next_turn = True
             rt.max_tokens = self._resolve_model_max_tokens_locked(new_mid, rt.model_name, "")
         rt.model_id = new_mid
         self._seed_runtime_cal_from_model_locked(rt)
@@ -4388,6 +4580,13 @@ class FlowPilotEngine:
                 self._model_calibrations.pop(old_k, None)
         self._model_cal_dirty = True
 
+    @staticmethod
+    def _is_poisoned_claude_cal(key_upper: str, item: dict[str, float]) -> bool:
+        if any(tok in key_upper for tok in ("CLAUDE", "SONNET", "OPUS", "HAIKU")):
+            if "think" not in item and float(item.get("resp") or 0.0) >= 2.0:
+                return True
+        return False
+
     @classmethod
     def _parse_model_cal_dict(cls, raw: Any) -> dict[str, dict[str, float]]:
         if not isinstance(raw, dict) or raw.get("v") != 1 or not isinstance(raw.get("models"), dict):
@@ -4401,6 +4600,8 @@ class FlowPilotEngine:
                 fv = _finite_float(v.get(dim))
                 if fv is not None and lo <= fv <= hi:
                     item[dim] = round(fv, 4)
+            if cls._is_poisoned_claude_cal(ku, item):
+                item.pop("resp", None)
             if "think" in item or "resp" in item:
                 item.pop("overall", None)
             if item:
@@ -4422,9 +4623,21 @@ class FlowPilotEngine:
             raw = json.loads(self.model_cal_path.read_text(encoding="utf-8"))
         except Exception:
             return
+        raw_models = raw.get("models") if isinstance(raw, dict) and isinstance(raw.get("models"), dict) else {}
+        had_poisoned = any(
+            isinstance(k, str) and isinstance(v, dict) and self._is_poisoned_claude_cal(k.strip().upper(), v)
+            for k, v in raw_models.items()
+        )
         loaded = self._parse_model_cal_dict(raw)
         with self._lock:
             self._model_cal_mtime_ns = st_ns
+            if had_poisoned:
+                for k in list(self._model_calibrations.keys()):
+                    if self._is_poisoned_claude_cal(k, self._model_calibrations[k]):
+                        self._model_calibrations[k].pop("resp", None)
+                        if not any(d in self._model_calibrations[k] for d in ("overall", "think", "resp")):
+                            self._model_calibrations.pop(k, None)
+                self._model_cal_dirty = True
             for k, disk_item in loaded.items():
                 cur = self._model_calibrations.get(k)
                 if cur is None or float(disk_item.get("updatedAt") or 0.0) > float(cur.get("updatedAt") or 0.0):
@@ -4440,6 +4653,8 @@ class FlowPilotEngine:
                 )[: len(self._model_calibrations) - self.MAX_MODEL_CALIBRATIONS]
                 for old_k, _ in oldest:
                     self._model_calibrations.pop(old_k, None)
+        if had_poisoned:
+            self._persist_model_calibrations(force=True)
 
     def _persist_model_calibrations(self, force: bool = False) -> None:
         now = time.time()
@@ -4521,6 +4736,14 @@ class FlowPilotEngine:
         obs_overall: Optional[float] = None
         obs_think: Optional[float] = None
         obs_resp: Optional[float] = None
+        # Providers like Claude report thinking + visible response combined inside responseOutputTokens (thinkingOutputTokens=0).
+        # Dividing combined tokens by visible raw_resp alone poisons resp calibration to 2.40x.
+        think_bundled_in_resp = bool(
+            raw_think >= 10.0
+            and exact_think_tokens == 0
+            and exact_resp_tokens > 0
+            and exact_resp_tokens >= int(exact_output_tokens * 0.95)
+        )
         if (raw_sum := raw_think + raw_resp) >= 10.0 and not is_invisible_think:
             target = max(0.55, min(2.40, float(exact_output_tokens) / raw_sum))
             if exact_think_tokens == 0:
@@ -4538,7 +4761,7 @@ class FlowPilotEngine:
                     rt.tok_cal_think, rt.ts_cal_think_once = round(t_thk, 4), True
                 else:
                     rt.tok_cal_think = round(max(0.70, min(5.00, (0.6 * t_thk) + (0.4 * rt.tok_cal_think))), 4)
-        if raw_resp >= 10.0 and exact_resp_tokens > 0:
+        if raw_resp >= 10.0 and exact_resp_tokens > 0 and not think_bundled_in_resp:
             t_rsp = max(0.55, min(2.40, float(exact_resp_tokens) / raw_resp))
             obs_resp = t_rsp
             if apply_to_rt:
@@ -4751,6 +4974,18 @@ class FlowPilotEngine:
                 rt, idx, out_tokens, exact_think_tokens=think_tokens, exact_resp_tokens=resp_tokens,
                 gm_info=gm_info, step_model=step_model, is_initial=is_initial,
             )
+            # When provider bundles thinking inside responseOutputTokens (e.g. Claude), split display proportionally.
+            raw_pair_fin = rt.ts_step_raw_chars_by_idx.get(idx)
+            if (
+                think_tokens == 0
+                and out_tokens > 0
+                and resp_tokens >= int(out_tokens * 0.95)
+                and raw_pair_fin is not None
+                and raw_pair_fin[0] > 0.0
+                and (raw_pair_fin[0] + raw_pair_fin[1]) > 0.0
+            ):
+                think_tokens = max(1, min(out_tokens, int(round(out_tokens * (raw_pair_fin[0] / (raw_pair_fin[0] + raw_pair_fin[1]))))))
+                resp_tokens = max(0, out_tokens - think_tokens)
         elif prev_rec is not None and bool(prev_rec.get("isExact")):
             out_tokens, think_tokens, resp_tokens = int(prev_rec.get("outputTokens") or 0), int(prev_rec.get("thinkingTokens") or 0), int(prev_rec.get("responseTokens") or 0)
             is_exact = True
@@ -5340,6 +5575,8 @@ class FlowPilotEngine:
                     rt.cache_miss_streak = max(0, int(tu_state["cacheMissStreak"]))
                 if not rt.last_cache_gm_key and isinstance(tu_state.get("lastCacheGmKey"), str):
                     rt.last_cache_gm_key = tu_state["lastCacheGmKey"].strip()
+                if rt.folded_turn_count == 0 and isinstance(tu_state.get("foldedTurnCount"), int) and not isinstance(tu_state.get("foldedTurnCount"), bool):
+                    rt.folded_turn_count = max(0, int(tu_state["foldedTurnCount"]))
                 rt.usage_hydrated = True
 
             if isinstance(cwu := disk.get("contextWindowUsage"), dict):
@@ -5362,7 +5599,7 @@ class FlowPilotEngine:
                 if not rt.raw_groups and isinstance(d_rg := cwu.get("rawGroups"), list):
                     rt.raw_groups = [
                         {"name": str(g.get("name") or "")[:32], "cat": str(g.get("cat") or "ext")[:8], "tokens": max(0, _to_int_safe(g.get("tokens")))}
-                        for g in d_rg[:8]
+                        for g in d_rg[:16]
                         if isinstance(g, dict) and str(g.get("name") or "").strip() and _to_int_safe(g.get("tokens")) > 0
                     ]
                 if (d_comp := max(0, _to_int_safe(cwu.get("compactionCount")))) > rt.compaction_count:
@@ -5393,19 +5630,29 @@ class FlowPilotEngine:
                 return
             if len(rt.usage_by_gm) > 512:
                 folded = list(rt.usage_by_gm.get("_folded") or (0, 0, 0, 0, 0))
-                others = [(k, v) for k, v in rt.usage_by_gm.items() if k != "_folded"]
+                others = sorted(
+                    ((k, v) for k, v in rt.usage_by_gm.items() if k != "_folded"),
+                    key=lambda kv: (self._gm_key_rank(kv[0]), kv[0]),
+                )
                 cutoff = max(0, len(others) - 511)
                 for _, fv in others[:cutoff]:
                     for i in range(5):
                         folded[i] += int(fv[i])
-                self_by_gm_out: dict[str, list[int]] = {"_folded": [int(x) for x in folded]}
-                for k, v in others[cutoff:]:
-                    self_by_gm_out[str(k)] = [int(x) for x in v[:5]]
+                if cutoff > 0:
+                    base_folded_turns = rt.folded_turn_count if rt.folded_turn_count > 0 else (1 if "_folded" in rt.usage_by_gm else 0)
+                    rt.folded_turn_count = base_folded_turns + cutoff
+                    folded_tup = (int(folded[0]), int(folded[1]), int(folded[2]), int(folded[3]), int(folded[4]))
+                    new_mem_map: dict[str, tuple[int, int, int, int, int]] = {"_folded": folded_tup}
+                    for k, v in others[cutoff:]:
+                        new_mem_map[k] = v
+                    rt.usage_by_gm = new_mem_map
+                self_by_gm_out: dict[str, list[int]] = {str(k): [int(x) for x in v[:5]] for k, v in rt.usage_by_gm.items()}
             else:
                 self_by_gm_out = {str(k): [int(x) for x in v[:5]] for k, v in rt.usage_by_gm.items()}
             token_usage_state = {
                 "v": 1,
                 "selfByGm": self_by_gm_out,
+                "foldedTurnCount": max(0, int(rt.folded_turn_count)),
                 "lastTurn": [int(x) for x in rt.last_turn_usage[:5]] if rt.last_turn_usage is not None else None,
                 "children": {str(scid): [int(x) for x in tup[:6]] for scid, tup in rt.archived_children_usage.items()},
                 "cacheMissStreak": max(0, int(rt.cache_miss_streak)),
@@ -5428,7 +5675,7 @@ class FlowPilotEngine:
                         "tools": max(0, int(rt.groups.get("tools") or 0)),
                         "chatMessages": max(0, int(rt.groups.get("chatMessages") or 0)),
                     },
-                    "rawGroups": [dict(g) for g in rt.raw_groups[:8]],
+                    "rawGroups": [dict(g) for g in rt.raw_groups[:16]],
                     "compactionCount": max(0, int(rt.compaction_count)),
                     "estimatedAfterCompaction": bool(rt.estimated_after_compaction),
                     "topChildren": list(rt.context_top_children[:6]),
@@ -5971,11 +6218,11 @@ class FlowPilotEngine:
                 for p_cid in targets:
                     if self._stop_event.is_set():
                         break
-                    self._probe_snapshot_once(p_cid, timeout=1.5)
+                    self._probe_snapshot_once(p_cid, timeout=8.0)
                 for r_cid, sub_cid in child_targets:
                     if self._stop_event.is_set():
                         break
-                    self._probe_child_usage_once(r_cid, sub_cid, timeout=1.8)
+                    self._probe_child_usage_once(r_cid, sub_cid, timeout=6.0)
             finally:
                 with self._lock:
                     self._probe_worker_busy = False
@@ -6036,7 +6283,7 @@ class FlowPilotEngine:
                                 r_cid,
                                 bool(ts_snap.get("active")),
                                 str(ts_snap.get("phase") or ""),
-                                float(ts_snap.get("displayTokensPerSec") or 0.0),
+                                int(round(float(ts_snap.get("displayTokensPerSec") or 0.0))),
                                 hb_stalled,
                             ))
                         if (r_rt.composite_running or r_rt.db_bg_script is not None) and not self._is_subagent_cid(r_cid):
@@ -6079,16 +6326,21 @@ class FlowPilotEngine:
                         bg_seen.add(r_cid)
                         if len(bg_scan_cids) >= self.MAX_BG_SCAN_ROOTS:
                             break
-                    for _, r_cid, s_cnt in idle_roots[: self.MAX_SNAPSHOT_ROOTS]:
+                    for sort_ts, r_cid, s_cnt in idle_roots[: self.MAX_SNAPSHOT_ROOTS]:
                         if r_cid in self._streams or r_cid in self._probing_cids or s_cnt <= 0:
                             continue
+                        is_recent_or_hot = (r_cid in hot_root_ids) or (sort_ts > 0.0 and (now - sort_ts) <= 3600.0)
+                        if not is_recent_or_hot:
+                            continue
                         rt = self._get_or_create_runtime(r_cid)
+                        if rt.probe_retry_after > now:
+                            continue
                         if rt.snapshot_probed_steps < s_cnt:
                             probe_targets.append(r_cid)
-                            if len(probe_targets) >= 3:
+                            if len(probe_targets) >= 2:
                                 break
 
-                    hot_root_ids.update(r_cid for _, r_cid, _ in idle_roots[:6])
+                    hot_root_ids.update(r_cid for _, r_cid, _ in idle_roots[:4])
 
                     sub_bg_candidates: list[tuple[float, str]] = []
                     waiting_sub_candidates: list[tuple[float, str]] = []
@@ -6109,7 +6361,7 @@ class FlowPilotEngine:
                             and "TERMINAL_CUSTOM_HOOK" in str(s.get("latestExecutorTerminationReason") or "").upper()
                         ):
                             sub_rt = self._get_or_create_runtime(k)
-                            if sub_rt.snapshot_probed_steps < s_cnt and (sub_rt.tokens_used == 0 or sub_rt.ts_last_completed is None):
+                            if sub_rt.probe_retry_after <= now and sub_rt.snapshot_probed_steps < s_cnt and (sub_rt.tokens_used == 0 or sub_rt.ts_last_completed is None):
                                 waiting_sub_candidates.append((sub_mod, k))
 
                     sub_bg_candidates.sort(key=lambda x: x[0], reverse=True)
@@ -6122,13 +6374,16 @@ class FlowPilotEngine:
 
                     child_check_roots: list[str] = []
                     seen_cr: set[str] = set()
-                    for cand_r in ([self._active_main_cid] if self._active_main_cid else []) + [r_cid for _, r_cid, _ in idle_roots[:24]]:
+                    for cand_r in ([self._active_main_cid] if self._active_main_cid else []) + [r_cid for r_cid in hot_root_ids]:
                         if cand_r and cand_r not in seen_cr:
                             seen_cr.add(cand_r)
                             child_check_roots.append(cand_r)
                     for r_cid in child_check_roots:
                         r_rt = self._get_or_create_runtime(r_cid)
                         for sub_cid, sub_steps in self._raw_all_children_by_root.get(r_cid, []):
+                            b_ent = self._child_probe_backoff.get(sub_cid)
+                            if b_ent is not None and b_ent[1] > now:
+                                continue
                             if (
                                 sub_steps > 0
                                 and sub_cid not in r_rt.archived_children_usage
@@ -6138,9 +6393,9 @@ class FlowPilotEngine:
                                 and sub_cid not in probe_targets_set
                             ):
                                 child_probe_targets.append((r_cid, sub_cid))
-                                if len(child_probe_targets) >= 4:
+                                if len(child_probe_targets) >= 3:
                                     break
-                        if len(child_probe_targets) >= 4:
+                        if len(child_probe_targets) >= 3:
                             break
 
                 for sc_cid in bg_scan_cids:
@@ -6373,12 +6628,13 @@ class FlowPilotEngine:
                 merged_children = dict(rt.archived_children_usage)
                 for sub_cid, _ in children_by_root.get(cid, []):
                     if (sub_rt := self._runtimes.get(sub_cid)) is not None and sub_rt.usage_by_gm:
-                        merged_children[sub_cid] = _sum_usage_by_gm(sub_rt.usage_by_gm)
+                        merged_children[sub_cid] = _sum_usage_by_gm(sub_rt.usage_by_gm, folded_turn_count=sub_rt.folded_turn_count)
                 token_usage = _build_root_token_usage(
                     rt.usage_by_gm,
                     rt.last_turn_usage,
                     merged_children,
                     cache_miss_streak=rt.cache_miss_streak,
+                    folded_turn_count=rt.folded_turn_count,
                 )
                 hb = self._compute_heartbeat_locked(rt, now, stall_sec, log_fresh_map=hb_log_fresh)
 
@@ -6454,7 +6710,7 @@ class FlowPilotEngine:
                         "used": used_tok, "max": max_tok, "percent": pct,
                         "hasData": bool(used_tok > 0 or sum(groups_copy.values()) > 0),
                         "groups": groups_copy,
-                        "rawGroups": [dict(g) for g in rt.raw_groups[:8]],
+                        "rawGroups": [dict(g) for g in rt.raw_groups[:16]],
                         "compactionCount": compaction_cnt,
                         "estimatedAfterCompaction": bool(rt.estimated_after_compaction),
                         "topChildren": list(rt.context_top_children),
@@ -6489,22 +6745,21 @@ class FlowPilotEngine:
         fast_io_stats = self.get_fast_io_stats()
         recent_expiries = [float(t["justFinishedAt"]) + self.RECENT_HOLD_SEC for t in tasks_out if t.get("bucket") == "RECENT" and float(t.get("justFinishedAt") or 0.0) > 0.0]
 
+        # Exclude wall-clock-decaying float TPS from state_fp to prevent SSE -> /api/tasks -> bump_rev self-oscillation.
         state_fp = (
             summary_block["runningCount"],
             summary_block["alertCount"],
             summary_block["recentCount"],
             summary_block["idleCount"],
             int(summary_block.get("hiddenCount") or 0),
-            summary_block["totalLiveTps"],
             bool(summary_block["anyWaitingTtft"]),
             bool(summary_block["anyGenerating"]),
             tuple(
                 (t["taskKey"], t["bucket"], t["status"], t["title"], t["workspaceName"], t["branchName"], t["modelLabel"], t["routedModelLabel"], t["isPinned"],
-                 t["effectiveLiveTps"],
                  t["context"]["used"], t["context"]["max"], bool(t["context"]["hasData"]), t["context"]["compactionCount"], t["context"]["estimatedAfterCompaction"],
                  tuple((g["name"], g["tokens"]) for g in t["context"]["rawGroups"]),
                  tuple((c["group"], c["name"], c["tokens"]) for c in t["context"]["topChildren"]),
-                 bool(t["tokenSpeed"]["active"]), t["tokenSpeed"]["phase"], t["tokenSpeed"]["displayTokensPerSec"],
+                 bool(t["tokenSpeed"]["active"]), t["tokenSpeed"]["phase"],
                  t["tokenSpeed"]["outputTokens"], t["tokenSpeed"]["isExact"], t["tokenSpeed"]["ttftMs"],
                  t["tokenUsage"]["netTokens"], t["tokenUsage"]["cacheReadTokens"], t["tokenUsage"]["lastTurnCacheHitPct"], t["tokenUsage"]["cacheMissStreak"],
                  t["heartbeat"]["state"], t["heartbeat"]["toolName"], t["heartbeat"]["stepIndex"], t["heartbeat"].get("runningStepIndex", -1),
@@ -6513,7 +6768,7 @@ class FlowPilotEngine:
                  t["swarmSummary"]["totalCount"], t["swarmSummary"]["runningCount"], t["swarmSummary"]["waitingCount"], t["swarmSummary"]["errorCount"],
                  tuple(
                      (sub_i.get("conversationId"), sub_i.get("state"), bool(sub_i.get("isStalled")), sub_i.get("currentTool"),
-                      (sub_i.get("tokenSpeed") or {}).get("displayTokensPerSec", 0.0))
+                      bool((sub_i.get("tokenSpeed") or {}).get("active")))
                      for sub_i in (t.get("activeSubagents") or [])
                  ))
                 for t in tasks_out
@@ -6602,10 +6857,24 @@ class FlowPilotEngine:
 
     def _send_agent_or_user_msg(self, cid: str, title: str, text: str) -> tuple[dict[str, Any], str]:
         try:
-            resp = self.rpc_call("SendAgentMessage", {"recipient": cid, "senderId": "agy-flow-pilot", "displayTitle": title, "content": text}, timeout=4.0)
+            resp = self.rpc_call(
+                "SendAgentMessage",
+                {"recipient": cid, "senderId": "agy-flow-pilot", "displayTitle": title, "content": text},
+                timeout=4.0,
+                allow_retry=False,
+            )
             return resp, "SendAgentMessage"
-        except Exception:
-            resp = self.rpc_call("SendUserCascadeMessage", self._build_send_user_payload(cid, [{"text": text}]), timeout=5.0)
+        except Exception as exc:
+            err_low = str(exc).lower()
+            is_unimplemented = any(tok in err_low for tok in ("http 404", "http 501", "unimplemented", "not found", "unknown method"))
+            if not is_unimplemented:
+                raise
+            resp = self.rpc_call(
+                "SendUserCascadeMessage",
+                self._build_send_user_payload(cid, [{"text": text}]),
+                timeout=5.0,
+                allow_retry=False,
+            )
             return resp, "SendUserCascadeMessage"
 
     def _resolve_running_step_indices(self, cid: str, explicit_step_index: Optional[int]) -> list[int]:
@@ -6655,7 +6924,7 @@ class FlowPilotEngine:
                     continue
                 t_key = _normalize_tool_key(str(st.get("toolName") or ""))
                 s_key = _normalize_tool_key(str(st.get("type") or ""))
-                if idx in bg_indices or t_key in ("run_command", "run_workflow") or s_key == "run_command":
+                if idx in bg_indices or t_key in ("run_command", "run_workflow", "schedule") or s_key == "run_command":
                     st["status"] = "CANCELED"
             rt.bg_tasks_by_idx.clear()
         elif idx_set:
@@ -6703,7 +6972,7 @@ class FlowPilotEngine:
                 }
             if (has_interrupt or text.strip()) and not is_sub:
                 prompt = text.strip() or "请从刚才中断或停滞的位置继续执行当前任务，无需重复已完成的工作。"
-                resp = self.rpc_call("SendUserCascadeMessage", self._build_send_user_payload(cid, [{"text": prompt}]), timeout=5.0)
+                resp = self.rpc_call("SendUserCascadeMessage", self._build_send_user_payload(cid, [{"text": prompt}]), timeout=5.0, allow_retry=False)
                 via = "SendUserCascadeMessage"
             else:
                 msg_text = text.strip() or "[Flow Pilot] 用户触发唤醒检查：请检查当前任务与后台状态并继续推进。"
@@ -6720,7 +6989,7 @@ class FlowPilotEngine:
                             indices = [int(bg_s["stepIndex"])]
             if not indices:
                 if kill_background_tasks:
-                    resp = self.rpc_call("CancelCascadeInvocation", {"cascadeId": cid, "killBackgroundTasks": True}, timeout=4.0)
+                    resp = self.rpc_call("CancelCascadeInvocation", {"cascadeId": cid, "killBackgroundTasks": True}, timeout=4.0, allow_retry=False)
                     with self._lock:
                         if (rt := self._runtimes.get(cid)) is not None:
                             self._clear_cancelled_bg_steps_locked(rt, [], clear_all_bg=True)
@@ -6729,12 +6998,12 @@ class FlowPilotEngine:
                 return {"ok": True, "conversationId": cid, "mode": "cancel_step", "noop": True, "stepIndices": []}
             via = "CancelCascadeSteps"
             try:
-                resp = self.rpc_call("CancelCascadeSteps", {"cascadeId": cid, "stepIndices": indices}, timeout=4.0)
+                resp = self.rpc_call("CancelCascadeSteps", {"cascadeId": cid, "stepIndices": indices}, timeout=4.0, allow_retry=False)
             except Exception:
                 if not kill_background_tasks:
                     raise
                 via = "CancelCascadeInvocation"
-                resp = self.rpc_call("CancelCascadeInvocation", {"cascadeId": cid, "killBackgroundTasks": True}, timeout=4.0)
+                resp = self.rpc_call("CancelCascadeInvocation", {"cascadeId": cid, "killBackgroundTasks": True}, timeout=4.0, allow_retry=False)
             with self._lock:
                 if (rt := self._runtimes.get(cid)) is not None:
                     self._clear_cancelled_bg_steps_locked(
@@ -6744,7 +7013,7 @@ class FlowPilotEngine:
             return {"ok": True, "conversationId": cid, "mode": "cancel_step", "via": via, "stepIndices": indices, "response": resp}
 
         if m == "cancel_invocation":
-            resp = self.rpc_call("CancelCascadeInvocation", {"cascadeId": cid, "killBackgroundTasks": bool(kill_background_tasks)}, timeout=4.0)
+            resp = self.rpc_call("CancelCascadeInvocation", {"cascadeId": cid, "killBackgroundTasks": bool(kill_background_tasks)}, timeout=4.0, allow_retry=False)
             if kill_background_tasks:
                 with self._lock:
                     if (rt := self._runtimes.get(cid)) is not None:

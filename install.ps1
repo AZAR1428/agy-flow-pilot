@@ -65,7 +65,9 @@ function Stop-FlowPilotRuntime {
     $pyServers = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe' OR Name LIKE 'python3%'" -ErrorAction SilentlyContinue | Where-Object {
         $cmd = [string]$_.CommandLine
         ($cmd -match 'agy-flow-pilot[/\\]sidecars[/\\]pilot[/\\]server\.py') -or
-        ($cmd -match '(?i)\bserver\.py\b' -and $serverPids.Contains([int]$_.ProcessId))
+        ($cmd -match 'agy-flow-pilot[/\\]scripts[/\\]fast_io_mcp\.py') -or
+        ($cmd -match '(?i)(?:^|\s|["''])fast_io_mcp\.py(?:\s|["'']|$)') -or
+        ($cmd -match '(?i)(?:^|\s|["''])server\.py(?:\s|["'']|$)' -and $serverPids.Contains([int]$_.ProcessId))
     })
     $stoppedPids = New-Object System.Collections.Generic.List[int]
     foreach ($sp in $pyServers) {
@@ -92,7 +94,9 @@ function Copy-AllowlistedTree {
     param(
         [string]$SourceRoot,
         [string]$DestRoot,
-        [string]$RelativeDir
+        [string]$RelativeDir,
+        [System.Collections.Generic.HashSet[string]]$ExpectedFiles = $null,
+        [string[]]$SkipRelativeFiles = @()
     )
     $srcSub = Join-Path $SourceRoot $RelativeDir
     if (-not (Test-Path -LiteralPath $srcSub)) {
@@ -100,6 +104,10 @@ function Copy-AllowlistedTree {
     }
     $excludedDirNames = @('__pycache__', '.git', 'bin', 'obj', 'edge_hud_udf', 'nodes', 'hook_state')
     $excludedFilePatterns = @('*.pyc', '*.pyo', '*.pyd', '*.tmp', '*.bak', '*.log', '*.pdb', 'Thumbs.db', '.DS_Store')
+    $skipSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($sf in $SkipRelativeFiles) {
+        if ($sf) { [void]$skipSet.Add(($sf -replace '/', '\')) }
+    }
     $stack = New-Object System.Collections.Generic.Stack[string]
     $stack.Push($RelativeDir)
     while ($stack.Count -gt 0) {
@@ -123,7 +131,11 @@ function Copy-AllowlistedTree {
                     }
                 }
                 if (-not $skip) {
-                    Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $curDst $entry.Name) -Force
+                    $relFilePath = (Join-Path $rel $entry.Name) -replace '/', '\'
+                    if ($ExpectedFiles -ne $null) { [void]$ExpectedFiles.Add($relFilePath) }
+                    if (-not $skipSet.Contains($relFilePath)) {
+                        Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $curDst $entry.Name) -Force
+                    }
                 }
             }
         }
@@ -131,16 +143,19 @@ function Copy-AllowlistedTree {
 }
 
 $pyExe = Find-RealPython
-if ([System.IO.Path]::GetFullPath($srcDir).TrimEnd('\') -ne [System.IO.Path]::GetFullPath($destDir).TrimEnd('\')) {
+$isSeparateInstall = [System.IO.Path]::GetFullPath($srcDir).TrimEnd('\') -ne [System.IO.Path]::GetFullPath($destDir).TrimEnd('\')
+$expectedRelFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+if ($isSeparateInstall) {
     Stop-FlowPilotRuntime -PluginDir $destDir
     if (Test-Path -LiteralPath $destDir) {
         Get-ChildItem -LiteralPath $destDir -Directory -Recurse -Filter '__pycache__' -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
     New-Item -ItemType Directory -Path $destDir -Force | Out-Null
 
+    # Copy all static runtime files first; mcp_config.json and sidecars\pilot\sidecar.json are written atomically below
+    # with the real Python path already bound so a racing restart_policy=always never sees placeholder "python".
     $allowFiles = @(
         'plugin.json',
-        'mcp_config.json',
         'LICENSE',
         'THIRD_PARTY_NOTICES.md',
         'scripts\fast_io_mcp.py'
@@ -150,6 +165,7 @@ if ([System.IO.Path]::GetFullPath($srcDir).TrimEnd('\') -ne [System.IO.Path]::Ge
         if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {
             throw "缺少必需的运行时文件: $relFile"
         }
+        [void]$expectedRelFiles.Add(($relFile -replace '/', '\'))
         $dstFile = Join-Path $destDir $relFile
         $dstParent = Split-Path -Parent $dstFile
         if ($dstParent -and (-not (Test-Path -LiteralPath $dstParent))) {
@@ -157,10 +173,13 @@ if ([System.IO.Path]::GetFullPath($srcDir).TrimEnd('\') -ne [System.IO.Path]::Ge
         }
         Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
     }
+    [void]$expectedRelFiles.Add('mcp_config.json')
+    [void]$expectedRelFiles.Add('sidecars\pilot\sidecar.json')
 
     $allowDirs = @('assets', 'rules', 'sidecars')
     foreach ($relDir in $allowDirs) {
-        Copy-AllowlistedTree -SourceRoot $srcDir -DestRoot $destDir -RelativeDir $relDir
+        Copy-AllowlistedTree -SourceRoot $srcDir -DestRoot $destDir -RelativeDir $relDir `
+            -ExpectedFiles $expectedRelFiles -SkipRelativeFiles @('sidecars\pilot\sidecar.json')
     }
 }
 
@@ -168,9 +187,18 @@ $globalHooksPath = Join-Path $env:USERPROFILE '.gemini\config\hooks.json'
 
 @'
 import json, os, pathlib, sys
-dest = pathlib.Path(sys.argv[1])
-py = os.path.realpath(sys.argv[2])
-global_hooks_p = pathlib.Path(sys.argv[3])
+src = pathlib.Path(sys.argv[1])
+dest = pathlib.Path(sys.argv[2])
+py = os.path.realpath(sys.argv[3])
+global_hooks_p = pathlib.Path(sys.argv[4])
+
+
+def write_json_atomic(target: pathlib.Path, obj: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(target))
+
 
 for stale in (
     dest / 'hooks.json',
@@ -192,16 +220,18 @@ if global_hooks_p.is_file():
     if isinstance(loaded_gh, dict) and 'flow-pilot-swarm-wait-guard' in loaded_gh:
         loaded_gh.pop('flow-pilot-swarm-wait-guard', None)
         if loaded_gh:
-            global_hooks_p.write_text(json.dumps(loaded_gh, ensure_ascii=False, indent=2) + '\n', 'utf-8')
+            write_json_atomic(global_hooks_p, loaded_gh)
         else:
             try:
                 global_hooks_p.unlink()
             except FileNotFoundError:
                 pass
 
-mcp_p = dest / 'mcp_config.json'
+mcp_src = src / 'mcp_config.json'
+mcp_dst = dest / 'mcp_config.json'
+mcp_read = mcp_dst if mcp_dst.is_file() else mcp_src
 try:
-    m = json.loads(mcp_p.read_text('utf-8-sig')) if mcp_p.is_file() else {}
+    m = json.loads(mcp_read.read_text('utf-8-sig')) if mcp_read.is_file() else {}
 except Exception:
     m = {}
 if not isinstance(m, dict):
@@ -220,14 +250,37 @@ servers['fast_io'] = {
     }
 }
 m['mcpServers'] = servers
-mcp_p.write_text(json.dumps(m, ensure_ascii=False, indent=2) + '\n', 'utf-8')
+write_json_atomic(mcp_dst, m)
 
-sc_p = dest / 'sidecars' / 'pilot' / 'sidecar.json'
-sc = json.loads(sc_p.read_text('utf-8'))
+sc_src = src / 'sidecars' / 'pilot' / 'sidecar.json'
+sc_dst = dest / 'sidecars' / 'pilot' / 'sidecar.json'
+sc = json.loads(sc_src.read_text('utf-8-sig'))
 sc['command'] = py
-sc_p.write_text(json.dumps(sc, ensure_ascii=False, indent=2) + '\n', 'utf-8')
-'@ | & $pyExe -S -B - $destDir $pyExe $globalHooksPath
+write_json_atomic(sc_dst, sc)
+
+# Post-write integrity assertion: never allow placeholder "python" to remain
+for chk_p, chk_cmd in (
+    (sc_dst, json.loads(sc_dst.read_text('utf-8')).get('command', '')),
+    (mcp_dst, json.loads(mcp_dst.read_text('utf-8')).get('mcpServers', {}).get('fast_io', {}).get('command', '')),
+):
+    if not chk_cmd or os.path.basename(chk_cmd).lower() in ('python', 'python3') or not os.path.isfile(chk_cmd):
+        raise SystemExit(f"Invalid bound Python in {chk_p}: {chk_cmd!r}")
+'@ | & $pyExe -S -B - $srcDir $destDir $pyExe $globalHooksPath
 if ($LASTEXITCODE -ne 0) { throw "Flow Pilot 配置写入失败 (exit $LASTEXITCODE)" }
+
+if ($isSeparateInstall -and $expectedRelFiles.Count -gt 0) {
+    # Prune stale files left behind by older plugin versions outside the allowlisted runtime manifest
+    $destPrefix = [System.IO.Path]::GetFullPath($destDir).TrimEnd('\') + '\'
+    Get-ChildItem -LiteralPath $destDir -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        $full = [System.IO.Path]::GetFullPath($_.FullName)
+        if ($full.StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $rel = $full.Substring($destPrefix.Length)
+            if (-not $expectedRelFiles.Contains($rel)) {
+                Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
 
 $installedVer = 'unknown'
 try {

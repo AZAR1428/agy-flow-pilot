@@ -28,14 +28,14 @@ Flow Pilot 就只做这两件事，而且尽量保持克制——**纯本机 `12
 - **多屏混合 DPI 友好**：原生宿主支持跨屏任意方向拖放（包括不同缩放比屏幕和负坐标副屏），带防误关（拦截误按 `Alt+F4`）和休眠唤醒后自动归位。
 
 ### 2. Fast I/O 只读三件套（`≤ 8.8 KB` 零落盘）
-- 常规读小文件（`≤ 800` 行或 `46 KB`）继续走原生并行 `read_file`；只有在做全仓探索、多词检索和大文件看结构时，才由三个常驻 Eager 只读工具接手，输出统一压在 `8.8 KB` 以内直出，不触发客户端写临时文件：
-  - `fast_io_grep`：单次最多并发搜 15 个词，带 CRLF 安全正则预筛；每个命中文件先保底给第一条结果，再按剩余预算公平展开，末尾附精确行号方便直接 `read_file`。
-  - `fast_io_glob_tree`：感知 `.gitignore` 的目录树，支持子序列模糊找文件。
+- 常规读小文件（`≤ 800` 行或 `45 KiB`）继续走原生并行 `read_file`；只有在做全仓探索、多词检索和大文件看结构时，才由三个常驻 Eager 只读工具接手，输出统一压在 `8.8 KB` 以内直出，不触发客户端写临时文件：
+  - `fast_io_grep`：单次最多并发搜 15 个词，带 CRLF 安全正则预筛、AST 静态 ReDoS 拦截与 12s 墙钟超时护栏，支持相对路径 `include_glob` 与精确嵌套 `.gitignore`；每个命中文件先保底给第一条结果，再按剩余预算公平展开，末尾附精确行号方便直接 `read_file`。
+  - `fast_io_glob_tree`：感知嵌套 `.gitignore` 的目录树（完整展示 `.exe`/`.png`/`.pdf` 等项目资产），支持子序列模糊找文件。
   - `fast_io_outline`：一次提取最多 30 个文件的顶层符号与行号，支持常见前后端语言以及 JSON、YAML、Vue。
-- 纯 Python 标准库实现、零第三方依赖；自带 `--cli` 模式供没有挂载 MCP 的 Swarm Worker 直接调用；内置安全护栏，拒绝扫描裸盘符（如 `C:\`）或整个用户家目录。
+- 纯 Python 标准库实现、零第三方依赖；自带 `--cli` 模式供没有挂载 MCP 的 Swarm Worker 直接调用；内置安全护栏，拒绝扫描裸盘符（如 `C:\`）或整个用户家目录；在设置中关闭 `mcpEnabled` 时自动停止对外暴露工具避免空转。
 
-### 3. 轻量规则集（`rules/AGENTS.md`，约 2.2 KB）
-- 只留四条每天都会用到的高价值规则：文件读写分流、Windows PowerShell 5.1 避坑（不写 `&&`、跳过 WindowsApps 空 `python` 占位）、「干活时边做边说」的简短进度播报，以及跨 Shell 安全的 `Work Efficiently` 批处理并行约束（减少串行单次调用带来的重复上下文与思考开销）。
+### 3. 轻量规则集（`rules/AGENTS.md`，约 1.5 KB）
+- 精简收敛为三条零冲突高价值规则：文件读写分流与并行批处理、Windows PowerShell 5.1 避坑（禁写 `&&`、跳过 WindowsApps 空 `python` 占位并引导真实 Python 路径），以及「干活时边做边说」的简短进度播报与进度条同步。
 - 零 Hook 设计（已彻底移除旧版 `hooks.json`），每轮对话不再冷启动 Python 脚本。
 
 ![Fast I/O 零溢盘引擎与轻量化架构](docs/fast-io-overview.png)
@@ -71,7 +71,7 @@ cd agy-flow-pilot
 
 ```text
 agy-flow-pilot/
-├── plugin.json                # 插件清单与元信息 (v3.10.6)
+├── plugin.json                # 插件清单与元信息 (v3.11.0)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -80,7 +80,7 @@ agy-flow-pilot/
 │   └── logo.svg               # 插件图标
 ├── docs/                      # README 展示图（安装时不会拷贝到运行目录）
 ├── rules/
-│   └── AGENTS.md              # 读写分流、PS 5.1 护栏、进度播报与 Work Efficiently 批处理规则 (~2.2 KB)
+│   └── AGENTS.md              # 读写分流、并行批处理、PS 5.1 护栏与进度播报规则 (~1.5 KB)
 ├── scripts/
 │   ├── fast_io_mcp.py         # 零依赖 <=8.8 KB Fast I/O MCP 与 --cli 引擎
 │   ├── build_host.ps1         # 宿主编译脚本（先跑自测再出无符号生产二进制）
@@ -102,6 +102,10 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v3.11.0**：全栈深度稳定性、性能与统计精度大修——
+  - **Fast I/O 与规则层**：`fast_io_grep` 新增标准库 AST 静态 ReDoS 拦截 + 12s 墙钟超时护栏，彻底修复相对路径 `include_glob`、根锚定与嵌套 `.gitignore`、`DEFAULT_SKIP_DIRS` 误杀 `env`/`target`/`build`/`dist`、`glob_tree` 隐藏二进制资产、`>2MB`/4000 文件静默截断及 `bool("false")` 强转；`serve_stdio` 异常必回 JSON-RPC Error 并排空超限帧；`mcpEnabled=false` 时不再暴露失效工具；精简 `rules/AGENTS.md` 去除重复英文与 `&&` 冲突。
+  - **遥测引擎与 LS 保护**：根治 `rev` 19–41 次/秒自激刷新风暴（`state_fp` 剔除墙钟衰减浮点 TPS + 流帧 `250ms` 合并 + 前端 SSE 250ms 节流）；修复 `_init_conn_sem` 超时无锁穿透、`_large_frame_lock` 包裹阻塞 socket 读、冷探测 `1.5s` 超时永久 `context=0` 毒化与冷历史子代理批量探测风暴；修复 `cacheMissStreak` 同轮不回滚、`idx:*`/`st:*` 键分裂双计、`retryInfos[].chatModel` 丢失、`>512` 轮乱序折叠与 `rawGroups[:8]` 截断；修复 Claude 思维链混入 `responseOutputTokens` 毒化 `model_calibration.json` 至 `2.40x`（启动自动清洗）；消除非幂等唤醒/中断 RPC 重试与超时双发，改用有界 RPC 连接池杜绝短命线程套接字泄漏。
+  - **原生宿主、前端与工程门禁**：`FlowPilotHost.exe` 升级为偏强势置顶（放行系统菜单/右键弹窗/截图遮罩/任务栏/Alt-Tab/全屏独占，压制普通第三方置顶窗，同句柄反压指数退避防闪烁，修复 160ms 复查被节流吞掉、`Win+D` 抢焦点与 WebView 无限重载）；修复 `ui.html` 精简载荷下空闲图标/列表点击展开失效（B11）与精简切完整首帧闪烁；修复 `server.py` `nodes/*.json` 死节点永久不清理并增加 SSE 连接上限与写超时；加固 `install.ps1` 原子写配置/停机/旧文件清理，并为 `pre_publish_audit.py` 新增跨文件版本同步、源码哈希构建一致、WebView2 DLL SHA-256 锁定与 UTF-16 文本扫描四项硬门禁。
 - **v3.10.6**：彻底加固 Windows 10/11 置顶稳定性——将 Z-order 遮挡遍历上限放宽至 `2048` 并过滤 `DWMWA_CLOAKED` 隐身 UWP 窗，防止后台隐藏窗口导致提前漏判；改用 `HWND_NOTOPMOST → HWND_TOPMOST → HWND_TOP` 无焦点强制重排穿透 DWM 缓存；补齐前台切换后 `160ms` 二次复核与 `Win+D`（`WorkerW`）自动浮出；为贴边细条增加跨 DPI 保护与 1.5s 失踪即愈，并在本机 `hud_lifecycle.log` 记录节流后的置顶诊断轨迹。
 - **v3.10.5**：彻底修复桌面悬浮窗与贴边细条偶尔被其他窗口顶掉、失去置顶的问题——新增系统前台窗口切换监听（`EVENT_SYSTEM_FOREGROUND`）与 2.5s 轻量 Z-order 遮挡巡检，仅在真正丢失 `WS_EX_TOPMOST` 或被实心窗口覆盖时无焦点重申置顶（自动跳过 `WS_EX_TRANSPARENT` 透明浮层、右键菜单、输入法与开始菜单，避免闪烁与冲突）；同步消除拖拽/缩放落位时 `SWP_NOZORDER` 导致的置顶滞后。
 - **v3.10.4**：历史空闲列表新增 **24 小时近期时间窗**（超过 24 小时的陈年已结束对话不再刷屏）与**清空时间水位线（`clearIdleBeforeTs`）**，点「清空全部」一次性清空所有历史空闲不再顺位顶补，后续重新活跃或点设置「恢复全部」均可即时还原。

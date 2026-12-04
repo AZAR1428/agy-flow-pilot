@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -24,11 +25,12 @@ import subprocess
 import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-# Official Microsoft-signed WebView2 redistributable DLLs (documented in THIRD_PARTY_NOTICES.md).
-ALLOWLISTED_PE_BASENAMES: Set[str] = {
-    "webview2loader.dll",
-    "microsoft.web.webview2.core.dll",
+# Official Microsoft-signed WebView2 redistributable DLLs pinned by SHA-256 (documented in THIRD_PARTY_NOTICES.md).
+ALLOWLISTED_PE_SHA256: Dict[str, str] = {
+    "microsoft.web.webview2.core.dll": "acdd517b951829f763d1255f32df1e6a936cb8623a7ebff6b8b24172dede6bd6",
+    "webview2loader.dll": "d3fce90bdeecb08596e377dea6a316354dd8949e32ff09b89d51be00c14e21b6",
 }
+ALLOWLISTED_PE_BASENAMES: Set[str] = set(ALLOWLISTED_PE_SHA256.keys())
 
 BINARY_SKIP_SUFFIXES: Set[str] = {
     ".exe",
@@ -411,6 +413,26 @@ def add_finding(
     )
 
 
+def _decode_audit_text_bytes(raw: bytes) -> Optional[str]:
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    sample = raw[:4096]
+    if b"\x00" in sample:
+        # Detect BOM-less UTF-16LE / UTF-16BE text files rather than silently skipping them as binary
+        if len(sample) >= 4 and len(sample) % 2 == 0:
+            even_nul = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+            odd_nul = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+            half = len(sample) // 2
+            if odd_nul >= int(half * 0.6) and even_nul <= int(half * 0.05):
+                return raw.decode("utf-16-le", errors="replace")
+            if even_nul >= int(half * 0.6) and odd_nul <= int(half * 0.05):
+                return raw.decode("utf-16-be", errors="replace")
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
 def scan_text_file(
     full_path: pathlib.Path,
     rel_path: str,
@@ -423,10 +445,9 @@ def scan_text_file(
         add_finding(findings, rel_path, 0, "IO_ERROR", f"Unable to read file: {exc}")
         return False
 
-    if b"\x00" in raw[:4096]:
+    text = _decode_audit_text_bytes(raw)
+    if text is None:
         return False
-
-    text = raw.decode("utf-8", errors="replace")
     is_svg = full_path.suffix.lower() == ".svg"
 
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -599,13 +620,25 @@ def scan_pe_binary(
     findings: List[Dict[str, object]],
 ) -> str:
     base = full_path.name.lower()
-    if base in ALLOWLISTED_PE_BASENAMES:
-        return "allowlisted"
     try:
         data = full_path.read_bytes()
     except OSError as exc:
         add_finding(findings, rel_path, 0, "PE_IO_ERROR", f"Unable to read PE binary: {exc}")
         return "error"
+
+    if base in ALLOWLISTED_PE_SHA256:
+        actual_sha = hashlib.sha256(data).hexdigest().lower()
+        expected_sha = ALLOWLISTED_PE_SHA256[base]
+        if actual_sha != expected_sha:
+            add_finding(
+                findings,
+                rel_path,
+                0,
+                "PE_ALLOWLIST_HASH_MISMATCH",
+                f"Allowlisted DLL SHA-256 mismatch: got {actual_sha[:16]}..., expected {expected_sha[:16]}...",
+            )
+            return "checked"
+        return "allowlisted"
 
     dbg, err = parse_pe_debug_directory(data)
     if err is not None:
@@ -757,6 +790,83 @@ def check_git_commit_emails(
     return checked, "git-reflog-fallback"
 
 
+def check_version_and_host_sync(
+    root: pathlib.Path,
+    findings: List[Dict[str, object]],
+) -> Tuple[str, int]:
+    """Verify cross-file version sync and FlowPilotHost.exe <-> FlowPilotHost.cs source hash match."""
+    manifest = root / "plugin.json"
+    if not manifest.is_file():
+        return "", 0
+    try:
+        expected = str(json.loads(manifest.read_text("utf-8-sig")).get("version") or "").strip()
+    except Exception as exc:
+        add_finding(findings, "plugin.json", 0, "VERSION_MANIFEST_ERROR", f"Failed to parse plugin.json: {exc}")
+        return "", 0
+    if not expected:
+        add_finding(findings, "plugin.json", 0, "VERSION_MANIFEST_ERROR", "Missing version field in plugin.json")
+        return "", 0
+
+    checks = 0
+    file_patterns: List[Tuple[str, re.Pattern[str], str]] = [
+        ("sidecars/pilot/server.py", re.compile(r'APP_VERSION\s*=\s*"([^"]+)"'), "APP_VERSION"),
+        ("scripts/fast_io_mcp.py", re.compile(r'SERVER_VERSION\s*=\s*"([^"]+)"'), "SERVER_VERSION"),
+        ("sidecars/pilot/ui.html", re.compile(r"Flow Pilot v(\d+\.\d+\.\d+)"), "UI header version"),
+        ("sidecars/pilot/host/FlowPilotHost.cs", re.compile(r'AssemblyVersion\("(\d+\.\d+\.\d+)\.0"\)'), "AssemblyVersion"),
+        ("sidecars/pilot/host/FlowPilotHost.cs", re.compile(r'AssemblyFileVersion\("(\d+\.\d+\.\d+)\.0"\)'), "AssemblyFileVersion"),
+        ("sidecars/pilot/host/FlowPilotHost.cs", re.compile(r'HostVersion\s*=\s*"([^"]+)"'), "HostVersion"),
+        ("README.md", re.compile(r"plugin\.json[^\r\n]*\(v(\d+\.\d+\.\d+)\)"), "README plugin.json tree version"),
+    ]
+    for rel_p, rx, label in file_patterns:
+        fp = root / rel_p
+        if not fp.is_file():
+            continue
+        checks += 1
+        txt = fp.read_text("utf-8", errors="replace")
+        m = rx.search(txt)
+        if not m:
+            add_finding(findings, rel_p, 0, "VERSION_SYNC_MISSING", f"Could not find {label} matching plugin.json ({expected})")
+        elif m.group(1) != expected:
+            add_finding(
+                findings,
+                rel_p,
+                0,
+                "VERSION_SYNC_MISMATCH",
+                f"{label} is '{m.group(1)}', expected '{expected}' from plugin.json",
+            )
+
+    host_cs = root / "sidecars" / "pilot" / "host" / "FlowPilotHost.cs"
+    host_exe = root / "sidecars" / "pilot" / "host" / "FlowPilotHost.exe"
+    if host_cs.is_file() and host_exe.is_file():
+        checks += 2
+        src_norm = host_cs.read_text("utf-8", errors="replace").replace("\r\n", "\n").encode("utf-8")
+        src_hash12 = hashlib.sha256(src_norm).hexdigest().lower()[:12]
+        expected_prod = f"{expected}+src.{src_hash12}"
+        expected_fv = f"{expected}.0"
+        try:
+            exe_bytes = host_exe.read_bytes()
+        except OSError as exc:
+            add_finding(findings, "sidecars/pilot/host/FlowPilotHost.exe", 0, "PE_IO_ERROR", str(exc))
+            return expected, checks
+        if expected_fv.encode("utf-16-le") not in exe_bytes:
+            add_finding(
+                findings,
+                "sidecars/pilot/host/FlowPilotHost.exe",
+                0,
+                "HOST_BINARY_VERSION_MISMATCH",
+                f"FlowPilotHost.exe FileVersion does not contain '{expected_fv}' (rebuild via scripts/build_host.ps1)",
+            )
+        if expected_prod.encode("utf-16-le") not in exe_bytes:
+            add_finding(
+                findings,
+                "sidecars/pilot/host/FlowPilotHost.exe",
+                0,
+                "HOST_BINARY_STALE",
+                f"FlowPilotHost.exe ProductVersion missing '{expected_prod}'; FlowPilotHost.cs changed without rebuild",
+            )
+    return expected, checks
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Pre-publish security, privacy, PE binary, and git hygiene audit."
@@ -833,9 +943,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commits_checked, git_mode = check_git_commit_emails(
         root, git_exe, max(1, args.max_commits), findings
     )
+    expected_version, version_checks = check_version_and_host_sync(root, findings)
 
     summary = {
         "ok": len(findings) == 0,
+        "version": expected_version,
+        "version_sync_checks": version_checks,
         "file_discovery_mode": file_mode,
         "text_files_scanned": text_scanned,
         "pe_binaries_checked": pe_checked,
@@ -851,7 +964,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print(
-            f"[pre-publish-audit] mode={file_mode} text_files={text_scanned} "
+            f"[pre-publish-audit] version={expected_version or '?'} version_checks={version_checks} "
+            f"mode={file_mode} text_files={text_scanned} "
             f"pe_checked={pe_checked} pe_allowlisted={pe_allowlisted} "
             f"denylist_rules={len(denylist)} git_commits={commits_checked} ({git_mode})"
         )

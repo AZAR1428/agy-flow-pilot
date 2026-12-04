@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.10.6 (`python -S -B -u` ready)."""
+"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.11.0 (`python -S -B -u` ready)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "3.10.6"
+SERVER_VERSION = "3.11.0"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
 MAX_BATCH_ITEMS = 15
@@ -27,12 +27,13 @@ HARD_MAX_LINES_PER_ITEM = 2500
 MAX_DISK_READ_BYTES = 4_194_304   # 4 MB per-file disk read guard
 MAX_GREP_FILE_SIZE = 2_097_152    # 2 MB per-file grep/outline guard
 MAX_STDIO_FRAME_BYTES = 4_194_304 # 4 MB defensive stdio Content-Length / JSONL frame cap
+GREP_WALL_CLOCK_BUDGET_SEC = 12.0 # Hard per-call wall-clock cap to protect single-threaded stdio
+MAX_REGEX_PATTERN_LEN = 1000
 
 DEFAULT_SKIP_DIRS = frozenset({
-    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", "env",
-    ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build",
-    "target", "out", ".next", ".nuxt", ".turbo", "coverage", ".idea", ".vs", "obj",
-    ".system_generated",
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+    ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".next", ".nuxt", ".turbo", ".idea", ".vs", "obj", ".system_generated",
 })
 
 BINARY_EXTENSIONS = frozenset({
@@ -85,6 +86,156 @@ def _safe_int(val, default: int, lo: int, hi: int) -> int:
     except (ValueError, TypeError):
         return default
     return max(lo, min(hi, iv))
+
+
+def _parse_bool(val, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off", ""):
+            return False
+    return default
+
+
+def _check_regex_safety(raw_pat: str) -> str | None:
+    """Static ReDoS guard using stdlib regex AST (re._parser / sre_parse). Returns error text if unsafe."""
+    if len(raw_pat) > MAX_REGEX_PATTERN_LEN:
+        return f"正则表达式过长 ({len(raw_pat)} > {MAX_REGEX_PATTERN_LEN} 字符)，请精简或设 is_regex=false"
+    parser_mod = getattr(re, "_parser", None)
+    if parser_mod is None:
+        try:
+            import sre_parse as parser_mod  # type: ignore[no-redef]
+        except Exception:
+            parser_mod = None
+    if parser_mod is None:
+        return None
+    try:
+        parsed = parser_mod.parse(raw_pat)
+    except Exception:
+        return None
+
+    max_rep = getattr(parser_mod, "MAXREPEAT", 4294967295)
+    op_max = getattr(parser_mod, "MAX_REPEAT", None)
+    op_min = getattr(parser_mod, "MIN_REPEAT", None)
+    op_poss = getattr(parser_mod, "POSSESSIVE_REPEAT", None)
+    op_sub = getattr(parser_mod, "SUBPATTERN", None)
+    op_branch = getattr(parser_mod, "BRANCH", None)
+    op_groupref = getattr(parser_mod, "GROUPREF", None)
+    op_groupref_ex = getattr(parser_mod, "GROUPREF_EXISTS", None)
+    op_any = getattr(parser_mod, "ANY", None)
+    op_lit = getattr(parser_mod, "LITERAL", None)
+    op_in = getattr(parser_mod, "IN", None)
+    op_assert = getattr(parser_mod, "ASSERT", None)
+    op_assert_not = getattr(parser_mod, "ASSERT_NOT", None)
+    repeat_ops = tuple(op for op in (op_max, op_min) if op is not None)
+
+    def _can_be_variable_or_repeat(sub) -> bool:
+        for op, av in sub:
+            if op in repeat_ops:
+                lo, hi, _inner = av
+                if hi == max_rep or hi > lo:
+                    return True
+                if _can_be_variable_or_repeat(_inner):
+                    return True
+            elif op == op_sub:
+                if _can_be_variable_or_repeat(av[3]):
+                    return True
+            elif op == op_branch:
+                if any(_can_be_variable_or_repeat(b) for b in av[1]):
+                    return True
+        return False
+
+    def _branch_head_signature(branch):
+        """Return None if head is broad/wildcard/ambiguous, else frozenset of exact literal char codes."""
+        if not branch:
+            return None
+        op, av = branch[0]
+        if op == op_lit:
+            return frozenset({av})
+        if op == op_sub:
+            return _branch_head_signature(av[3])
+        if op == op_in:
+            # Simple positive character class of literals
+            chars: set[int] = set()
+            for item_op, item_av in av:
+                if item_op == op_lit:
+                    chars.add(item_av)
+                else:
+                    return None
+            return frozenset(chars) if chars else None
+        if op == op_any:
+            return None
+        return None
+
+    def _walk(seq, in_backtrack_repeat: bool, depth: int) -> str | None:
+        if depth > 40:
+            return "正则表达式嵌套层数过深，请精简或设 is_regex=false"
+        for op, av in seq:
+            if op in repeat_ops:
+                lo, hi, inner = av
+                is_unbounded = hi == max_rep
+                if not is_unbounded and hi > 500:
+                    return f"正则量词上限过大 ({{{lo},{hi}}})，易导致回溯卡死；请改写或设 is_regex=false"
+                is_variable = is_unbounded or (hi > lo)
+                if in_backtrack_repeat and (is_variable or hi >= 2):
+                    return "检测到嵌套量词（可能导致指数级 ReDoS 回溯卡死），请改写正则或设 is_regex=false"
+                err = _walk(inner, in_backtrack_repeat or is_variable or (hi >= 2), depth + 1)
+                if err:
+                    return err
+            elif op == op_poss:
+                lo, hi, inner = av
+                if hi != max_rep and hi > 500:
+                    return f"正则量词上限过大 ({{{lo},{hi}}})，请改写或设 is_regex=false"
+                err = _walk(inner, in_backtrack_repeat, depth + 1)
+                if err:
+                    return err
+            elif op == op_sub:
+                err = _walk(av[3], in_backtrack_repeat, depth + 1)
+                if err:
+                    return err
+            elif op == op_branch:
+                branches = av[1]
+                if in_backtrack_repeat and len(branches) >= 2:
+                    if any(len(b) == 0 for b in branches):
+                        return "检测到重复量词内含可空/前缀重叠分支（可能导致 ReDoS 回溯），请改写正则或设 is_regex=false"
+                    sigs = [_branch_head_signature(b) for b in branches]
+                    broad_cnt = sum(1 for s in sigs if s is None)
+                    var_cnt = sum(1 for b in branches if _can_be_variable_or_repeat(b))
+                    if broad_cnt >= 2 or (broad_cnt >= 1 and var_cnt >= 1):
+                        return "检测到重复量词内含模糊/可重叠分支（可能导致 ReDoS 回溯），请改写正则或设 is_regex=false"
+                    seen_chars: set[int] = set()
+                    for s in sigs:
+                        if s is not None:
+                            if seen_chars.intersection(s):
+                                return "检测到重复量词内含首字符重叠分支（可能导致 ReDoS 回溯），请改写正则或设 is_regex=false"
+                            seen_chars.update(s)
+                for b in branches:
+                    err = _walk(b, in_backtrack_repeat, depth + 1)
+                    if err:
+                        return err
+            elif op in (op_groupref, op_groupref_ex):
+                if in_backtrack_repeat:
+                    return "检测到重复量词内含反向引用（可能导致指数级回溯），请改写正则或设 is_regex=false"
+                if op == op_groupref_ex:
+                    for sub_b in (av[1], av[2]):
+                        if sub_b:
+                            err = _walk(sub_b, in_backtrack_repeat, depth + 1)
+                            if err:
+                                return err
+            elif op in (op_assert, op_assert_not):
+                err = _walk(av[1], in_backtrack_repeat, depth + 1)
+                if err:
+                    return err
+        return None
+
+    return _walk(parsed, False, 0)
 
 
 def _utf8_len(s: str) -> int:
@@ -173,9 +324,9 @@ def load_fast_io_config(plugin_data: str | None = None) -> dict[str, bool]:
             fio = data.get("fastIo")
             if isinstance(fio, dict):
                 if fio.get("mcpEnabled") is not None:
-                    out["mcpEnabled"] = bool(fio["mcpEnabled"])
+                    out["mcpEnabled"] = _parse_bool(fio["mcpEnabled"], True)
             if data.get("fastIoMcpEnabled") is not None:
-                out["mcpEnabled"] = bool(data["fastIoMcpEnabled"])
+                out["mcpEnabled"] = _parse_bool(data["fastIoMcpEnabled"], True)
         if len(_CFG_CACHE) > 16:
             _CFG_CACHE.clear()
         _CFG_CACHE[cfg_path] = (st.st_mtime_ns, st.st_size, dict(out))
@@ -184,16 +335,17 @@ def load_fast_io_config(plugin_data: str | None = None) -> dict[str, bool]:
     return out
 
 
-def _write_stats_deltas(pdata: str, deltas: dict[str, float | int]) -> None:
+def _write_stats_deltas(pdata: str, deltas: dict[str, float | int]) -> bool:
     clean = {k: v for k, v in deltas.items() if k in DEFAULT_STATS and v}
     if not clean:
-        return
+        return True
     stats_path = os.path.join(pdata, "fast_io_stats.json")
     lock_path = os.path.join(pdata, ".fast_io_stats.lock")
 
     with _STATS_MEM_LOCK:
         lock_fd = None
         locked = False
+        tmp_path = ""
         try:
             if os.name == "nt":
                 import msvcrt
@@ -203,14 +355,16 @@ def _write_stats_deltas(pdata: str, deltas: dict[str, float | int]) -> None:
                 except FileNotFoundError:
                     os.makedirs(pdata, exist_ok=True)
                     lock_fd = open(lock_path, "a+b")
-                for _ in range(8):
+                for _ in range(12):
                     try:
                         lock_fd.seek(0)
                         msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
                         locked = True
                         break
                     except OSError:
-                        time.sleep(0.002)
+                        time.sleep(0.004)
+                if not locked:
+                    return False
             else:
                 os.makedirs(pdata, exist_ok=True)
 
@@ -231,10 +385,25 @@ def _write_stats_deltas(pdata: str, deltas: dict[str, float | int]) -> None:
             tmp_path = os.path.join(pdata, f".fast_io_stats.{os.getpid()}.{threading.get_ident()}.tmp")
             with open(tmp_path, "wb") as fh:
                 fh.write(json.dumps(cur, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            os.replace(tmp_path, stats_path)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_path, stats_path)
+                    tmp_path = ""
+                    return True
+                except PermissionError:
+                    if attempt < 3:
+                        time.sleep(0.005 * (attempt + 1))
+                    else:
+                        return False
+            return True
         except Exception:
-            pass
+            return False
         finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             if lock_fd is not None:
                 if locked and os.name == "nt":
                     try:
@@ -263,8 +432,20 @@ def flush_pending_stats(force: bool = True) -> None:
         _PENDING_STATS = {}
         _PENDING_STATS_CALLS = 0
         _PENDING_SINCE_MONO = 0.0
+    failed: dict[str, dict[str, float | int]] = {}
     for pd, dl in snapshot.items():
-        _write_stats_deltas(pd, dl)
+        if not _write_stats_deltas(pd, dl):
+            failed[pd] = dl
+    if failed:
+        with _STATS_BUF_LOCK:
+            for pd, dl in failed.items():
+                acc = _PENDING_STATS.setdefault(pd, {})
+                for k, v in dl.items():
+                    if k not in DEFAULT_STATS:
+                        continue
+                    acc[k] = round(float(acc.get(k, 0.0)) + float(v), 2) if isinstance(DEFAULT_STATS[k], float) else int(acc.get(k, 0)) + int(v)
+            if _PENDING_SINCE_MONO <= 0.0:
+                _PENDING_SINCE_MONO = time.monotonic()
 
 
 def update_fast_io_stats(plugin_data: str | None = None, **deltas: float | int) -> None:
@@ -371,34 +552,127 @@ def decode_text_bytes(raw: bytes, truncated: bool = False) -> str | None:
                 return buf[: exc.start].decode("utf-8")
             except UnicodeDecodeError:
                 pass
-    for enc in ("gb18030", "latin-1"):
-        try:
-            return buf.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return None
+    # Prefer lossy UTF-8 over GB18030/Latin-1 when file is overwhelmingly valid UTF-8 with few corrupt bytes
+    utf8_rep = buf.decode("utf-8", errors="replace")
+    rep_cnt = utf8_rep.count("\ufffd")
+    if rep_cnt > 0 and rep_cnt <= max(4, len(buf) // 200):
+        return utf8_rep
+    try:
+        return buf.decode("gb18030")
+    except UnicodeDecodeError:
+        pass
+    if rep_cnt <= max(8, len(utf8_rep) // 5):
+        return utf8_rep
+    try:
+        return buf.decode("latin-1")
+    except UnicodeDecodeError:
+        return utf8_rep
+
+
+_GLOB_REGEX_CACHE: dict[tuple[str, bool], re.Pattern] = {}
+
+
+def _compile_glob_regex(pat: str, case_insensitive: bool) -> re.Pattern:
+    key = (pat, case_insensitive)
+    cached = _GLOB_REGEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    p = pat.replace("\\", "/")
+    out: list[str] = ["^"]
+    i = 0
+    n = len(p)
+    while i < n:
+        ch = p[i]
+        if ch == "*":
+            if i + 1 < n and p[i + 1] == "*":
+                if i + 2 < n and p[i + 2] == "/":
+                    out.append("(?:.+/)?")
+                    i += 3
+                    continue
+                out.append(".*")
+                i += 2
+                continue
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and p[j] in ("!", "^"):
+                j += 1
+            if j < n and p[j] == "]":
+                j += 1
+            while j < n and p[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                cls = p[i + 1 : j]
+                if cls.startswith("!"):
+                    cls = "^" + cls[1:]
+                out.append("[" + cls + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    rx = re.compile("".join(out), re.IGNORECASE if case_insensitive else 0)
+    if len(_GLOB_REGEX_CACHE) > 256:
+        _GLOB_REGEX_CACHE.clear()
+    _GLOB_REGEX_CACHE[key] = rx
+    return rx
+
+
+def _match_glob_pattern(rel_posix: str, name: str, full_posix: str, raw_pat: str) -> bool:
+    pat = raw_pat.replace("\\", "/").strip()
+    if not pat:
+        return False
+    ci = os.name == "nt"
+    if "/" not in pat:
+        return bool(_compile_glob_regex(pat, ci).match(name))
+    clean = pat[2:] if pat.startswith("./") else pat
+    rx = _compile_glob_regex(clean, ci)
+    if rx.match(rel_posix):
+        return True
+    if full_posix and rx.match(full_posix):
+        return True
+    if clean.startswith("/"):
+        rx2 = _compile_glob_regex(clean.lstrip("/"), ci)
+        if rx2.match(rel_posix):
+            return True
+    return False
 
 
 class _GitIgnoreMatcher:
     def __init__(self, root_dir: str) -> None:
         self.root_dir = os.path.normpath(root_dir)
-        self.rules: list[tuple[bool, bool, bool, str]] = []
-        candidates: list[str] = []
+        # Ordered ancestor (base_dir, rules) pairs from repo root down to root_dir
+        self._base_layers: list[tuple[str, list[tuple[bool, bool, bool, bool, str]]]] = []
+        # Dynamically discovered nested .gitignore inside root_dir subtree: normcase(dir) -> (dir, rules)
+        self._nested_layers: dict[str, tuple[str, list[tuple[bool, bool, bool, bool, str]]]] = {}
+        self._checked_dirs: set[str] = set()
+        candidates: list[tuple[str, str]] = []
         cur = self.root_dir
-        for _ in range(6):
+        for _ in range(8):
             gi = os.path.join(cur, ".gitignore")
+            self._checked_dirs.add(os.path.normcase(cur))
             if os.path.isfile(gi):
-                candidates.append(gi)
+                candidates.append((cur, gi))
             if os.path.isdir(os.path.join(cur, ".git")):
                 break
             parent = os.path.dirname(cur)
             if not parent or parent == cur:
                 break
             cur = parent
-        for gi_path in reversed(candidates):
-            self._parse_file(gi_path)
+        for base_dir, gi_path in reversed(candidates):
+            parsed = self._parse_file(gi_path)
+            if parsed:
+                self._base_layers.append((base_dir, parsed))
 
-    def _parse_file(self, gi_path: str) -> None:
+    def _parse_file(self, gi_path: str) -> list[tuple[bool, bool, bool, bool, str]]:
+        rules: list[tuple[bool, bool, bool, bool, str]] = []
         try:
             with open(gi_path, "rb") as fh:
                 raw = fh.read(65536)
@@ -409,38 +683,99 @@ class _GitIgnoreMatcher:
                 neg = s.startswith("!")
                 if neg:
                     s = s[1:].strip()
+                if not s:
+                    continue
+                if s.startswith(r"\#") or s.startswith(r"\!"):
+                    s = s[1:]
                 dir_only = s.endswith("/")
-                s = s.strip("/")
-                if s:
-                    self.rules.append((neg, dir_only, "/" in s, s))
+                if dir_only:
+                    s = s.rstrip("/")
+                anchored = s.startswith("/")
+                if anchored:
+                    s = s.lstrip("/")
+                if not s:
+                    continue
+                has_slash = anchored or ("/" in s)
+                rules.append((neg, dir_only, anchored, has_slash, s))
         except Exception:
             pass
+        return rules
 
-    def is_ignored(self, full_path: str, name: str, is_dir: bool) -> bool:
-        low_name = name.lower()
-        if is_dir and low_name in DEFAULT_SKIP_DIRS:
-            return True
-        if not is_dir and os.path.splitext(low_name)[1] in BINARY_EXTENSIONS:
-            return True
-        if not self.rules:
-            return False
-        import fnmatch
+    def ensure_dir_loaded(self, dir_path: str) -> None:
+        norm_d = os.path.normpath(dir_path)
+        key = os.path.normcase(norm_d)
+        if key in self._checked_dirs:
+            return
+        self._checked_dirs.add(key)
+        gi_path = os.path.join(norm_d, ".gitignore")
+        if os.path.isfile(gi_path):
+            parsed = self._parse_file(gi_path)
+            if parsed:
+                self._nested_layers[key] = (norm_d, parsed)
 
+    def _eval_rules(
+        self,
+        base_dir: str,
+        rules: list[tuple[bool, bool, bool, bool, str]],
+        full_path: str,
+        name: str,
+        is_dir: bool,
+        ignored: bool,
+    ) -> bool:
         try:
-            rel = os.path.relpath(full_path, self.root_dir).replace("\\", "/")
+            rel = os.path.relpath(full_path, base_dir).replace("\\", "/")
         except ValueError:
-            rel = name
-        ignored = False
-        for neg, dir_only, has_slash, pat in self.rules:
+            return ignored
+        if rel == "." or rel.startswith("../"):
+            return ignored
+        ci = os.name == "nt"
+        for neg, dir_only, anchored, has_slash, pat in rules:
             if dir_only and not is_dir:
                 continue
             if has_slash:
-                cp = pat[3:] if pat.startswith("**/") else pat
-                matched = fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, cp) or rel.startswith(cp + "/")
+                if anchored:
+                    matched = bool(_compile_glob_regex(pat, ci).match(rel))
+                elif pat.startswith("**/"):
+                    matched = bool(_compile_glob_regex(pat, ci).match(rel))
+                else:
+                    matched = bool(_compile_glob_regex(pat, ci).match(rel))
             else:
-                matched = fnmatch.fnmatch(name, pat)
+                matched = bool(_compile_glob_regex(pat, ci).match(name))
             if matched:
                 ignored = not neg
+        return ignored
+
+    def is_ignored(self, full_path: str, name: str, is_dir: bool, skip_binary: bool = True) -> bool:
+        low_name = name.lower()
+        if is_dir and low_name in DEFAULT_SKIP_DIRS:
+            return True
+        if skip_binary and not is_dir and os.path.splitext(low_name)[1] in BINARY_EXTENSIONS:
+            return True
+        if not self._base_layers and not self._nested_layers:
+            return False
+
+        ignored = False
+        for base_dir, rules in self._base_layers:
+            ignored = self._eval_rules(base_dir, rules, full_path, name, is_dir, ignored)
+
+        if self._nested_layers:
+            # Collect nested .gitignore layers along parent chain inside root_dir (shallowest -> deepest)
+            anc_layers: list[tuple[str, list[tuple[bool, bool, bool, bool, str]]]] = []
+            cur = os.path.dirname(os.path.normpath(full_path))
+            root_nc = os.path.normcase(self.root_dir)
+            for _ in range(32):
+                cur_nc = os.path.normcase(cur)
+                if cur_nc == root_nc:
+                    break
+                layer = self._nested_layers.get(cur_nc)
+                if layer is not None:
+                    anc_layers.append(layer)
+                parent = os.path.dirname(cur)
+                if not parent or parent == cur:
+                    break
+                cur = parent
+            for base_dir, rules in reversed(anc_layers):
+                ignored = self._eval_rules(base_dir, rules, full_path, name, is_dir, ignored)
         return ignored
 
 
@@ -723,27 +1058,41 @@ def handle_batch_read(args: dict, plugin_data: str | None = None) -> tuple[str, 
 
 # --- Tool 2: fast_io_grep ---
 
-def _collect_search_files(targets: list[str], include_globs: list[str], extra_exclude_dirs: set[str], max_files: int = 4000) -> tuple[list[str], list[str]]:
-    if include_globs:
-        import fnmatch
-
+def _collect_search_files(
+    targets: list[str],
+    include_globs: list[str],
+    extra_exclude_dirs: set[str],
+    max_files: int = 4000,
+) -> tuple[list[str], list[str], dict]:
     files: list[str] = []
     errors: list[str] = []
     seen: set[str] = set()
+    skipped_large = 0
+    hit_max_files = False
 
-    def _add(fp: str) -> None:
+    def _matches_include(fp: str, scan_root: str) -> bool:
+        if not include_globs:
+            return True
+        name = os.path.basename(fp)
+        fp_s = fp.replace("\\", "/")
+        try:
+            rel_s = os.path.relpath(fp, scan_root).replace("\\", "/") if scan_root else name
+        except ValueError:
+            rel_s = name
+        return any(_match_glob_pattern(rel_s, name, fp_s, g) for g in include_globs)
+
+    def _add(fp: str, scan_root: str) -> bool:
         key = fp.lower() if os.name == "nt" else fp
         if key in seen:
-            return
+            return False
         name = os.path.basename(fp)
         if os.path.splitext(name.lower())[1] in BINARY_EXTENSIONS:
-            return
-        if include_globs:
-            fp_s = fp.replace("\\", "/")
-            if not any(fnmatch.fnmatch(name, g) or fnmatch.fnmatch(fp_s, g) for g in include_globs):
-                return
+            return False
+        if not _matches_include(fp, scan_root):
+            return False
         seen.add(key)
         files.append(fp)
+        return True
 
     for raw_t in targets:
         ok, norm, err = check_safe_local_path(raw_t, allow_directory=True)
@@ -754,7 +1103,14 @@ def _collect_search_files(targets: list[str], include_globs: list[str], extra_ex
             errors.append(f"{norm}: 路径不存在")
             continue
         if os.path.isfile(norm):
-            _add(norm)
+            try:
+                sz = os.path.getsize(norm)
+            except OSError:
+                sz = 0
+            if sz > MAX_GREP_FILE_SIZE:
+                skipped_large += 1
+            elif sz > 0:
+                _add(norm, os.path.dirname(norm))
             continue
         if not os.path.isdir(norm):
             continue
@@ -766,8 +1122,12 @@ def _collect_search_files(targets: list[str], include_globs: list[str], extra_ex
 
         gi = _GitIgnoreMatcher(norm)
         stack = [norm]
-        while stack and len(files) < max_files:
+        while stack:
+            if len(files) >= max_files:
+                hit_max_files = True
+                break
             cur_dir = stack.pop()
+            gi.ensure_dir_loaded(cur_dir)
             try:
                 with os.scandir(cur_dir) as it:
                     subdirs: list[str] = []
@@ -781,18 +1141,25 @@ def _collect_search_files(targets: list[str], include_globs: list[str], extra_ex
                                     subdirs.append(entry.path)
                             elif entry.is_file(follow_symlinks=False):
                                 if not gi.is_ignored(entry.path, ename, False):
+                                    if not _matches_include(entry.path, norm):
+                                        continue
                                     st = entry.stat(follow_symlinks=False)
-                                    if 0 < st.st_size <= MAX_GREP_FILE_SIZE:
-                                        _add(entry.path)
+                                    if st.st_size > MAX_GREP_FILE_SIZE:
+                                        skipped_large += 1
+                                    elif st.st_size > 0:
                                         if len(files) >= max_files:
+                                            hit_max_files = True
                                             break
+                                        _add(entry.path, norm)
                         except OSError:
                             continue
+                    if hit_max_files:
+                        break
                     subdirs.sort(reverse=True)
                     stack.extend(subdirs)
             except OSError:
                 continue
-    return files, errors
+    return files, errors, {"skipped_large": skipped_large, "hit_max_files": hit_max_files, "max_files": max_files}
 
 
 def _extract_grep_queries(args: dict) -> tuple[list[str], int]:
@@ -1011,8 +1378,8 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
     if output_mode is None:
         return f'参数错误：无效的 output_mode="{raw_mode}"，仅支持 "matches"、"files_only"、"count"', True
 
-    is_regex = bool(args.get("is_regex", True))
-    case_sensitive = bool(args.get("case_sensitive", True))
+    is_regex = _parse_bool(args.get("is_regex"), True)
+    case_sensitive = _parse_bool(args.get("case_sensitive"), True)
     ctx_lines = _safe_int(args.get("context_lines"), 0, 0, 5)
     max_matches = _safe_int(args.get("max_matches"), 120, 1, 400)
     include_globs = _expand_glob_patterns(str(args.get("include_glob") or ""))
@@ -1022,6 +1389,10 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
     compiled: list[tuple[str, re.Pattern, re.Pattern, str, bool, bool, bool]] = []
     flags = 0 if case_sensitive else re.IGNORECASE
     for q_str in query_list:
+        if is_regex:
+            unsafe_reason = _check_regex_safety(q_str)
+            if unsafe_reason:
+                return f'正则表达式安全拦截 ({q_str!r}): {unsafe_reason}', True
         raw_pat = q_str if is_regex else re.escape(q_str)
         try:
             rx = re.compile(raw_pat, flags)
@@ -1050,23 +1421,30 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
             else:
                 pre_rx = re.compile(raw_pat, flags | re.MULTILINE)
                 can_prefilter = True
-                needs_lf = "$" in q_str
+                needs_lf = ("$" in q_str) or ("^" in q_str)
                 has_lookaround = ("(?=" in q_str) or ("(?<=" in q_str)
         compiled.append((q_str, rx, pre_rx, lit_needle, can_prefilter, needs_lf, has_lookaround))
 
-    files, path_errors = _collect_search_files(targets, include_globs, extra_excl)
+    files, path_errors, collect_meta = _collect_search_files(targets, include_globs, extra_excl)
     if not files and path_errors:
         return _enforce_hard_cap("搜索路径校验未通过:\n" + "\n".join(f"- {e}" for e in path_errors), MAX_OUTPUT_BYTES), True
 
     per_file_store_cap = min(max_matches, 60)
     is_files_only = output_mode == "files_only"
+    deadline = t0 + GREP_WALL_CLOCK_BUDGET_SEC
+    timed_out_flag = [False]
+    scanned_count = [0]
 
     def _scan_file(fp: str) -> list[tuple[int, dict]]:
+        if time.perf_counter() > deadline:
+            timed_out_flag[0] = True
+            return []
         try:
             with open(fp, "rb") as fh:
                 raw = fh.read(MAX_GREP_FILE_SIZE)
             text = decode_text_bytes(raw, truncated=(len(raw) == MAX_GREP_FILE_SIZE))
             del raw
+            scanned_count[0] += 1
             if not text:
                 return []
 
@@ -1074,26 +1452,30 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
             candidate_qs: list[int] = []
             lf_text: str | None = None
             has_cr = "\r" in text
-            has_lf = "\n" in text
-            lone_cr = has_cr and not has_lf
+            has_exotic_nl = ("\x0c" in text) or ("\x0b" in text) or ("\u2028" in text) or ("\u2029" in text)
+            # Detect minified / giant single-line files to avoid full-buffer regex stalls
+            is_minified = len(text) > 16_384 and (text.count("\n") * 4096 < len(text))
 
             for qi, (_, _rx, pre_rx, lit_needle, can_prefilter, needs_lf, has_lookaround) in enumerate(compiled):
+                if time.perf_counter() > deadline:
+                    timed_out_flag[0] = True
+                    break
                 if lit_needle:
                     pos = text.find(lit_needle)
                     if pos < 0:
                         continue
-                    if is_files_only:
-                        first_ln = (text.count("\r", 0, pos) if lone_cr else text.count("\n", 0, pos)) + 1
+                    if is_files_only and not has_exotic_nl and not has_cr:
+                        first_ln = text.count("\n", 0, pos) + 1
                         out_hits.append((qi, {"fp": fp, "total_count": 1, "last_hit_ln": first_ln, "entries": []}))
                     else:
                         candidate_qs.append(qi)
                     continue
 
-                if not can_prefilter:
+                if not can_prefilter or is_minified:
                     candidate_qs.append(qi)
                     continue
 
-                if (needs_lf and has_cr) or lone_cr:
+                if has_cr and (needs_lf or is_files_only or "\r\n" not in text or "\r" in text.replace("\r\n", "")):
                     if lf_text is None:
                         lf_text = text.replace("\r\n", "\n")
                         if "\r" in lf_text:
@@ -1106,7 +1488,7 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
                 if m is None:
                     continue
 
-                if is_files_only:
+                if is_files_only and not has_exotic_nl:
                     ms = m.group(0)
                     if (
                         "\n" not in ms
@@ -1128,10 +1510,16 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
             del text, lf_text
 
             for qi in candidate_qs:
+                if time.perf_counter() > deadline:
+                    timed_out_flag[0] = True
+                    break
                 _, rx, _, lit_needle, _, _, _ = compiled[qi]
                 if is_files_only:
                     first_ln = 0
                     for idx, line in enumerate(lines):
+                        if (idx & 127) == 0 and time.perf_counter() > deadline:
+                            timed_out_flag[0] = True
+                            break
                         if (lit_needle in line) if lit_needle else bool(rx.search(line)):
                             first_ln = idx + 1
                             break
@@ -1143,6 +1531,9 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
                     cnt = 0
                     last_ln = 0
                     for idx, line in enumerate(lines):
+                        if (idx & 127) == 0 and time.perf_counter() > deadline:
+                            timed_out_flag[0] = True
+                            break
                         if (lit_needle in line) if lit_needle else bool(rx.search(line)):
                             cnt += 1
                             last_ln = idx + 1
@@ -1155,6 +1546,9 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
                 total_in_file = 0
                 last_hit_ln = 0
                 for idx, line in enumerate(lines):
+                    if (idx & 127) == 0 and time.perf_counter() > deadline:
+                        timed_out_flag[0] = True
+                        break
                     if (lit_needle in line) if lit_needle else bool(rx.search(line)):
                         total_in_file += 1
                         last_hit_ln = idx + 1
@@ -1199,11 +1593,19 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
             return []
 
     if len(files) <= 24:
-        scanned = [_scan_file(fp) for fp in files]
+        scanned = []
+        for fp in files:
+            if time.perf_counter() > deadline:
+                timed_out_flag[0] = True
+                break
+            scanned.append(_scan_file(fp))
     else:
         pool = _get_io_pool()
         scanned = []
         for i in range(0, len(files), 64):
+            if time.perf_counter() > deadline:
+                timed_out_flag[0] = True
+                break
             scanned.extend(pool.map(_scan_file, files[i : i + 64]))
 
     per_query_records: list[list[dict]] = [[] for _ in compiled]
@@ -1214,14 +1616,24 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     update_fast_io_stats(plugin_data, grepCalls=1, savedSecEstimate=round(2.2 + max(0, len(compiled) - 1) * 1.6, 2))
 
-    warn_prefix = ("路径提示: " + _clip_utf8_bytes("; ".join(path_errors), 320) + "\n") if path_errors else ""
-    drop_note = f"[提示：单次最多 {MAX_GREP_QUERIES} 条 queries，已忽略其余 {dropped_queries} 条]\n" if dropped_queries else ""
+    warn_lines: list[str] = []
+    if path_errors:
+        warn_lines.append("路径提示: " + _clip_utf8_bytes("; ".join(path_errors), 320))
+    if dropped_queries:
+        warn_lines.append(f"[提示：单次最多 {MAX_GREP_QUERIES} 条 queries，已忽略其余 {dropped_queries} 条]")
+    if collect_meta["skipped_large"] > 0:
+        warn_lines.append(f"[提示：跳过 {collect_meta['skipped_large']} 个超过 2MB 的大文件；如需检索大文件请缩小范围或直接 read_file]")
+    if collect_meta["hit_max_files"]:
+        warn_lines.append(f"[提示：候选文件已达 {collect_meta['max_files']} 上限（存在未扫描文件）；请缩小 paths 或加 include_glob]")
+    if timed_out_flag[0]:
+        warn_lines.append(f"[警告：检索触达 {GREP_WALL_CLOCK_BUDGET_SEC:.0f}s 超时护栏，已扫描 {scanned_count[0]}/{len(files)} 个文件；请缩小 paths/include_glob 或设 is_regex=false]")
+    warn_prefix = ("\n".join(warn_lines) + "\n") if warn_lines else ""
     mode_tag = f" · mode={output_mode}" if output_mode != "matches" else ""
 
     if len(compiled) == 1:
         recs = per_query_records[0]
         total_hits = sum(r["total_count"] for r in recs)
-        top_hdr = f"{warn_prefix}{drop_note}[{total_hits} matches in {len(recs)}/{len(files)} files{mode_tag} · {elapsed_ms:.1f}ms]"
+        top_hdr = f"{warn_prefix}[{total_hits} matches in {len(recs)}/{len(files)} files{mode_tag} · {elapsed_ms:.1f}ms]"
         if not recs:
             return _enforce_hard_cap(top_hdr, MAX_OUTPUT_BYTES), False
         avail = MAX_OUTPUT_BYTES - _utf8_len(top_hdr) - 4
@@ -1230,7 +1642,7 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
 
     # Multi-query fair water-fill across queries
     grand_hits = sum(sum(r["total_count"] for r in q_recs) for q_recs in per_query_records)
-    top_hdr = f"{warn_prefix}{drop_note}[{len(compiled)} queries · {grand_hits} matches across {len(files)} files{mode_tag} · {elapsed_ms:.1f}ms]"
+    top_hdr = f"{warn_prefix}[{len(compiled)} queries · {grand_hits} matches across {len(files)} files{mode_tag} · {elapsed_ms:.1f}ms]"
     sec_headers: list[str] = []
     q_needs: list[int] = []
     for qi, q_entry in enumerate(compiled):
@@ -1355,6 +1767,7 @@ def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, b
             nonlocal scanned_files
             if depth > max_depth or scanned_files >= scanned_limit:
                 return
+            gi.ensure_dir_loaded(cur_dir)
             try:
                 with os.scandir(cur_dir) as it:
                     items = list(it)
@@ -1368,7 +1781,7 @@ def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, b
                     if entry.is_symlink():
                         continue
                     is_dir = entry.is_dir(follow_symlinks=False)
-                    if gi.is_ignored(entry.path, entry.name, is_dir):
+                    if gi.is_ignored(entry.path, entry.name, is_dir, skip_binary=False):
                         continue
                     if is_dir:
                         _walk_fuzzy(entry.path, depth + 1)
@@ -1376,8 +1789,7 @@ def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, b
                         scanned_files += 1
                         rel = os.path.relpath(entry.path, root).replace("\\", "/")
                         if globs and not any(
-                            fnmatch.fnmatch(entry.name, g) or fnmatch.fnmatch(rel, g) or (g.startswith("**/") and fnmatch.fnmatch(rel, g[3:]))
-                            for g in globs
+                            _match_glob_pattern(rel, entry.name, "", g) for g in globs
                         ):
                             continue
                         sc = _fuzzy_score(fuzzy_query, rel, entry.name)
@@ -1402,6 +1814,7 @@ def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, b
                 if len(entries_out) >= max_entries:
                     truncated_by_entries = True
                 return
+            gi.ensure_dir_loaded(cur_dir)
             try:
                 with os.scandir(cur_dir) as it:
                     items = list(it)
@@ -1416,13 +1829,13 @@ def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, b
                     if entry.is_symlink():
                         continue
                     is_dir = entry.is_dir(follow_symlinks=False)
-                    if gi.is_ignored(entry.path, entry.name, is_dir):
+                    if gi.is_ignored(entry.path, entry.name, is_dir, skip_binary=False):
                         continue
                     rel = os.path.relpath(entry.path, root).replace("\\", "/")
                     if globs:
                         if is_dir:
                             _walk(entry.path, depth + 1)
-                        elif any(fnmatch.fnmatch(entry.name, g) or fnmatch.fnmatch(rel, g) or (g.startswith("**/") and fnmatch.fnmatch(rel, g[3:])) for g in globs):
+                        elif any(_match_glob_pattern(rel, entry.name, "", g) for g in globs):
                             entries_out.append(f"{rel}  ({_fmt_size(entry.stat(follow_symlinks=False).st_size)})")
                     elif is_dir:
                         entries_out.append(f"{rel}/")
@@ -1981,17 +2394,20 @@ def _render_outline_file_with_budget(rec: dict, budget: int) -> str:
     norm, line_cnt, syms = rec["norm"], rec["line_cnt"], rec["syms"]
     header = f"=== {norm} ({line_cnt} lines, {len(syms)} symbols) ==="
     if not syms:
-        return f"{header}\n(未提取到顶层符号定义)"
+        out = f"{header}\n(未提取到顶层符号定义)"
+        return _clip_utf8_bytes(out, budget) if budget > 0 and _utf8_len(out) > budget else out
 
     hdr_bytes = _utf8_len(header) + 1
-    foot_reserve = 96
+    if budget <= hdr_bytes:
+        return _clip_utf8_bytes(header, max(32, budget))
     body_budget = max(0, budget - hdr_bytes)
 
     full_body_bytes = sum(_utf8_len(s[1]) + 1 for s in syms)
     if full_body_bytes <= body_budget:
         return header + "\n" + "\n".join(s[1] for s in syms)
 
-    # Prioritize top-level symbols (level 0 -> level 1 -> level 2...) within budget
+    # Prioritize top-level symbols (level 0 -> level 1 -> level 2...) within exact budget
+    foot_reserve = 112
     usable = max(0, body_budget - foot_reserve)
     selected: set[int] = set()
     used = 0
@@ -2016,8 +2432,12 @@ def _render_outline_file_with_budget(rec: dict, budget: int) -> str:
         min_ln = min(s[2] for s in omitted)
         max_ln = max(s[2] for s in omitted)
         end_hint = min(line_cnt, max(max_ln, min_ln + 799))
-        lines_out.append(f"... [+{len(omitted)} symbols omitted (top-level prioritized); read_file L{min_ln}-L{end_hint}]")
-    return header + "\n" + "\n".join(lines_out)
+        omit_line = f"... [+{len(omitted)} symbols omitted (top-level prioritized); read_file L{min_ln}-L{end_hint}]"
+        while lines_out and _utf8_len("\n".join(lines_out)) + 1 + _utf8_len(omit_line) > body_budget:
+            lines_out.pop()
+        lines_out.append(omit_line)
+    out = header + "\n" + "\n".join(lines_out)
+    return _clip_utf8_bytes(out, budget) if _utf8_len(out) > budget else out
 
 
 def _read_outline_raw(norm: str) -> tuple[bytes | None, str]:
@@ -2164,10 +2584,10 @@ MCP_TOOLS = [
                 "queries": {"type": "array", "items": {"type": "string"}, "description": "最多 15 条并发搜索词。"},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "目录/文件绝对路径列表。"},
                 "output_mode": {"type": "string", "enum": ["matches", "files_only", "count"]},
-                "include_glob": {"type": "string", "description": "如 '*.py' 或 '*.{ts,js}'。"},
+                "include_glob": {"type": "string", "description": "如 '*.py'、'*.{ts,js}' 或相对路径 'src/**/*.py'。"},
                 "exclude_dirs": {"type": "array", "items": {"type": "string"}},
-                "is_regex": {"type": "boolean"},
-                "case_sensitive": {"type": "boolean"},
+                "is_regex": {"type": "boolean", "default": True, "description": "是否按正则匹配（默认 true；搜含 ()[]{} 等字面量请设 false）。"},
+                "case_sensitive": {"type": "boolean", "default": True, "description": "是否区分大小写（默认 true）。"},
                 "context_lines": {"type": "integer"},
                 "max_matches": {"type": "integer"},
             },
@@ -2223,7 +2643,8 @@ def _dispatch_rpc_request(msg: dict, plugin_data: str | None = None) -> dict | N
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        tools = MCP_TOOLS if load_fast_io_config(plugin_data)["mcpEnabled"] else []
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
     if method == "resources/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
     if method == "prompts/list":
@@ -2250,11 +2671,18 @@ def _dispatch_rpc_request(msg: dict, plugin_data: str | None = None) -> dict | N
         fn = handlers.get(tname)
         if fn is None:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {tname}"}}
-        text_out, is_err = fn(targs, plugin_data)
+        try:
+            text_out, is_err = fn(targs, plugin_data)
+        except Exception as exc:
+            text_out, is_err = f"[fast_io_mcp 内部错误] {type(exc).__name__}: {exc}", True
         text_out = _enforce_hard_cap(text_out, MAX_OUTPUT_BYTES)
         return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text_out}], "isError": bool(is_err)}}
 
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+class _FatalFrameError(Exception):
+    pass
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -2265,6 +2693,16 @@ def _read_exact(stream, n: int) -> bytes:
             break
         buf.extend(chunk)
     return bytes(buf)
+
+
+def _drain_exact(stream, n: int) -> bool:
+    rem = n
+    while rem > 0:
+        chunk = stream.read(min(rem, 65536))
+        if not chunk:
+            return False
+        rem -= len(chunk)
+    return True
 
 
 def read_stdio_frame(stream):
@@ -2286,13 +2724,26 @@ def read_stdio_frame(stream):
         if first in (b"{", b"["):
             return json.loads(stripped.decode("utf-8", errors="replace")), "jsonl"
         if first in (b"C", b"c") and stripped.lower().startswith(b"content-length:"):
-            content_len = int(stripped.split(b":", 1)[1].strip())
-            if content_len <= 0 or content_len > MAX_STDIO_FRAME_BYTES:
-                raise ValueError(f"Invalid Content-Length: {content_len} (max {MAX_STDIO_FRAME_BYTES})")
+            raw_len = stripped.split(b":", 1)[1].strip()
+            try:
+                content_len = int(raw_len)
+            except ValueError as exc:
+                while True:
+                    hline = stream.readline(8192)
+                    if not hline or hline in (b"\r\n", b"\n"):
+                        break
+                raise _FatalFrameError(f"Malformed Content-Length header: {raw_len!r}") from exc
+            # Always drain remaining HTTP-style headers first so stream stays aligned
             while True:
                 hline = stream.readline(8192)
                 if not hline or hline in (b"\r\n", b"\n"):
                     break
+            if content_len <= 0:
+                raise _FatalFrameError(f"Invalid Content-Length: {content_len}")
+            if content_len > MAX_STDIO_FRAME_BYTES:
+                if content_len <= MAX_STDIO_FRAME_BYTES * 4 and _drain_exact(stream, content_len):
+                    raise ValueError(f"Content-Length {content_len} exceeds {MAX_STDIO_FRAME_BYTES} byte limit (drained)")
+                raise _FatalFrameError(f"Content-Length {content_len} exceeds safe drain limit")
             body = _read_exact(stream, content_len)
             return (json.loads(body.decode("utf-8", errors="replace")), "content-length") if len(body) == content_len else (None, "content-length")
 
@@ -2309,6 +2760,7 @@ def serve_stdio() -> None:
     stdin, stdout, last_mode = sys.stdin.buffer, sys.stdout.buffer, "jsonl"
     try:
         while True:
+            parsed = None
             try:
                 parsed, mode = read_stdio_frame(stdin)
                 if parsed is None:
@@ -2323,7 +2775,13 @@ def serve_stdio() -> None:
                     if resps:
                         write_stdio_frame(stdout, resps, mode)
                 flush_pending_stats(force=False)
-            except (BrokenPipeError, EOFError, KeyboardInterrupt):
+            except (BrokenPipeError, EOFError, KeyboardInterrupt, _FatalFrameError) as exc:
+                if isinstance(exc, _FatalFrameError):
+                    try:
+                        sys.stderr.write(f"[fast_io_mcp] fatal frame error: {exc}\n")
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
                 break
             except json.JSONDecodeError as exc:
                 try:
@@ -2332,10 +2790,18 @@ def serve_stdio() -> None:
                     break
             except Exception as exc:
                 try:
-                    sys.stderr.write(f"[fast_io_mcp] frame error: {exc}\n")
-                    sys.stderr.flush()
+                    req_id = parsed.get("id") if isinstance(parsed, dict) else None
+                    write_stdio_frame(
+                        stdout,
+                        {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal error: {exc}"}},
+                        last_mode,
+                    )
                 except Exception:
-                    pass
+                    try:
+                        sys.stderr.write(f"[fast_io_mcp] frame error: {exc}\n")
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
     finally:
         _DEFER_STATS = False
         flush_pending_stats(force=True)
@@ -2368,7 +2834,7 @@ def _parse_cli_args(tool_key: str, rest: list[str]) -> tuple[dict | None, str]:
             return None, f"JSON 解析错误 (stdin): {exc}"
         return (obj, "") if isinstance(obj, dict) else (None, "stdin JSON 必须为对象")
 
-    if len(rest) == 1 and rest[0].startswith("{"):
+    if len(rest) == 1 and rest[0].startswith("{") and rest[0].rstrip().endswith("}") and not os.path.exists(rest[0]):
         try:
             obj = json.loads(rest[0])
         except json.JSONDecodeError as exc:
@@ -2383,6 +2849,9 @@ def _parse_cli_args(tool_key: str, rest: list[str]) -> tuple[dict | None, str]:
     i = 0
     while i < len(rest):
         tok = rest[i]
+        if tok == "--":
+            pos.extend(rest[i + 1 :])
+            break
         if tok == "--json" and i + 1 < len(rest):
             try:
                 obj = json.loads(rest[i + 1])
@@ -2504,6 +2973,12 @@ def run_cli(argv: list[str]) -> int:
         sys.stderr.buffer.write((err + "\n").encode("utf-8"))
         sys.stderr.buffer.flush()
         return 2
+
+    if not load_fast_io_config()["mcpEnabled"]:
+        msg = "[Fast I/O 加速当前已在 Flow Pilot 设置抽屉中关闭] 请改用原生 read_file，或在悬浮窗设置中重新开启。\n"
+        sys.stderr.buffer.write(msg.encode("utf-8"))
+        sys.stderr.buffer.flush()
+        return 1
 
     text_out, is_err = fn(targs)
     flush_pending_stats(force=True)

@@ -36,6 +36,15 @@ $cscExe = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $srcPath)) {
     throw "Source file not found: $srcPath"
 }
+$srcNorm = ([System.IO.File]::ReadAllText($srcPath, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n"
+$shaObj = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $srcHashBytes = $shaObj.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($srcNorm))
+} finally {
+    $shaObj.Dispose()
+}
+$srcHash12 = ([System.BitConverter]::ToString($srcHashBytes).Replace("-", "").ToLowerInvariant()).Substring(0, 12)
+$expectedProductVersion = "$expectedVersion+src.$srcHash12"
 if (-not (Test-Path -LiteralPath $wv2CoreDll)) {
     throw "Required WebView2 reference not found: $wv2CoreDll"
 }
@@ -47,7 +56,8 @@ function Invoke-HostCompile {
     param(
         [Parameter(Mandatory = $true)]
         [string]$OutputExe,
-        [string[]]$ExtraArgs = @()
+        [string[]]$ExtraArgs = @(),
+        [string]$InfoCsPath = ""
     )
 
     $cscArgs = @(
@@ -67,6 +77,9 @@ function Invoke-HostCompile {
         $cscArgs += $ExtraArgs
     }
     $cscArgs += $srcPath
+    if ($InfoCsPath) {
+        $cscArgs += $InfoCsPath
+    }
 
     $cscOut = & $cscExe @cscArgs 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -158,6 +171,9 @@ function Test-CleanPeBinary {
     if ($verInfo.FileVersion -ne $expectedFileVersion) {
         throw "Unexpected FileVersion '$($verInfo.FileVersion)' (expected '$expectedFileVersion')"
     }
+    if ($verInfo.ProductVersion -ne $expectedProductVersion) {
+        throw "Unexpected ProductVersion '$($verInfo.ProductVersion)' (expected '$expectedProductVersion')"
+    }
 
     return [pscustomobject]@{
         SizeBytes = $bytes.Length
@@ -165,6 +181,7 @@ function Test-CleanPeBinary {
         OptMagicHex = ("0x{0:X4}" -f $optMagic)
         DebugDirectory = "($debugRva, $debugSize)"
         FileVersion = $verInfo.FileVersion
+        ProductVersion = $verInfo.ProductVersion
         ProductName = $verInfo.ProductName
         FileDescription = $verInfo.FileDescription
     }
@@ -174,6 +191,13 @@ $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("fp_host_build_" + [Syste
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
 try {
+    $infoCsPath = Join-Path $tmpDir "AssemblyInfo.gen.cs"
+    [System.IO.File]::WriteAllText(
+        $infoCsPath,
+        "[assembly: System.Reflection.AssemblyInformationalVersion(`"$expectedProductVersion`")]`r`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+
     if (-not $SkipSelfTest) {
         Get-ChildItem -LiteralPath $hostDir -Filter "*.dll" -File | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tmpDir $_.Name) -Force
@@ -181,7 +205,7 @@ try {
 
         $selfTestExe = Join-Path $tmpDir "FlowPilotHost.selftest.exe"
         Write-Host "[build_host] Compiling temporary FlowPilotHost.selftest.exe (/define:SELF_TEST)..."
-        Invoke-HostCompile -OutputExe $selfTestExe -ExtraArgs @("/define:SELF_TEST")
+        Invoke-HostCompile -OutputExe $selfTestExe -ExtraArgs @("/define:SELF_TEST") -InfoCsPath $infoCsPath
 
         Write-Host "[build_host] Running FlowPilotHost.selftest.exe --self-test..."
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -227,13 +251,16 @@ try {
         if (-not $parsed.loopbackUrlGuardOk) {
             throw "FlowPilotHost.selftest.exe --self-test reported loopbackUrlGuardOk=false"
         }
-        Write-Host ("[build_host] Self-test PASSED: ok={0} version={1} is64Bit={2} multiMonitorDragOk={3} loopbackUrlGuardOk={4}" -f `
-            $parsed.ok, $parsed.version, $parsed.is64BitProcess, $parsed.multiMonitorDragOk, $parsed.loopbackUrlGuardOk)
+        if (-not $parsed.topMostOcclusionGuardOk) {
+            throw "FlowPilotHost.selftest.exe --self-test reported topMostOcclusionGuardOk=false"
+        }
+        Write-Host ("[build_host] Self-test PASSED: ok={0} version={1} is64Bit={2} multiMonitorDragOk={3} loopbackUrlGuardOk={4} topMostOcclusionGuardOk={5}" -f `
+            $parsed.ok, $parsed.version, $parsed.is64BitProcess, $parsed.multiMonitorDragOk, $parsed.loopbackUrlGuardOk, $parsed.topMostOcclusionGuardOk)
     }
 
     $stagedExe = Join-Path $tmpDir "FlowPilotHost.exe"
-    Write-Host "[build_host] Compiling production FlowPilotHost.exe (x64, /optimize+, /debug-, stripped SELF_TEST)..."
-    Invoke-HostCompile -OutputExe $stagedExe
+    Write-Host "[build_host] Compiling production FlowPilotHost.exe (x64, /optimize+, /debug-, stripped SELF_TEST, src=$srcHash12)..."
+    Invoke-HostCompile -OutputExe $stagedExe -InfoCsPath $infoCsPath
 
     $peCheck = Test-CleanPeBinary -ExePath $stagedExe
     Write-Host ("[build_host] PE privacy check PASSED: size={0} B machine={1} magic={2} debugDir={3} version={4} title={5}" -f `
