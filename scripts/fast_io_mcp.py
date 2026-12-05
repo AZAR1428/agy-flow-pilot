@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.11.0 (`python -S -B -u` ready)."""
+"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.11.1 (`python -S -B -u` ready)."""
 
 from __future__ import annotations
 
@@ -16,15 +16,11 @@ import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "3.11.0"
+SERVER_VERSION = "3.11.1"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
-MAX_BATCH_ITEMS = 15
 MAX_OUTLINE_FILES = 30
 MAX_GREP_QUERIES = 15
-DEFAULT_MAX_LINES = 1200
-HARD_MAX_LINES_PER_ITEM = 2500
-MAX_DISK_READ_BYTES = 4_194_304   # 4 MB per-file disk read guard
 MAX_GREP_FILE_SIZE = 2_097_152    # 2 MB per-file grep/outline guard
 MAX_STDIO_FRAME_BYTES = 4_194_304 # 4 MB defensive stdio Content-Length / JSONL frame cap
 GREP_WALL_CLOCK_BUDGET_SEC = 12.0 # Hard per-call wall-clock cap to protect single-threaded stdio
@@ -780,7 +776,6 @@ class _GitIgnoreMatcher:
 
 
 _BRACE_RE = re.compile(r"\{([^{}]+)\}")
-_SLICE_SHORTHAND_RE = re.compile(r"^(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$")
 
 
 def _expand_glob_patterns(raw_glob: str) -> list[str]:
@@ -814,249 +809,7 @@ def _extract_path_list(args: dict) -> list[str]:
     return []
 
 
-def _parse_shorthand_item(spec: str) -> list[dict]:
-    s = spec.strip()
-    if not s:
-        return []
-    m = _SLICE_SHORTHAND_RE.match(s)
-    if m and len(m.group(1).strip()) >= 2:
-        p_part = m.group(1).strip()
-        ranges_part = m.group(2)
-        out: list[dict] = []
-        for seg in ranges_part.split(","):
-            if "-" in seg:
-                a, b = seg.split("-", 1)
-                out.append({"path": p_part, "start_line": int(a), "end_line": int(b)})
-            else:
-                ln = int(seg)
-                out.append({"path": p_part, "start_line": ln, "end_line": ln})
-        return out
-    return [{"path": s}]
-
-
-# --- Tool 1: fast_io_batch_read ---
-
-def _read_single_item_data(idx: int, total: int, req: dict) -> dict:
-    raw_path = req.get("path") or req.get("Path") or ""
-    ok, norm, err = check_safe_local_path(raw_path, allow_directory=False)
-    if not ok:
-        return {"ok": False, "static": f"=== [{idx}/{total}] {raw_path} -> ERROR: {err} ==="}
-    if not os.path.exists(norm):
-        return {"ok": False, "static": f"=== [{idx}/{total}] {norm} -> ERROR: 文件不存在 ==="}
-    if not os.path.isfile(norm):
-        return {"ok": False, "static": f"=== [{idx}/{total}] {norm} -> ERROR: 目标不是普通文件 ==="}
-
-    try:
-        fsize = os.path.getsize(norm)
-        if os.path.splitext(norm.lower())[1] in BINARY_EXTENSIONS:
-            return {"ok": False, "static": f"=== [{idx}/{total}] {norm} -> SKIPPED: 二进制格式 ({_fmt_size(fsize)}) ==="}
-
-        ml_req = req.get("max_lines")
-        max_lines = _safe_int(ml_req, DEFAULT_MAX_LINES, 1, HARD_MAX_LINES_PER_ITEM)
-        if not isinstance(ml_req, bool) and isinstance(ml_req, (int, float)) and int(ml_req) <= 0:
-            max_lines = DEFAULT_MAX_LINES
-
-        s_req = req.get("start_line")
-        start_line = max(1, int(s_req)) if not isinstance(s_req, bool) and isinstance(s_req, (int, float)) and int(s_req) >= 1 else 1
-
-        e_req = req.get("end_line")
-        if not isinstance(e_req, bool) and isinstance(e_req, (int, float)) and int(e_req) >= 1:
-            end_int = int(e_req)
-            if end_int < start_line:
-                return {"ok": False, "static": f"=== [{idx}/{total}] {norm} -> ERROR: end_line ({end_int}) 小于 start_line ({start_line}) ==="}
-            end_line = min(end_int, start_line + HARD_MAX_LINES_PER_ITEM - 1)
-        else:
-            end_line = start_line + max_lines - 1
-
-        with open(norm, "rb") as fh:
-            raw_bytes = fh.read(min(fsize, MAX_DISK_READ_BYTES) if fsize > 0 else MAX_DISK_READ_BYTES)
-        partial = fsize > len(raw_bytes)
-
-        text = decode_text_bytes(raw_bytes, truncated=partial)
-        del raw_bytes
-        if text is None:
-            return {"ok": False, "static": f"=== [{idx}/{total}] {norm} -> SKIPPED: 检测到二进制内容 ({_fmt_size(fsize)}) ==="}
-
-        all_lines = text.splitlines()
-        del text
-        total_lines = len(all_lines)
-        if total_lines == 0:
-            return {"ok": True, "static": f"=== [{idx}/{total}] {norm} (empty file, 0 lines, {_fmt_size(fsize)}) ==="}
-        if start_line > total_lines:
-            return {"ok": True, "static": f"=== [{idx}/{total}] {norm} (start_line={start_line} 超出总行数 {total_lines}) ==="}
-
-        req_end = min(total_lines, end_line)
-        formatted: list[tuple[int, str, int]] = []
-        acc_bytes = 0
-        for ln in range(start_line, req_end + 1):
-            lt = all_lines[ln - 1]
-            if len(lt) > 600:
-                lt = lt[:600] + " ... [line truncated]"
-            fmt = f"{ln}: {lt}"
-            b_len = _utf8_len(fmt) + 1
-            formatted.append((ln, fmt, b_len))
-            acc_bytes += b_len
-            if acc_bytes > MAX_OUTPUT_BYTES * 2:
-                break
-        del all_lines
-
-        return {
-            "ok": True,
-            "idx": idx,
-            "total": total,
-            "norm": norm,
-            "fsize": fsize,
-            "total_lines": total_lines,
-            "partial": partial,
-            "start_line": start_line,
-            "req_end": req_end,
-            "lines": formatted,
-        }
-    except Exception as exc:
-        return {"ok": False, "static": f"=== [{idx}/{total}] {norm} -> ERROR: {exc} ==="}
-
-
-def _read_item_full_bytes(item: dict) -> int:
-    plus = "+" if item["partial"] else ""
-    hdr = f"=== [{item['idx']}/{item['total']}] {item['norm']} (lines {item['start_line']}-{item['req_end']} of {item['total_lines']}{plus}, {_fmt_size(item['fsize'])}) ==="
-    body = sum(b for _, _, b in item["lines"])
-    has_more = item["req_end"] < item["total_lines"] or item["partial"] or (item["lines"] and item["lines"][-1][0] < item["total_lines"])
-    foot = (
-        _utf8_len(f"\n... [truncated (range cap); continue: read_file L{item['total_lines'] + 1}-L{item['total_lines'] + 800} of {item['total_lines']}{plus}]")
-        if has_more
-        else 0
-    )
-    return _utf8_len(hdr) + body + foot + 8
-
-
-def _render_read_item_with_budget(item: dict, budget: int) -> str:
-    idx, total, norm = item["idx"], item["total"], item["norm"]
-    total_lines, partial, fsize = item["total_lines"], item["partial"], item["fsize"]
-    start_line = item["start_line"]
-    lines = item["lines"]
-    plus = "+" if partial else ""
-
-    max_hdr = f"=== [{idx}/{total}] {norm} (lines {start_line}-{total_lines} of {total_lines}{plus}, {_fmt_size(fsize)}) ==="
-    hdr_reserve = _utf8_len(max_hdr) + 1
-    max_foot = f"\n... [truncated (8.8KB cap); continue: read_file L{total_lines + 1}-L{total_lines + 800} of {total_lines}{plus}]"
-    foot_reserve = _utf8_len(max_foot)
-
-    full_need = _read_item_full_bytes(item)
-    can_fit_all = full_need <= budget and (not lines or lines[-1][0] >= item["req_end"])
-
-    out_lines: list[str] = []
-    last_ln = start_line - 1
-    if can_fit_all:
-        for ln, fmt, _ in lines:
-            out_lines.append(fmt)
-            last_ln = ln
-    else:
-        body_budget = max(0, budget - hdr_reserve - foot_reserve)
-        used = 0
-        for ln, fmt, b_len in lines:
-            if used + b_len > body_budget:
-                if not out_lines and body_budget >= 32:
-                    clipped_line = _clip_utf8_bytes(fmt, body_budget - 4) + " ..."
-                    out_lines.append(clipped_line)
-                    last_ln = ln
-                break
-            out_lines.append(fmt)
-            used += b_len
-            last_ln = ln
-
-    if last_ln >= start_line:
-        header = f"=== [{idx}/{total}] {norm} (lines {start_line}-{last_ln} of {total_lines}{plus}, {_fmt_size(fsize)}) ==="
-    else:
-        header = f"=== [{idx}/{total}] {norm} (0 lines shown of {total_lines}{plus}, {_fmt_size(fsize)}) ==="
-
-    truncated_more = (last_ln < total_lines) or partial
-    footer = ""
-    if truncated_more:
-        next_s = (last_ln + 1) if last_ln >= start_line else start_line
-        next_e = min(total_lines, next_s + 799) if next_s <= total_lines else (next_s + 799)
-        reason = "8.8KB cap" if not can_fit_all else "range cap"
-        footer = f"\n... [truncated ({reason}); continue: read_file L{next_s}-L{next_e} of {total_lines}{plus}]"
-
-    if out_lines:
-        block = header + "\n" + "\n".join(out_lines) + footer
-    else:
-        block = header + footer
-    if _utf8_len(block) <= budget:
-        return block
-    return _enforce_hard_cap(block, max(budget, 80)) if budget >= 80 else _clip_utf8_bytes(block, max(budget, 0))
-
-
-def handle_batch_read(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
-    items: list[dict] = []
-    raw_items = args.get("items")
-    if isinstance(raw_items, list):
-        for it in raw_items:
-            if isinstance(it, dict):
-                items.append(it)
-            elif isinstance(it, str):
-                items.extend(_parse_shorthand_item(it))
-    raw_paths = args.get("paths")
-    if isinstance(raw_paths, list):
-        for p in raw_paths:
-            if isinstance(p, str):
-                items.extend(_parse_shorthand_item(p))
-    elif isinstance(raw_paths, str) and raw_paths.strip():
-        items.extend(_parse_shorthand_item(raw_paths))
-    elif isinstance(args.get("path"), str) and not items:
-        parsed = _parse_shorthand_item(args["path"])
-        if len(parsed) == 1 and "start_line" not in parsed[0]:
-            items.append({k: args.get(k) for k in ("path", "start_line", "end_line", "max_lines")})
-        else:
-            items.extend(parsed)
-
-    if not items:
-        return '参数错误：请提供非空的 items 数组（例如 [{"path": "C:/path/file.py", "start_line": 1, "end_line": 60}]）', True
-
-    omitted_items = max(0, len(items) - MAX_BATCH_ITEMS)
-    trunc_note = f"\n\n[提示：单次最多并发读取 {MAX_BATCH_ITEMS} 项，已忽略其余 {omitted_items} 项；大段请用并行 read_file]" if omitted_items else ""
-    items = items[:MAX_BATCH_ITEMS]
-    total = len(items)
-
-    if total <= 5:
-        raw_results = [_read_single_item_data(i + 1, total, it) for i, it in enumerate(items)]
-    else:
-        pool = _get_io_pool()
-        raw_results = [f.result() for f in [pool.submit(_read_single_item_data, i + 1, total, it) for i, it in enumerate(items)]]
-
-    ok_count = sum(1 for r in raw_results if r["ok"])
-    sep_bytes = max(0, len(raw_results) - 1) * 2
-    trunc_bytes = _utf8_len(trunc_note)
-
-    static_blocks: dict[int, str] = {}
-    static_total = 0
-    dyn_indices: list[int] = []
-    dyn_needs: list[int] = []
-    for i, r in enumerate(raw_results):
-        if "static" in r:
-            st_txt = _clip_utf8_bytes(r["static"], 360)
-            static_blocks[i] = st_txt
-            static_total += _utf8_len(st_txt)
-        else:
-            dyn_indices.append(i)
-            dyn_needs.append(_read_item_full_bytes(r))
-
-    avail_dyn = max(0, MAX_OUTPUT_BYTES - sep_bytes - trunc_bytes - static_total - 24)
-    dyn_budgets = _compute_water_fill_budgets(dyn_needs, avail_dyn)
-
-    rendered: list[str] = [""] * len(raw_results)
-    for i, st_txt in static_blocks.items():
-        rendered[i] = st_txt
-    for pos, r_idx in enumerate(dyn_indices):
-        rendered[r_idx] = _render_read_item_with_budget(raw_results[r_idx], dyn_budgets[pos])
-
-    if ok_count > 0:
-        update_fast_io_stats(plugin_data, batchReadCalls=1, batchReadFiles=ok_count, savedSecEstimate=round(1.8 + max(0, ok_count - 1) * 3.2, 2))
-
-    final_text = "\n\n".join(s for s in rendered if s) + trunc_note
-    return _enforce_hard_cap(final_text, MAX_OUTPUT_BYTES), (ok_count == 0)
-
-
-# --- Tool 2: fast_io_grep ---
+# --- Tool 1: fast_io_grep ---
 
 def _collect_search_files(
     targets: list[str],
@@ -2575,19 +2328,19 @@ _READONLY_ANNOTATIONS = {
 MCP_TOOLS = [
     {
         "name": "fast_io_grep",
-        "description": "多查询并发搜代码（<=8.8KB 零溢盘，queries[<=15]、output_mode、每文件首条公平保障，跳过 .gitignore/二进制）。",
+        "description": "Multi-query code search (pattern or queries<=15, skips .gitignore/binary).",
         "annotations": dict(_READONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "单条搜索词（与 queries 二选一）。"},
-                "queries": {"type": "array", "items": {"type": "string"}, "description": "最多 15 条并发搜索词。"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "目录/文件绝对路径列表。"},
+                "pattern": {"type": "string"},
+                "queries": {"type": "array", "items": {"type": "string"}},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "abs paths"},
                 "output_mode": {"type": "string", "enum": ["matches", "files_only", "count"]},
-                "include_glob": {"type": "string", "description": "如 '*.py'、'*.{ts,js}' 或相对路径 'src/**/*.py'。"},
+                "include_glob": {"type": "string", "description": "'*.py' or 'src/**/*.py'"},
                 "exclude_dirs": {"type": "array", "items": {"type": "string"}},
-                "is_regex": {"type": "boolean", "default": True, "description": "是否按正则匹配（默认 true；搜含 ()[]{} 等字面量请设 false）。"},
-                "case_sensitive": {"type": "boolean", "default": True, "description": "是否区分大小写（默认 true）。"},
+                "is_regex": {"type": "boolean", "default": True, "description": "false for literal ()[]{}"},
+                "case_sensitive": {"type": "boolean", "default": True},
                 "context_lines": {"type": "integer"},
                 "max_matches": {"type": "integer"},
             },
@@ -2596,14 +2349,14 @@ MCP_TOOLS = [
     },
     {
         "name": "fast_io_glob_tree",
-        "description": "目录树、通配符定位与 fuzzy 模糊找文件（<=8.8KB 零溢盘，感知 .gitignore）。",
+        "description": "Dir tree, glob, or fuzzy file search (.gitignore-aware).",
         "annotations": dict(_READONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "root_path": {"type": "string", "description": "起始目录绝对路径。"},
-                "pattern": {"type": "string", "description": "可选通配符如 '*.cs'。"},
-                "fuzzy": {"type": "string", "description": "可选模糊路径查询如 'pilot host'。"},
+                "root_path": {"type": "string", "description": "abs dir"},
+                "pattern": {"type": "string", "description": "glob e.g. '*.cs'"},
+                "fuzzy": {"type": "string", "description": "e.g. 'pilot host'"},
                 "max_depth": {"type": "integer"},
                 "max_entries": {"type": "integer"},
             },
@@ -2612,11 +2365,11 @@ MCP_TOOLS = [
     },
     {
         "name": "fast_io_outline",
-        "description": "批量提最多 30 文件骨架及 [Lstart-Lend]（<=8.8KB 顶层优先，支持 py/ts/js/cs/go/rs/md/html/css/json/yaml/vue）。",
+        "description": "Top-level outlines [Lstart-Lend] for <=30 files (py/ts/js/cs/go/rs/md/html/css/json/yaml/vue).",
         "annotations": dict(_READONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
-            "properties": {"paths": {"type": "array", "items": {"type": "string"}, "description": "文件绝对路径列表（<=30）。"}},
+            "properties": {"paths": {"type": "array", "items": {"type": "string"}, "description": "abs paths<=30"}},
             "required": ["paths"],
         },
     },
@@ -2663,7 +2416,6 @@ def _dispatch_rpc_request(msg: dict, plugin_data: str | None = None) -> dict | N
         tname = str(params.get("name") or "").strip()
         targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         handlers = {
-            "fast_io_batch_read": handle_batch_read,
             "fast_io_grep": handle_grep,
             "fast_io_glob_tree": handle_glob_tree,
             "fast_io_outline": handle_outline,
@@ -2810,9 +2562,6 @@ def serve_stdio() -> None:
 # --- Lightweight Local CLI Mode (for Swarm workers without MCP mount) ---
 
 _CLI_TOOL_MAP = {
-    "batch_read": handle_batch_read,
-    "read": handle_batch_read,
-    "fast_io_batch_read": handle_batch_read,
     "grep": handle_grep,
     "search": handle_grep,
     "fast_io_grep": handle_grep,
@@ -2897,15 +2646,6 @@ def _parse_cli_args(tool_key: str, rest: list[str]) -> tuple[dict | None, str]:
         elif tok == "--max-matches" and i + 1 < len(rest):
             args["max_matches"] = int(rest[i + 1])
             i += 2
-        elif tok == "--start-line" and i + 1 < len(rest):
-            args["start_line"] = int(rest[i + 1])
-            i += 2
-        elif tok == "--end-line" and i + 1 < len(rest):
-            args["end_line"] = int(rest[i + 1])
-            i += 2
-        elif tok == "--max-lines" and i + 1 < len(rest):
-            args["max_lines"] = int(rest[i + 1])
-            i += 2
         elif tok in ("--no-regex", "--fixed", "-F"):
             args["is_regex"] = False
             i += 1
@@ -2936,22 +2676,18 @@ def _parse_cli_args(tool_key: str, rest: list[str]) -> tuple[dict | None, str]:
     else:
         all_p = paths + pos
         if all_p:
-            if len(all_p) == 1 and ("start_line" in args or "end_line" in args or "max_lines" in args):
-                args["path"] = all_p[0]
-            else:
-                args.setdefault("paths", all_p)
+            args.setdefault("paths", all_p)
     return args, ""
 
 
 def run_cli(argv: list[str]) -> int:
     usage = (
         f"Flow Pilot Fast I/O CLI v{SERVER_VERSION}\n"
-        "Usage: fast_io_mcp.py --cli <batch_read|grep|glob_tree|outline> [JSON | flags & args]\n"
+        "Usage: fast_io_mcp.py --cli <grep|glob_tree|outline> [JSON | flags & args]\n"
         "Examples:\n"
         "  fast_io_mcp.py --cli outline a.py b.json c.vue\n"
         "  fast_io_mcp.py --cli grep -q foo -q bar --mode count C:/repo\n"
         "  fast_io_mcp.py --cli glob_tree C:/repo --fuzzy 'pilot host'\n"
-        "  fast_io_mcp.py --cli batch_read a.py:1-40 b.py:10-30\n"
     )
     if not argv or argv[0] in ("-h", "--help"):
         sys.stdout.buffer.write(usage.encode("utf-8"))

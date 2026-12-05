@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultra-lightweight multi-task stream telemetry & on-demand error diagnosis for Flow Pilot v3.9.1."""
+"""Ultra-lightweight multi-task stream telemetry & on-demand error diagnosis for Flow Pilot v3.11.1."""
 
 from __future__ import annotations
 
@@ -3303,12 +3303,37 @@ class FlowPilotEngine:
         return out
 
     @staticmethod
+    def _slim_executor_metadata(exec_meta: dict[str, Any]) -> dict[str, Any]:
+        """Keep only plannerConfig model fields read by _apply_agent_state_update (~200B vs 17-56KB raw)."""
+        out: dict[str, Any] = {}
+        for cfg_key, keep_model_name in (("requestOverrideConfig", False), ("cascadeConfig", True)):
+            cfg = exec_meta.get(cfg_key)
+            if not isinstance(cfg, dict):
+                continue
+            pc = cfg.get("plannerConfig")
+            if not isinstance(pc, dict):
+                continue
+            slim_pc: dict[str, Any] = {}
+            if pc.get("planModel"):
+                slim_pc["planModel"] = pc["planModel"]
+            if isinstance(rm := pc.get("requestedModel"), dict) and rm.get("model"):
+                slim_pc["requestedModel"] = {"model": rm["model"]}
+            if keep_model_name and pc.get("modelName"):
+                slim_pc["modelName"] = pc["modelName"]
+            if slim_pc:
+                out[cfg_key] = {"plannerConfig": slim_pc}
+        return out
+
+    @staticmethod
     def _distill_large_update_dict(upd: dict[str, Any], is_initial_snapshot: bool) -> dict[str, Any]:
         """Distill a large update into a compact telemetry dict so temporary buffers free cleanly."""
         slim: dict[str, Any] = {}
-        for k in ("conversationId", "status", "executorLoopStatus", "fullyIdle", "executorMetadata", "contextWindowUsage"):
+        for k in ("conversationId", "status", "executorLoopStatus", "fullyIdle", "contextWindowUsage"):
             if k in upd:
                 slim[k] = upd[k]
+        if isinstance(em := upd.get("executorMetadata"), dict):
+            if slim_em := FlowPilotEngine._slim_executor_metadata(em):
+                slim["executorMetadata"] = slim_em
         if isinstance(ci := upd.get("compactionInfo"), dict) and isinstance(ci.get("compactedAtStepIndices"), list):
             slim["compactionInfo"] = {"compactedAtStepIndices": list(ci["compactedAtStepIndices"])}
         if isinstance(bg := upd.get("backgroundTasksUpdate"), dict):

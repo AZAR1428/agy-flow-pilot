@@ -34,7 +34,7 @@ Flow Pilot 就只做这两件事，而且尽量保持克制——**纯本机 `12
   - `fast_io_outline`：一次提取最多 30 个文件的顶层符号与行号，支持常见前后端语言以及 JSON、YAML、Vue。
 - 纯 Python 标准库实现、零第三方依赖；自带 `--cli` 模式供没有挂载 MCP 的 Swarm Worker 直接调用；内置安全护栏，拒绝扫描裸盘符（如 `C:\`）或整个用户家目录；在设置中关闭 `mcpEnabled` 时自动停止对外暴露工具避免空转。
 
-### 3. 轻量规则集（`rules/AGENTS.md`，约 1.5 KB）
+### 3. 轻量规则集（`rules/AGENTS.md`，约 1.3 KB）
 - 精简收敛为三条零冲突高价值规则：文件读写分流与并行批处理、Windows PowerShell 5.1 避坑（禁写 `&&`、跳过 WindowsApps 空 `python` 占位并引导真实 Python 路径），以及「干活时边做边说」的简短进度播报与进度条同步。
 - 零 Hook 设计（已彻底移除旧版 `hooks.json`），每轮对话不再冷启动 Python 脚本。
 
@@ -57,9 +57,9 @@ cd agy-flow-pilot
 - 热更新前自动停掉旧版进程，清理遗留 `__pycache__` 和旧版本残留的 `hooks.json` / `hook_entry.py`，自动探测真实 Python 3.10+ 路径。
 - **绝不修改 `~/.gemini/config/config.json`**。
 
-### 可选：免除只读 Fast I/O 的远端权限审查等待
+### 可选：为只读 Fast I/O 添加静态权限白名单
 
-`fast_io` 三个工具均已声明 `readOnlyHint: true`，在默认 `Auto` 模式下会自动放行，但每次调用仍可能走一次远端策略检查。如果你想跳过这步等待，可以**手动**在 `~/.gemini/config/config.json`（或权限设置面板）的 Allow 列表里加上：
+`fast_io` 三个工具均已声明 `readOnlyHint: true`，在默认 `Auto` 模式下会自动放行无需人工确认；若你在 `Request Review` 模式下也希望免弹窗放行，可以**手动**在 `~/.gemini/config/config.json`（或权限设置面板）的 Allow 列表里加上：
 
 ```json
 "mcp(agy-flow-pilot_fast_io/*)"
@@ -71,7 +71,7 @@ cd agy-flow-pilot
 
 ```text
 agy-flow-pilot/
-├── plugin.json                # 插件清单与元信息 (v3.11.0)
+├── plugin.json                # 插件清单与元信息 (v3.11.1)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -80,7 +80,7 @@ agy-flow-pilot/
 │   └── logo.svg               # 插件图标
 ├── docs/                      # README 展示图（安装时不会拷贝到运行目录）
 ├── rules/
-│   └── AGENTS.md              # 读写分流、并行批处理、PS 5.1 护栏与进度播报规则 (~1.5 KB)
+│   └── AGENTS.md              # 读写分流、并行批处理、PS 5.1 护栏与进度播报规则 (~1.3 KB)
 ├── scripts/
 │   ├── fast_io_mcp.py         # 零依赖 <=8.8 KB Fast I/O MCP 与 --cli 引擎
 │   ├── build_host.ps1         # 宿主编译脚本（先跑自测再出无符号生产二进制）
@@ -102,6 +102,7 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v3.11.1**：纯减法轻量化与文档纠偏——精简 Eager `MCP_TOOLS` Schema（`2,207 B → 1,696 B`）与 `rules/AGENTS.md`（`1,857 B → ~1.3 KB`，合计每轮常驻输入净减约 `1 KB`）；`engine.py` 流帧蒸馏裁剪 `executorMetadata` 整包冗余拷贝（单帧减重 `17–56 KB`，仅保留模型识别所需 `plannerConfig` 字段）；彻底移除 `v3.9.0` 已下线的遗留 `fast_io_batch_read` 死代码（源码减重 `~11 KB`）；修正 README 静态权限白名单与 `readOnlyHint` 机制说明。
 - **v3.11.0**：全栈深度稳定性、性能与统计精度大修——
   - **Fast I/O 与规则层**：`fast_io_grep` 新增标准库 AST 静态 ReDoS 拦截 + 12s 墙钟超时护栏，彻底修复相对路径 `include_glob`、根锚定与嵌套 `.gitignore`、`DEFAULT_SKIP_DIRS` 误杀 `env`/`target`/`build`/`dist`、`glob_tree` 隐藏二进制资产、`>2MB`/4000 文件静默截断及 `bool("false")` 强转；`serve_stdio` 异常必回 JSON-RPC Error 并排空超限帧；`mcpEnabled=false` 时不再暴露失效工具；精简 `rules/AGENTS.md` 去除重复英文与 `&&` 冲突。
   - **遥测引擎与 LS 保护**：根治 `rev` 19–41 次/秒自激刷新风暴（`state_fp` 剔除墙钟衰减浮点 TPS + 流帧 `250ms` 合并 + 前端 SSE 250ms 节流）；修复 `_init_conn_sem` 超时无锁穿透、`_large_frame_lock` 包裹阻塞 socket 读、冷探测 `1.5s` 超时永久 `context=0` 毒化与冷历史子代理批量探测风暴；修复 `cacheMissStreak` 同轮不回滚、`idx:*`/`st:*` 键分裂双计、`retryInfos[].chatModel` 丢失、`>512` 轮乱序折叠与 `rawGroups[:8]` 截断；修复 Claude 思维链混入 `responseOutputTokens` 毒化 `model_calibration.json` 至 `2.40x`（启动自动清洗）；消除非幂等唤醒/中断 RPC 重试与超时双发，改用有界 RPC 连接池杜绝短命线程套接字泄漏。
