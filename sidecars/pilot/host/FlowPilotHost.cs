@@ -16,8 +16,8 @@ using Microsoft.Web.WebView2.Core;
 
 [assembly: AssemblyTitle("FlowPilotHost")]
 [assembly: AssemblyProduct("Flow Pilot")]
-[assembly: AssemblyVersion("3.11.2.0")]
-[assembly: AssemblyFileVersion("3.11.2.0")]
+[assembly: AssemblyVersion("3.11.3.0")]
+[assembly: AssemblyFileVersion("3.11.3.0")]
 
 namespace AgyFlowPilot
 {
@@ -93,8 +93,10 @@ namespace AgyFlowPilot
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOREDRAW = 0x0008;
         public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_FRAMECHANGED = 0x0020;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_NOOWNERZORDER = 0x0200;
+        public const int GWLP_HWNDPARENT = -8;
         public const int DWMWA_CLOAKED = 14;
 
         public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
@@ -186,6 +188,10 @@ namespace AgyFlowPilot
         private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
         private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+        private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
         [DllImport("user32.dll")]
@@ -289,6 +295,24 @@ namespace AgyFlowPilot
                 return (long)GetWindowLong32(hWnd, GWL_EXSTYLE);
             }
             catch { return 0L; }
+        }
+
+        public static bool DetachHiddenOwnerWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            try
+            {
+                IntPtr owner = (IntPtr.Size == 8)
+                    ? GetWindowLongPtr64(hWnd, GWLP_HWNDPARENT)
+                    : new IntPtr(GetWindowLong32(hWnd, GWLP_HWNDPARENT));
+                if (owner == IntPtr.Zero) return false;
+                if (IntPtr.Size == 8)
+                    SetWindowLongPtr64(hWnd, GWLP_HWNDPARENT, IntPtr.Zero);
+                else
+                    SetWindowLong32(hWnd, GWLP_HWNDPARENT, 0);
+                return true;
+            }
+            catch { return false; }
         }
 
         public static bool IsUserInFullscreenOrPresentation()
@@ -1012,7 +1036,7 @@ namespace AgyFlowPilot
 
     internal sealed class HudForm : Form
     {
-        public const string HostVersion = "3.11.2";
+        public const string HostVersion = "3.11.3";
         public const string LightweightBrowserArgs =
             "--disable-features=msSmartScreenProtection,Translate,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess --renderer-process-limit=1 --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check";
 
@@ -1093,6 +1117,8 @@ namespace AgyFlowPilot
         private uint _initialDpi;
         private NativeMethods.RECT _initialWorkArea;
         private bool _hasInitialPhysicalBounds;
+        private bool _usedSavedInitialPosition;
+        private bool _startupPlacementSettled;
         private NativeMethods.RECT _externalBeforeRect;
         private uint _externalBeforeDpi;
         private DateTime _postUserResizeGuardUntilUtc = DateTime.MinValue;
@@ -1198,36 +1224,7 @@ namespace AgyFlowPilot
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            if (_hasInitialPhysicalBounds)
-            {
-                NativeMethods.RECT actualRect;
-                if (NativeMethods.GetWindowRect(this.Handle, out actualRect)
-                    && (actualRect.Left != _initialPhysicalBounds.X
-                        || actualRect.Top != _initialPhysicalBounds.Y
-                        || actualRect.Width != _initialPhysicalBounds.Width
-                        || actualRect.Height != _initialPhysicalBounds.Height))
-                {
-                    _suppressDpiSuggestedRect = true;
-                    _dpiTransitionTargetDpi = _initialDpi;
-                    _dpiTransitionTargetWork = _initialWorkArea;
-                    _hasDpiTransitionWork = true;
-                    try
-                    {
-                        NativeMethods.SetWindowPos(
-                            this.Handle,
-                            _alwaysOnTop ? NativeMethods.HWND_TOPMOST : IntPtr.Zero,
-                            _initialPhysicalBounds.X, _initialPhysicalBounds.Y,
-                            _initialPhysicalBounds.Width, _initialPhysicalBounds.Height,
-                            (_alwaysOnTop ? 0u : NativeMethods.SWP_NOZORDER) | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
-                    }
-                    finally
-                    {
-                        _hasDpiTransitionWork = false;
-                        _dpiTransitionTargetDpi = 0;
-                        _suppressDpiSuggestedRect = false;
-                    }
-                }
-            }
+            ReassertInitialPhysicalBounds(false);
             _currentDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
             ApplyRegionClipIfNeeded(this.Width, this.Height);
             ApplyTopMostNative(_alwaysOnTop);
@@ -1239,6 +1236,76 @@ namespace AgyFlowPilot
             SyncEdgePollTimer();
             Task ignored = InitializeWebViewAsync();
             if (ignored == null) return;
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            ReassertInitialPhysicalBounds(true);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            ReassertInitialPhysicalBounds(true);
+            _startupPlacementSettled = true;
+            NativeMethods.RECT actualRect = GetCurrentWindowRectSafe();
+            LogHostEvent("startup_bounds", string.Format(
+                CultureInfo.InvariantCulture,
+                "usedSaved={0} saved={1},{2} expected={3},{4},{5}x{6} actual={7},{8},{9}x{10} dpi={11} edgeDock={12}",
+                _usedSavedInitialPosition,
+                _opts.InitialPhysicalX.HasValue ? _opts.InitialPhysicalX.Value.ToString(CultureInfo.InvariantCulture) : "null",
+                _opts.InitialPhysicalY.HasValue ? _opts.InitialPhysicalY.Value.ToString(CultureInfo.InvariantCulture) : "null",
+                _initialPhysicalBounds.X, _initialPhysicalBounds.Y, _initialPhysicalBounds.Width, _initialPhysicalBounds.Height,
+                actualRect.Left, actualRect.Top, actualRect.Width, actualRect.Height,
+                _currentDpi, _edgeDock ?? "none"));
+        }
+
+        private void ReassertInitialPhysicalBounds(bool detachOwner)
+        {
+            if (!_hasInitialPhysicalBounds || !IsHandleCreated || IsDisposed) return;
+            _suppressDpiSuggestedRect = true;
+            _dpiTransitionTargetDpi = _initialDpi;
+            _dpiTransitionTargetWork = _initialWorkArea;
+            _hasDpiTransitionWork = true;
+            try
+            {
+                bool detached = false;
+                if (detachOwner && this.Owner == null)
+                {
+                    detached = NativeMethods.DetachHiddenOwnerWindow(this.Handle);
+                }
+                NativeMethods.RECT actualRect;
+                bool drifted = !NativeMethods.GetWindowRect(this.Handle, out actualRect)
+                    || actualRect.Left != _initialPhysicalBounds.X
+                    || actualRect.Top != _initialPhysicalBounds.Y
+                    || actualRect.Width != _initialPhysicalBounds.Width
+                    || actualRect.Height != _initialPhysicalBounds.Height;
+                uint liveDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
+                bool dpiMismatch = (_initialDpi >= 72 && liveDpi != _initialDpi);
+                if (detached || drifted || dpiMismatch)
+                {
+                    uint flags = (_alwaysOnTop ? 0u : NativeMethods.SWP_NOZORDER)
+                        | NativeMethods.SWP_NOACTIVATE
+                        | NativeMethods.SWP_NOOWNERZORDER
+                        | (detached || dpiMismatch ? NativeMethods.SWP_FRAMECHANGED : 0u);
+                    NativeMethods.SetWindowPos(
+                        this.Handle,
+                        _alwaysOnTop ? NativeMethods.HWND_TOPMOST : IntPtr.Zero,
+                        _initialPhysicalBounds.X, _initialPhysicalBounds.Y,
+                        _initialPhysicalBounds.Width, _initialPhysicalBounds.Height,
+                        flags);
+                }
+            }
+            finally
+            {
+                _hasDpiTransitionWork = false;
+                _dpiTransitionTargetDpi = 0;
+                _suppressDpiSuggestedRect = false;
+            }
+            _currentDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
+            if (_useRegionFallback) ApplyRegionClipIfNeeded(_initialPhysicalBounds.Width, _initialPhysicalBounds.Height);
+            SyncControllerBounds(_initialPhysicalBounds.Width, _initialPhysicalBounds.Height);
         }
 
         private static int SafeGetCurrentPid()
@@ -1389,6 +1456,7 @@ namespace AgyFlowPilot
                 _initialWorkArea = targetWork;
                 _initialPhysicalBounds = new Rectangle(physX, physY, physW, physH);
                 _hasInitialPhysicalBounds = true;
+                _usedSavedInitialPosition = usedSaved;
                 this.Bounds = _initialPhysicalBounds;
             }
             finally
@@ -1479,9 +1547,10 @@ namespace AgyFlowPilot
 
                 string initScript = string.Format(
                     CultureInfo.InvariantCulture,
-                    "window.__FP_HUD_TOKEN__ = {0}; window.__FP_NATIVE_HOST__ = true; window.__FP_WORK_AREA__ = {1};",
+                    "window.__FP_HUD_TOKEN__ = {0}; window.__FP_NATIVE_HOST__ = true; window.__FP_WORK_AREA__ = {1}; window.__FP_INIT_HUD_PREFS__ = {2};",
                     _json.Serialize(_opts.HudToken ?? string.Empty),
-                    BuildCurrentWorkAreaObjectJson());
+                    BuildCurrentWorkAreaObjectJson(),
+                    BuildInitHudPrefsObjectJson());
                 await wv.AddScriptToExecuteOnDocumentCreatedAsync(initScript);
 
                 if (!Program.IsAllowedLoopbackHttpUrl(_opts.TargetUrl))
@@ -2443,8 +2512,33 @@ namespace AgyFlowPilot
                 work.Left, work.Top, work.Right, work.Bottom, physTop, dpi);
         }
 
+        private string BuildInitHudPrefsObjectJson()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["viewMode"] = _viewMode ?? "stack";
+            d["alwaysOnTop"] = _alwaysOnTop;
+            d["edgeAutoHide"] = _edgeAutoHide;
+            d["edgeDock"] = _edgeDock ?? "none";
+            d["anchorCorner"] = _anchorCorner ?? "top-right";
+            if (_opts.SavedStackWidth.HasValue) d["width"] = _opts.SavedStackWidth.Value;
+            if (_opts.SavedCustomHeight.HasValue) d["customHeight"] = _opts.SavedCustomHeight.Value;
+            if (_opts.InitialLogicalX.HasValue) d["x"] = _opts.InitialLogicalX.Value;
+            if (_opts.InitialLogicalY.HasValue) d["y"] = _opts.InitialLogicalY.Value;
+            if (_opts.InitialPhysicalX.HasValue) d["physX"] = _opts.InitialPhysicalX.Value;
+            if (_opts.InitialPhysicalY.HasValue) d["physY"] = _opts.InitialPhysicalY.Value;
+            return _json.Serialize(d);
+        }
+
         private string BuildCurrentWorkAreaObjectJson()
         {
+            if (!_startupPlacementSettled && _hasInitialPhysicalBounds)
+            {
+                uint initDpi = _initialDpi >= 72 ? _initialDpi : NativeMethods.GetSafeSystemDpi();
+                NativeMethods.RECT initWork = (_initialWorkArea.Width > 0 && _initialWorkArea.Height > 0)
+                    ? _initialWorkArea
+                    : GetSafeWindowWorkArea();
+                return _json.Serialize(BuildWorkAreaDict(_initialPhysicalBounds.X, _initialPhysicalBounds.Y, initDpi, initWork));
+            }
             NativeMethods.RECT curRect = GetCurrentWindowRectSafe();
             uint dpi = IsHandleCreated ? NativeMethods.GetSafeDpiForWindow(this.Handle) : (_currentDpi >= 72 ? _currentDpi : NativeMethods.GetSafeSystemDpi());
             _currentDpi = dpi;
@@ -3224,6 +3318,18 @@ namespace AgyFlowPilot
             EnsureTopMostIfLost(true);
         }
 
+        internal static bool ShouldIgnoreDpiSuggestedRect(
+            bool suppress,
+            bool startupPlacementSettled,
+            uint newDpi,
+            uint monitorDpi,
+            bool inMoveOrResize)
+        {
+            if (suppress || !startupPlacementSettled) return true;
+            if (!inMoveOrResize && monitorDpi >= 72 && newDpi >= 72 && newDpi != monitorDpi) return true;
+            return false;
+        }
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == NativeMethods.WM_SYSCOMMAND)
@@ -3250,9 +3356,21 @@ namespace AgyFlowPilot
             if (m.Msg == NativeMethods.WM_DPICHANGED)
             {
                 uint newDpi = (uint)(((long)m.WParam >> 16) & 0xFFFF);
+                bool inMove = _inInteractiveMove || _inExternalSizeMove;
+                if (inMove) _dpiChangedInDrag = true;
+                uint liveMonDpi = 0;
+                if (!inMove && !_inInteractiveResize && IsHandleCreated && this.Handle != IntPtr.Zero)
+                {
+                    IntPtr hMon = NativeMethods.MonitorFromWindow(this.Handle, NativeMethods.MONITOR_DEFAULTTONEAREST);
+                    liveMonDpi = NativeMethods.GetSafeDpiForMonitor(hMon);
+                }
+                if (ShouldIgnoreDpiSuggestedRect(_suppressDpiSuggestedRect, _startupPlacementSettled, newDpi, liveMonDpi, inMove || _inInteractiveResize))
+                {
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
                 if (newDpi >= 72 && newDpi <= 576) _currentDpi = newDpi;
-                if (_inInteractiveMove || _inExternalSizeMove) _dpiChangedInDrag = true;
-                if (!_suppressDpiSuggestedRect && m.LParam != IntPtr.Zero)
+                if (m.LParam != IntPtr.Zero)
                 {
                     NativeMethods.RECT suggested = (NativeMethods.RECT)Marshal.PtrToStructure(m.LParam, typeof(NativeMethods.RECT));
                     int x = suggested.Left, y = suggested.Top;
@@ -3263,7 +3381,6 @@ namespace AgyFlowPilot
                         uint unusedDpi;
                         work = NativeMethods.GetPrimaryWorkArea(out unusedDpi);
                     }
-                    bool inMove = _inInteractiveMove || _inExternalSizeMove;
                     if (!inMove && !_inInteractiveResize)
                     {
                         ClampRectToWorkArea(ref x, ref y, ref w, ref h, work);
@@ -5665,14 +5782,18 @@ namespace AgyFlowPilot
                 bool closeGuardOk = VerifyCloseGuardLogic();
                 bool workAreaRecoveryOk = VerifyWorkAreaRecoveryLogic();
                 bool loopbackUrlGuardOk = VerifyLoopbackUrlGuardLogic();
-                bool multiMonitorDragOk = VerifyMultiMonitorDragAndDpiLogic();
+                bool multiMonitorDragOk = VerifyMultiMonitorDragAndDpiLogic()
+                    && HudForm.ShouldIgnoreDpiSuggestedRect(false, false, 144u, 96u, false)
+                    && HudForm.ShouldIgnoreDpiSuggestedRect(false, true, 144u, 96u, false)
+                    && !HudForm.ShouldIgnoreDpiSuggestedRect(false, true, 96u, 96u, false)
+                    && !HudForm.ShouldIgnoreDpiSuggestedRect(false, true, 144u, 96u, true);
                 bool iconAndEdgeDockOk = VerifyIconModeAndEdgeDockLogic();
                 bool topMostOcclusionGuardOk = VerifyTopMostOcclusionGuardLogic();
                 int mmiSize = Marshal.SizeOf(typeof(NativeMethods.MINMAXINFO));
                 bool mmiOk = (mmiSize == 40);
 
                 bool lowMemEnumOk = ((int)CoreWebView2MemoryUsageTargetLevel.Low == 1);
-                bool equalWidthOk = string.Equals(HudForm.HostVersion, "3.11.2", StringComparison.Ordinal)
+                bool equalWidthOk = string.Equals(HudForm.HostVersion, "3.11.3", StringComparison.Ordinal)
                     && (HudForm.DefaultPillLogicalWidth == HudForm.DefaultStackLogicalWidth)
                     && (HudForm.DefaultPillLogicalWidth == 388)
                     && (HudForm.MinPillLogicalWidth == HudForm.MinStackLogicalWidth)

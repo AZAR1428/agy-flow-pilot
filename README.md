@@ -71,7 +71,7 @@ cd agy-flow-pilot
 
 ```text
 agy-flow-pilot/
-├── plugin.json                # 插件清单与元信息 (v3.11.2)
+├── plugin.json                # 插件清单与元信息 (v3.11.3)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -102,6 +102,7 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v3.11.3**：彻底修复双屏异 DPI 环境下重启后桌面悬浮窗位置偏移问题——`FlowPilotHost.exe` 在 `OnLoad`/`OnShown` 期间解除 WinForms 隐藏 `ParkingWindow` 跨屏父子关联并拦截启动期与失配的 `WM_DPICHANGED` 假放大建议矩形，杜绝副屏右上角启动瞬间被钳制左移（如 140px 漂移）并同步在 `hud_lifecycle.log` 输出 `startup_bounds` 核验日志；前端通过宿主预注 `__FP_INIT_HUD_PREFS__` 消除首包配置前提前触发默认宽度/图标 `resize` 的竞争，并将拖放保存防抖缩至 `150ms` 且在页面关闭前强制 `keepalive` 落盘，确保每次重启精准回到上次桌面位置。
 - **v3.11.2**：适配新版客户端行为与遥测降噪——缓存断崖红标（`↓`）改为严格连续 `≥ 2` 轮非豁免大输入未命中触发，后端同步补齐压缩/切模型/服务重启/Fork 分支首轮与长空闲（`≥ 1h`）重建豁免；拆分磁盘结构监听与未建流唤醒信号，压降 `GetAllCascadeTrajectories` 稳态轮询频次约 `85%–90%`；过滤 `offlineRemoteControlCache` 离线远端影子摘要；切换 `fastIo.mcpEnabled` 时异步调用 `RefreshMcpServers` 定向刷新 `agy-flow-pilot_fast_io` 并优化并发窗口温和回退；通用放宽速度自校准夹逼上限、自动清理历史 `hook_state/` 残留目录，并完善上下文抽屉中文分组标签与控流按钮错误提示。
 - **v3.11.1**：纯减法轻量化与文档纠偏——精简 Eager `MCP_TOOLS` Schema（`2,207 B → 1,696 B`）与 `rules/AGENTS.md`（`1,857 B → ~1.3 KB`，合计每轮常驻输入净减约 `1 KB`）；`engine.py` 流帧蒸馏裁剪 `executorMetadata` 整包冗余拷贝（单帧减重 `17–56 KB`，仅保留模型识别所需 `plannerConfig` 字段）；彻底移除 `v3.9.0` 已下线的遗留 `fast_io_batch_read` 死代码（源码减重 `~11 KB`）；修正 README 静态权限白名单与 `readOnlyHint` 机制说明。
 - **v3.11.0**：全栈深度稳定性、性能与统计精度大修——

@@ -6,7 +6,7 @@
   <link rel="icon" href="data:," />
   <title>Flow Pilot · 实时监控</title>
   <style>
-  /* Flow Pilot v3.11.2 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
+  /* Flow Pilot v3.11.3 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
   :root,
   html[data-theme="light"] {
     color-scheme: light;
@@ -1216,26 +1216,37 @@
     outlineCalls: 0, savedSecEstimate: 0.0,
   };
 
-  const initVmParam = (urlParams.get("viewMode") || "").toLowerCase();
+  const initHostPrefs = (window.__FP_INIT_HUD_PREFS__ && typeof window.__FP_INIT_HUD_PREFS__ === "object")
+    ? window.__FP_INIT_HUD_PREFS__
+    : {};
+  const initVmRaw = (urlParams.get("viewMode") || initHostPrefs.viewMode || "").toLowerCase();
+  const initWidthNum = Number(initHostPrefs.width);
+  const initCustomHNum = Number(initHostPrefs.customHeight);
+  const initDockRaw = String(initHostPrefs.edgeDock || "none").toLowerCase();
   let hudPrefs = {
     enabled: true,
-    viewMode: (initVmParam === "icon" || initVmParam === "pill" || initVmParam === "stack") ? initVmParam : "icon",
-    alwaysOnTop: true,
+    viewMode: (initVmRaw === "icon" || initVmRaw === "pill" || initVmRaw === "stack") ? initVmRaw : "icon",
+    alwaysOnTop: typeof initHostPrefs.alwaysOnTop === "boolean" ? initHostPrefs.alwaysOnTop : true,
     idleAutoIcon: true,
-    edgeAutoHide: true,
-    edgeDock: "none",
+    edgeAutoHide: typeof initHostPrefs.edgeAutoHide === "boolean" ? initHostPrefs.edgeAutoHide : true,
+    edgeDock: (initDockRaw === "left" || initDockRaw === "right") ? initDockRaw : "none",
     opacity: 0.97,
-    width: HUD_DEFAULT_WIDTH,
-    customHeight: null,
-    x: null,
-    y: null,
-    physX: null,
-    physY: null,
-    anchorCorner: "top-right",
+    width: (Number.isFinite(initWidthNum) && initWidthNum >= HUD_MIN_WIDTH && initWidthNum <= HUD_MAX_WIDTH)
+      ? Math.round(initWidthNum)
+      : HUD_DEFAULT_WIDTH,
+    customHeight: (initHostPrefs.customHeight != null && Number.isFinite(initCustomHNum) && initCustomHNum >= HUD_STACK_MIN_H && initCustomHNum <= HUD_CUSTOM_MAX_H)
+      ? Math.round(initCustomHNum)
+      : null,
+    x: Number.isFinite(Number(initHostPrefs.x)) && initHostPrefs.x != null ? Math.round(Number(initHostPrefs.x)) : null,
+    y: Number.isFinite(Number(initHostPrefs.y)) && initHostPrefs.y != null ? Math.round(Number(initHostPrefs.y)) : null,
+    physX: Number.isFinite(Number(initHostPrefs.physX)) && initHostPrefs.physX != null ? Math.round(Number(initHostPrefs.physX)) : null,
+    physY: Number.isFinite(Number(initHostPrefs.physY)) && initHostPrefs.physY != null ? Math.round(Number(initHostPrefs.physY)) : null,
+    anchorCorner: (typeof initHostPrefs.anchorCorner === "string" && initHostPrefs.anchorCorner) ? initHostPrefs.anchorCorner : "top-right",
     pinnedIds: [],
     hiddenIds: [],
     clearIdleBeforeTs: 0,
   };
+  let hasHydratedServerConfig = false;
   let lastHiddenCount = 0;
 
   let hudRuntimeRunning = false;
@@ -1246,7 +1257,7 @@
   let manualActiveCollapsed = false;
   let manualIconMinimized = false;
   let edgeHidden = false;
-  let edgeDockLive = "none";
+  let edgeDockLive = hudPrefs.edgeDock || "none";
   let edgeAnimPhase = "expanded";
   let edgeAnimSeq = 0;
   let edgeSlideFallbackTimer = null;
@@ -1500,7 +1511,47 @@
   let resizeRafId = 0;
   let resizeFallbackTimerId = 0;
   let moveSaveTimer = null;
+  let pendingMovePatch = null;
   let userResizeSaveTimer = null;
+  let pendingResizePatch = null;
+
+  function flushPendingBoundsSaves(useKeepalive = false) {
+    const patches = [];
+    if (moveSaveTimer) {
+      clearTimeout(moveSaveTimer);
+      moveSaveTimer = null;
+    }
+    if (pendingMovePatch) {
+      patches.push(pendingMovePatch);
+      pendingMovePatch = null;
+    }
+    if (userResizeSaveTimer) {
+      clearTimeout(userResizeSaveTimer);
+      userResizeSaveTimer = null;
+    }
+    if (pendingResizePatch) {
+      patches.push(pendingResizePatch);
+      pendingResizePatch = null;
+    }
+    if (!patches.length) return;
+    const merged = Object.assign({}, ...patches);
+    if (useKeepalive) {
+      try {
+        const headers = { "Content-Type": "application/json" };
+        const tok = getAuthToken();
+        if (tok) headers["X-Flow-Pilot-Token"] = tok;
+        fetch("/api/hud", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ ...merged, prefs: merged, action: "update_prefs" }),
+          keepalive: true,
+          cache: "no-store",
+        }).catch(() => {});
+      } catch (_) {}
+    } else {
+      saveHudPrefs(merged);
+    }
+  }
 
   function postNativeCmd(payload) {
     if (!isHudMode) return false;
@@ -1708,15 +1759,17 @@
       if (!nextHidden && lastPayloadCompact && !shouldRequestCompact()) {
         pollNow(true);
       }
-      if (dockChanged) {
+      if (dockChanged && hasHydratedServerConfig) {
         saveHudPrefs({ edgeDock: nextDock });
       }
     } else if (evtName === "workArea") {
       syncHostWorkArea(msg);
-      if (isValidHudCoord(msg.winX)) hudPrefs.x = Math.round(msg.winX);
-      if (isValidHudCoord(msg.winY)) hudPrefs.y = Math.round(msg.winY);
-      if (isValidPhysCoord(msg.physX)) hudPrefs.physX = Math.round(msg.physX);
-      if (isValidPhysCoord(msg.physY)) hudPrefs.physY = Math.round(msg.physY);
+      if (hasHydratedServerConfig) {
+        if (isValidHudCoord(msg.winX)) hudPrefs.x = Math.round(msg.winX);
+        if (isValidHudCoord(msg.winY)) hudPrefs.y = Math.round(msg.winY);
+        if (isValidPhysCoord(msg.physX)) hudPrefs.physX = Math.round(msg.physX);
+        if (isValidPhysCoord(msg.physY)) hudPrefs.physY = Math.round(msg.physY);
+      }
       if (msg.edgeDock === "left" || msg.edgeDock === "right" || msg.edgeDock === "none") {
         edgeDockLive = msg.edgeDock;
         hudPrefs.edgeDock = msg.edgeDock;
@@ -1728,7 +1781,7 @@
           applyEdgeSlidePhase("expanded", edgeDockLive, 0, edgeAnimSeq);
         }
       }
-      scheduleHudResize();
+      if (hasHydratedServerConfig) scheduleHudResize();
     } else if (evtName === "moved") {
       const availChanged = syncHostWorkArea(msg);
       const hasValidX = isValidHudCoord(msg.x);
@@ -1752,18 +1805,21 @@
         }
       }
       prefsDirtyUntil = Date.now() + 1600;
-      if (hudPrefs.viewMode === "stack" && availChanged) scheduleHudResize();
+      if (hudPrefs.viewMode === "stack" && availChanged && hasHydratedServerConfig) scheduleHudResize();
       if (hasValidX || hasValidY || hasValidPhysX || hasValidPhysY) {
+        const patch = { anchorCorner: hudPrefs.anchorCorner, edgeDock: hudPrefs.edgeDock || "none" };
+        if (isValidHudCoord(hudPrefs.x)) patch.x = hudPrefs.x;
+        if (isValidHudCoord(hudPrefs.y)) patch.y = hudPrefs.y;
+        if (isValidPhysCoord(hudPrefs.physX)) patch.physX = hudPrefs.physX;
+        if (isValidPhysCoord(hudPrefs.physY)) patch.physY = hudPrefs.physY;
+        pendingMovePatch = patch;
         if (moveSaveTimer) clearTimeout(moveSaveTimer);
         moveSaveTimer = setTimeout(() => {
           moveSaveTimer = null;
-          const patch = { anchorCorner: hudPrefs.anchorCorner, edgeDock: hudPrefs.edgeDock || "none" };
-          if (isValidHudCoord(hudPrefs.x)) patch.x = hudPrefs.x;
-          if (isValidHudCoord(hudPrefs.y)) patch.y = hudPrefs.y;
-          if (isValidPhysCoord(hudPrefs.physX)) patch.physX = hudPrefs.physX;
-          if (isValidPhysCoord(hudPrefs.physY)) patch.physY = hudPrefs.physY;
-          if ("x" in patch || "y" in patch || "physX" in patch || "physY" in patch) saveHudPrefs(patch);
-        }, 450);
+          const p = pendingMovePatch;
+          pendingMovePatch = null;
+          if (p && ("x" in p || "y" in p || "physX" in p || "physY" in p)) saveHudPrefs(p);
+        }, 150);
       }
     } else if (evtName === "resizeCancelled") {
       clearIdleNativeResizeFlag();
@@ -1819,20 +1875,23 @@
       lastSentSize.w = 0;
       scheduleHudResize();
 
+      const resizePatch = {
+        width: hudPrefs.width,
+        customHeight: hudPrefs.customHeight,
+        anchorCorner: hudPrefs.anchorCorner,
+      };
+      if (isValidHudCoord(hudPrefs.x)) resizePatch.x = hudPrefs.x;
+      if (isValidHudCoord(hudPrefs.y)) resizePatch.y = hudPrefs.y;
+      if (isValidPhysCoord(hudPrefs.physX)) resizePatch.physX = hudPrefs.physX;
+      if (isValidPhysCoord(hudPrefs.physY)) resizePatch.physY = hudPrefs.physY;
+      pendingResizePatch = resizePatch;
       if (userResizeSaveTimer) clearTimeout(userResizeSaveTimer);
       userResizeSaveTimer = setTimeout(() => {
         userResizeSaveTimer = null;
-        const patch = {
-          width: hudPrefs.width,
-          customHeight: hudPrefs.customHeight,
-          anchorCorner: hudPrefs.anchorCorner,
-        };
-        if (isValidHudCoord(hudPrefs.x)) patch.x = hudPrefs.x;
-        if (isValidHudCoord(hudPrefs.y)) patch.y = hudPrefs.y;
-        if (isValidPhysCoord(hudPrefs.physX)) patch.physX = hudPrefs.physX;
-        if (isValidPhysCoord(hudPrefs.physY)) patch.physY = hudPrefs.physY;
-        saveHudPrefs(patch);
-      }, 360);
+        const p = pendingResizePatch;
+        pendingResizePatch = null;
+        if (p) saveHudPrefs(p);
+      }, 200);
     } else if (evtName === "flash") {
       playFlashAnimation();
     }
@@ -2338,7 +2397,7 @@
   }
 
   function flushHudResizeNow() {
-    if (!isHudMode || isUserNativeResizing) return;
+    if (!isHudMode || isUserNativeResizing || !hasHydratedServerConfig) return;
     const sz = computeIntrinsicHudSize();
     if (!sz) return;
     HostWindowBridge.resize(sz.width, sz.height, hudPrefs.anchorCorner, {
@@ -4183,7 +4242,8 @@
       hudRuntimeRunning = Boolean(hw.running || hw.visible);
     }
 
-    if (!opts.localOnlyPrefs && Date.now() > prefsDirtyUntil && !isUserNativeResizing) {
+    if (!opts.localOnlyPrefs && (!hasHydratedServerConfig || (Date.now() > prefsDirtyUntil && !isUserNativeResizing))) {
+      hasHydratedServerConfig = true;
       const src = { ...cfgHud, ...hw };
       if (typeof src.alwaysOnTop === "boolean") hudPrefs.alwaysOnTop = src.alwaysOnTop;
       if (typeof src.idleAutoIcon === "boolean") hudPrefs.idleAutoIcon = src.idleAutoIcon;
@@ -5127,7 +5187,11 @@
   window.addEventListener("focus", () => {
     if (Date.now() - lastPollCompletedAt > 450) pollNow(false);
   });
-  window.addEventListener("beforeunload", closeEventStream);
+  window.addEventListener("pagehide", () => flushPendingBoundsSaves(true));
+  window.addEventListener("beforeunload", () => {
+    flushPendingBoundsSaves(true);
+    closeEventStream();
+  });
 
   el("capsuleUnit").classList.add("visible");
   el("capsuleUnit").classList.remove("expanded");
