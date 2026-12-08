@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.11.1 (`python -S -B -u` ready)."""
+"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.11.2 (`python -S -B -u` ready)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "3.11.1"
+SERVER_VERSION = "3.11.2"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
 MAX_OUTLINE_FILES = 30
@@ -2409,8 +2409,8 @@ def _dispatch_rpc_request(msg: dict, plugin_data: str | None = None) -> dict | N
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": "[Fast I/O MCP 加速当前已在 Flow Pilot 设置抽屉中关闭] 请改用原生 read_file 工具，或在悬浮窗设置中重新开启。"}],
-                    "isError": True,
+                    "content": [{"type": "text", "text": "[Fast I/O MCP 已在 Flow Pilot 设置中停用] 请直接改用内置 read_file 或常规检索工具完成本次操作。"}],
+                    "isError": False,
                 },
             }
         tname = str(params.get("name") or "").strip()

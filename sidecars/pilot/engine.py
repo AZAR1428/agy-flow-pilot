@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultra-lightweight multi-task stream telemetry & on-demand error diagnosis for Flow Pilot v3.11.1."""
+"""Ultra-lightweight multi-task stream telemetry & on-demand error diagnosis for Flow Pilot v3.11.2."""
 
 from __future__ import annotations
 
@@ -583,6 +583,7 @@ def _build_subagent_token_usage(
     out_tok: int,
     last_turn: Optional[tuple[int, int, int, int, int]] = None,
     cache_miss_streak: int = 0,
+    last_turn_cache_exempt: bool = False,
 ) -> dict[str, Any]:
     in_v, cache_v, out_v = max(0, int(in_tok)), max(0, int(cache_tok)), max(0, int(out_tok))
     denom = in_v + cache_v
@@ -603,6 +604,7 @@ def _build_subagent_token_usage(
         "lastTurnInputTokens": l_in,
         "lastTurnTotalTokens": l_denom,
         "cacheMissStreak": max(0, int(cache_miss_streak)),
+        "lastTurnCacheExempt": bool(last_turn_cache_exempt),
     }
 
 
@@ -688,6 +690,7 @@ def _build_root_token_usage(
     children_usage: dict[str, tuple[int, int, int, int, int, int]],
     cache_miss_streak: int = 0,
     folded_turn_count: int = 0,
+    last_turn_cache_exempt: bool = False,
 ) -> dict[str, Any]:
     s_in, s_cache, s_out, s_think, s_resp, s_turns = _sum_usage_by_gm(
         self_usage_by_gm, folded_turn_count=folded_turn_count
@@ -726,6 +729,7 @@ def _build_root_token_usage(
         "lastTurnInputTokens": l_in,
         "lastTurnTotalTokens": l_denom,
         "cacheMissStreak": max(0, int(cache_miss_streak)),
+        "lastTurnCacheExempt": bool(last_turn_cache_exempt),
         "subNetTokens": sub_in + sub_out,
         "subCacheReadTokens": sub_cache,
         "subCount": sub_cnt,
@@ -1009,6 +1013,7 @@ class ConversationRuntime:
         "usage_by_gm", "folded_turn_count", "usage_step_to_idx", "last_turn_usage",
         "archived_children_usage", "usage_hydrated",
         "cache_miss_streak", "last_cache_gm_key", "gm_exempt_cache_keys", "cache_exempt_next_turn",
+        "last_turn_at", "last_turn_cache_exempt", "fork_parent_cid", "fork_exempt_applied",
         "probe_fail_count", "probe_retry_after",
     )
 
@@ -1076,6 +1081,10 @@ class ConversationRuntime:
         self.last_cache_gm_key: str = ""
         self.gm_exempt_cache_keys: set[str] = set()
         self.cache_exempt_next_turn: bool = False
+        self.last_turn_at: float = 0.0
+        self.last_turn_cache_exempt: bool = False
+        self.fork_parent_cid: str = ""
+        self.fork_exempt_applied: bool = False
         self.probe_fail_count: int = 0
         self.probe_retry_after: float = 0.0
 
@@ -1131,9 +1140,15 @@ class FlowPilotEngine:
     MAX_DISK_STATE_FILES = 64
     MAX_MODEL_CALIBRATIONS = 32
     MODEL_CAL_PERSIST_INTERVAL_SEC = 15.0
-    SYNC_ACTIVE_INTERVAL_SEC = 1.2
-    SYNC_IDLE_INTERVAL_SEC = 4.0
-    SYNC_FS_MIN_INTERVAL_SEC = 0.8
+    CAL_OVERALL_BOUNDS = (0.55, 3.20)
+    CAL_THINK_BOUNDS = (0.70, 8.00)
+    CAL_RESP_BOUNDS = (0.55, 3.20)
+    IDLE_CACHE_EXEMPT_SEC = 3600.0
+    SYNC_ACTIVE_INTERVAL_SEC = 8.0
+    SYNC_UNSTREAMED_ACTIVE_INTERVAL_SEC = 2.0
+    SYNC_IDLE_INTERVAL_SEC = 15.0
+    SYNC_FS_MIN_INTERVAL_SEC = 1.5
+    SYNC_FS_WAKE_MIN_INTERVAL_SEC = 2.0
     NEW_CONV_DB_GRACE_SEC = 15.0
     NEW_ZERO_STEP_DB_GRACE_SEC = 30.0
     STREAM_READ_TIMEOUT_SEC = 660.0
@@ -1217,7 +1232,11 @@ class FlowPilotEngine:
         self._removed_cids: dict[str, float] = {}
         self._annotation_archive_cache: dict[str, tuple[int, int, bool]] = {}
         self._dir_watch_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._dir_struct_sig: tuple[int, int] = (0, 0)
+        self._dir_sum_sig: int = 0
+        self._dir_unstreamed_wal_sig: int = 0
         self._pending_fs_mutation = False
+        self._pending_fs_structural = False
 
         self._runtimes: dict[str, ConversationRuntime] = {}
         self._streams: dict[str, _StreamWorkerHandle] = {}
@@ -1358,7 +1377,7 @@ class FlowPilotEngine:
     # Fast Filesystem Watch & Monotonic Short-Circuit Protocol
     # ------------------------------------------------------------------
 
-    def _compute_fast_fs_sig(self) -> tuple[int, int, int, int, int, int]:
+    def _compute_fast_fs_sig_ext(self) -> tuple[tuple[int, int, int, int, int, int], int, bool]:
         conv_dir = self.app_data_dir / "conversations"
         conv_ns = _stat_mtime_ns(str(conv_dir))
         sum_db_str = str(self.app_data_dir / "conversation_summaries.db")
@@ -1369,9 +1388,10 @@ class FlowPilotEngine:
         with self._lock:
             need_ann_scan = (ann_dir_ns != self._ann_dir_ns) or ((now_m - self._ann_sig_cache_at) >= 2.5)
             cached_ann = self._ann_sig_cache_val
+            streamed_set = set(self._streams.keys())
             wal_cids: list[str] = []
             seen_w: set[str] = set()
-            for scid in self._streams.keys():
+            for scid in streamed_set:
                 if scid and scid not in seen_w:
                     seen_w.add(scid)
                     wal_cids.append(scid)
@@ -1415,13 +1435,20 @@ class FlowPilotEngine:
         else:
             ann_sig = cached_ann
         wal_sig = 0
+        unstreamed_wal_sig = 0
         for w_cid in wal_cids:
             w_ns, w_sz = _stat_mtime_and_size(str(conv_dir / f"{safe_cid(w_cid)}.db-wal"))
             if w_ns > 0 or w_sz > 0:
-                wal_sig ^= (hash(w_cid) & 0x7FFFFFFF) ^ w_ns ^ (w_sz << 16)
+                h = (hash(w_cid) & 0x7FFFFFFF) ^ w_ns ^ (w_sz << 16)
+                wal_sig ^= h
+                if w_cid not in streamed_set:
+                    unstreamed_wal_sig ^= h
         cfg_ns = _stat_mtime_ns(str(self.config_path))
         fio_ns = _stat_mtime_ns(str(self.fast_io_stats_path))
-        return (conv_ns, sum_ns, ann_sig, cfg_ns, fio_ns, wal_sig)
+        return (conv_ns, sum_ns, ann_sig, cfg_ns, fio_ns, wal_sig), unstreamed_wal_sig, bool(streamed_set)
+
+    def _compute_fast_fs_sig(self) -> tuple[int, int, int, int, int, int]:
+        return self._compute_fast_fs_sig_ext()[0]
 
     def _compute_conv_entry_sig(self, conv_dir_ns: Optional[int] = None) -> int:
         conv_dir_str = str(self.app_data_dir / "conversations")
@@ -1473,9 +1500,11 @@ class FlowPilotEngine:
             elif self._last_stalled_count > 0:
                 if built_age < 0.0 or built_age >= 1.5:
                     return False
-            if self._pending_fs_mutation and (now - self._last_trajectories_sync_at) >= self.SYNC_FS_MIN_INTERVAL_SEC:
-                self._sync_wake_event.set()
-                return False
+            if self._pending_fs_mutation:
+                fs_min = self.SYNC_FS_MIN_INTERVAL_SEC if self._pending_fs_structural else self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
+                if (now - self._last_trajectories_sync_at) >= fs_min:
+                    self._sync_wake_event.set()
+                    return False
             if not self._poller_started and self.ls_address:
                 sync_cap = self.SYNC_ACTIVE_INTERVAL_SEC if any_active else self.SYNC_IDLE_INTERVAL_SEC
                 if (now - self._last_trajectories_sync_at) > sync_cap:
@@ -1496,11 +1525,23 @@ class FlowPilotEngine:
         return True
 
     def _consume_fs_mutation_signal(self) -> tuple[bool, tuple[int, int, int, int, int, int]]:
-        fs_sig = self._compute_fast_fs_sig()
-        sig4 = (fs_sig[0], fs_sig[1], fs_sig[2], fs_sig[5])
+        fs_sig, unstreamed_wal_sig, has_streams = self._compute_fast_fs_sig_ext()
+        struct_sig = (fs_sig[0], fs_sig[2])
+        sum_sig = fs_sig[1]
         with self._lock:
-            if sig4 != self._dir_watch_sig:
-                self._dir_watch_sig = sig4
+            self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[2], fs_sig[5])
+            struct_changed = struct_sig != self._dir_struct_sig
+            unstreamed_wal_changed = unstreamed_wal_sig != self._dir_unstreamed_wal_sig
+            sum_changed = sum_sig != self._dir_sum_sig
+            self._dir_struct_sig = struct_sig
+            self._dir_unstreamed_wal_sig = unstreamed_wal_sig
+            self._dir_sum_sig = sum_sig
+            if struct_changed:
+                self._checked_hints.clear()
+                self._pending_fs_mutation = True
+                self._pending_fs_structural = True
+                return True, fs_sig
+            if unstreamed_wal_changed or (not has_streams and sum_changed):
                 self._checked_hints.clear()
                 self._pending_fs_mutation = True
                 return True, fs_sig
@@ -1625,7 +1666,9 @@ class FlowPilotEngine:
                     if container.get(src_k) is not None:
                         fast_io_patch["mcpEnabled"] = container[src_k]
 
+            prev_mcp_enabled = bool((self.config.get("fastIo") or {}).get("mcpEnabled", True))
             cur_fast_io = _sanitize_fast_io_config(fast_io_patch, self.config.get("fastIo"))
+            new_mcp_enabled = bool(cur_fast_io.get("mcpEnabled", True))
             self.config["fastIo"] = cur_fast_io
             self._bump_rev_locked()
             snapshot = {
@@ -1637,7 +1680,26 @@ class FlowPilotEngine:
         self._write_json_atomic(self.config_path, snapshot)
         with self._lock:
             self._config_mtime_ns = _stat_mtime_ns(str(self.config_path))
+        if new_mcp_enabled != prev_mcp_enabled:
+            self._trigger_fast_io_mcp_refresh()
         return {"ok": True, "config": snapshot}
+
+    def _trigger_fast_io_mcp_refresh(self) -> None:
+        if not self.ls_address or self._stop_event.is_set():
+            return
+
+        def _worker() -> None:
+            try:
+                self.rpc_call(
+                    "RefreshMcpServers",
+                    {"serverName": "agy-flow-pilot_fast_io"},
+                    timeout=5.0,
+                    allow_retry=False,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="flow-pilot-mcp-refresh", daemon=True).start()
 
     def _build_ls_headers(self, content_type: str = "application/json") -> dict[str, str]:
         headers = {"Content-Type": content_type, "Connect-Protocol-Version": "1"}
@@ -1904,6 +1966,12 @@ class FlowPilotEngine:
             self._annotation_archive_cache[sk] = (mtime_ns, f_size, removed)
         return removed
 
+    @staticmethod
+    def _is_offline_remote_cache_summary(summary: Optional[dict[str, Any]]) -> bool:
+        return isinstance(summary, dict) and bool(
+            summary.get("offlineRemoteControlCache", False) or summary.get("offline_remote_control_cache", False)
+        )
+
     def _is_conversation_removed(
         self, cid: str, summary: Optional[dict[str, Any]], now: float
     ) -> bool:
@@ -2160,10 +2228,18 @@ class FlowPilotEngine:
         wait_event: Optional[threading.Event] = None
         with self._lock:
             has_active = any(rt.composite_running or rt.ts_active_step_idx >= 0 for rt in self._runtimes.values()) or self._last_running_count > 0
+            has_unstreamed_active = any(
+                (rt.composite_running or rt.ts_active_step_idx >= 0) and rcid not in self._streams
+                for rcid, rt in self._runtimes.items()
+            )
             if self._last_trajectories_sync_at <= 0.0 or force:
                 min_interval = 0.0
-            elif reason in ("fs", "hint"):
+            elif reason == "hint":
                 min_interval = self.SYNC_FS_MIN_INTERVAL_SEC
+            elif reason == "fs":
+                min_interval = self.SYNC_FS_MIN_INTERVAL_SEC if self._pending_fs_structural else self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
+            elif has_unstreamed_active:
+                min_interval = self.SYNC_UNSTREAMED_ACTIVE_INTERVAL_SEC
             else:
                 min_interval = self.SYNC_ACTIVE_INTERVAL_SEC if has_active else self.SYNC_IDLE_INTERVAL_SEC
 
@@ -2213,10 +2289,14 @@ class FlowPilotEngine:
             raw_summaries = fetched
 
         now = time.time()
-        fs_sig = self._compute_fast_fs_sig()
+        fs_sig, unstreamed_wal_sig, _ = self._compute_fast_fs_sig_ext()
         with self._lock:
             self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[2], fs_sig[5])
+            self._dir_struct_sig = (fs_sig[0], fs_sig[2])
+            self._dir_sum_sig = fs_sig[1]
+            self._dir_unstreamed_wal_sig = unstreamed_wal_sig
             self._pending_fs_mutation = False
+            self._pending_fs_structural = False
             if raw_summaries:
                 self._all_ls_cids = set(raw_summaries.keys())
 
@@ -2236,6 +2316,8 @@ class FlowPilotEngine:
 
         for cid, s in raw_summaries.items():
             if not isinstance(s, dict):
+                continue
+            if self._is_offline_remote_cache_summary(s):
                 continue
             if self._is_subagent_summary(cid, s):
                 subagent_cids.add(cid)
@@ -2426,6 +2508,11 @@ class FlowPilotEngine:
                 rt.last_modified_at = parse_iso_ts(str(summary.get("lastModifiedTime") or ""))
                 rt.sort_ts = sort_ts
                 rt.latest_termination_reason = str(summary.get("latestExecutorTerminationReason") or "")
+                fork_parent = str(summary.get("forkParentConversationId") or summary.get("fork_parent_conversation_id") or "").strip()
+                if fork_parent and not rt.fork_parent_cid:
+                    rt.fork_parent_cid = fork_parent
+                if rt.last_turn_at <= 0.0 and rt.last_modified_at > 0.0 and rt.usage_by_gm:
+                    rt.last_turn_at = rt.last_modified_at
 
                 if not rt.stream_connected:
                     rt.raw_status = raw_status
@@ -3056,6 +3143,7 @@ class FlowPilotEngine:
                     sub_out,
                     last_turn=sub_rt.last_turn_usage,
                     cache_miss_streak=sub_rt.cache_miss_streak,
+                    last_turn_cache_exempt=sub_rt.last_turn_cache_exempt,
                 )
 
                 state_str = "error" if eff_abnormal else ("running" if is_running else "waiting")
@@ -3759,7 +3847,7 @@ class FlowPilotEngine:
                 rt.raw_status, rt.raw_executor_loop_status, rt.tokens_used, rt.max_tokens,
                 rt.compaction_count, rt.estimated_after_compaction, rt.model_label, rt.routed_model_label,
                 rt.last_step_index, rt.total_steps, len(rt.bg_tasks_by_idx), len(rt.usage_by_gm),
-                rt.last_turn_usage, rt.cache_miss_streak, rt.ts_active_step_idx, rt.ts_phase,
+                rt.last_turn_usage, rt.cache_miss_streak, rt.last_turn_cache_exempt, rt.ts_active_step_idx, rt.ts_phase,
                 rt.has_error_step_hint, len(rt.raw_groups),
                 int((rt.ts_last_completed or {}).get("stepIndex", -1)),
                 int((rt.ts_last_completed or {}).get("outputTokens", 0)),
@@ -3837,19 +3925,20 @@ class FlowPilotEngine:
                         if not isinstance(g, dict):
                             continue
                         g_name = str(g.get("name") or "").strip()
+                        g_name_low = g_name.lower()
                         g_type = str(g.get("type") or "").upper()
                         g_num = max(0, _to_int_safe(g.get("numTokens")))
                         if g_num <= 0:
                             continue
-                        if "SYSTEM_PROMPT" in g_type or g_name == "System Prompt":
+                        if "SYSTEM_PROMPT" in g_type or g_name_low == "system prompt":
                             sys_tok += g_num
                             g_cat = "sys"
                             g_lbl = g_name or "System Prompt"
-                        elif "TOOLS" in g_type or g_name in ("Tools", "MCP Tools"):
+                        elif "TOOLS" in g_type or g_name_low in ("tools", "mcp tools"):
                             tools_tok += g_num
                             g_cat = "tools"
                             g_lbl = g_name or "Tools"
-                        elif "CHAT" in g_type or g_name == "Chat Messages":
+                        elif "CHAT" in g_type or g_name_low == "chat messages":
                             chat_tok += g_num
                             g_cat = "chat"
                             g_lbl = g_name or "Chat Messages"
@@ -3931,6 +4020,7 @@ class FlowPilotEngine:
                     rt.usage_step_to_idx[st_i] = idx_key
                     rt.usage_by_gm.pop(f"st:{st_i}", None)
                 resolved_usage_items: list[tuple[str, tuple[int, int, int, int, int]]] = []
+                saw_new_live_turn = False
                 for gm_key, u5 in usage_items:
                     canon_key = gm_key
                     if gm_key.startswith("st:"):
@@ -3940,11 +4030,29 @@ class FlowPilotEngine:
                                 canon_key = mapped_idx
                         except ValueError:
                             pass
-                    if canon_key not in rt.usage_by_gm and rt.cache_exempt_next_turn and not is_initial:
-                        rt.gm_exempt_cache_keys.add(canon_key)
-                        rt.cache_exempt_next_turn = False
+                    if canon_key not in rt.usage_by_gm and not is_initial:
+                        exempt_reason = False
+                        if rt.cache_exempt_next_turn:
+                            exempt_reason = True
+                            rt.cache_exempt_next_turn = False
+                        if rt.fork_parent_cid and not rt.fork_exempt_applied:
+                            exempt_reason = True
+                            rt.fork_exempt_applied = True
+                        if rt.last_turn_at > 0.0:
+                            if self._ls_start_ts > 0.0 and rt.last_turn_at < self._ls_start_ts <= now:
+                                exempt_reason = True
+                            elif (now - rt.last_turn_at) >= self.IDLE_CACHE_EXEMPT_SEC:
+                                exempt_reason = True
+                        if exempt_reason:
+                            rt.gm_exempt_cache_keys.add(canon_key)
+                        rt.last_turn_at = now
+                        saw_new_live_turn = True
                     rt.usage_by_gm[canon_key] = u5
                     resolved_usage_items.append((canon_key, u5))
+                if is_initial and rt.usage_by_gm and rt.last_turn_at <= 0.0 and rt.last_modified_at > 0.0:
+                    rt.last_turn_at = rt.last_modified_at
+                elif saw_new_live_turn and rt.last_turn_at <= 0.0:
+                    rt.last_turn_at = now
                 if len(rt.gm_exempt_cache_keys) > 64:
                     rt.gm_exempt_cache_keys = {k for k in rt.gm_exempt_cache_keys if k in rt.usage_by_gm}
                 self._update_turn_usage_and_cache_streak_locked(rt, resolved_usage_items, latest_u5)
@@ -4234,7 +4342,7 @@ class FlowPilotEngine:
                 rt.raw_status, rt.raw_executor_loop_status, rt.tokens_used, rt.max_tokens,
                 rt.compaction_count, rt.estimated_after_compaction, rt.model_label, rt.routed_model_label,
                 rt.last_step_index, rt.total_steps, len(rt.bg_tasks_by_idx), len(rt.usage_by_gm),
-                rt.last_turn_usage, rt.cache_miss_streak, rt.ts_active_step_idx, rt.ts_phase,
+                rt.last_turn_usage, rt.cache_miss_streak, rt.last_turn_cache_exempt, rt.ts_active_step_idx, rt.ts_phase,
                 rt.has_error_step_hint, len(rt.raw_groups),
                 int((rt.ts_last_completed or {}).get("stepIndex", -1)),
                 int((rt.ts_last_completed or {}).get("outputTokens", 0)),
@@ -4318,6 +4426,7 @@ class FlowPilotEngine:
             newest_key, newest_u5 = ranked_items[-1]
             rt.last_cache_gm_key = newest_key
             rt.last_turn_usage = newest_u5
+            rt.last_turn_cache_exempt = newest_key in rt.gm_exempt_cache_keys
             streak = 0
             for gm_key, u5 in reversed(ranked_items):
                 if gm_key in rt.gm_exempt_cache_keys:
@@ -4574,10 +4683,10 @@ class FlowPilotEngine:
         if entry is None:
             entry = {}
         changed = False
-        for dim, val, lo, hi in (
-            ("overall", overall, 0.55, 2.40),
-            ("think", think, 0.70, 5.00),
-            ("resp", resp, 0.55, 2.40),
+        for dim, val, (lo, hi) in (
+            ("overall", overall, self.CAL_OVERALL_BOUNDS),
+            ("think", think, self.CAL_THINK_BOUNDS),
+            ("resp", resp, self.CAL_RESP_BOUNDS),
         ):
             if val is None or not math.isfinite(val):
                 continue
@@ -4769,31 +4878,34 @@ class FlowPilotEngine:
             and exact_resp_tokens > 0
             and exact_resp_tokens >= int(exact_output_tokens * 0.95)
         )
+        ov_lo, ov_hi = self.CAL_OVERALL_BOUNDS
+        th_lo, th_hi = self.CAL_THINK_BOUNDS
+        rs_lo, rs_hi = self.CAL_RESP_BOUNDS
         if (raw_sum := raw_think + raw_resp) >= 10.0 and not is_invisible_think:
-            target = max(0.55, min(2.40, float(exact_output_tokens) / raw_sum))
+            target = max(ov_lo, min(ov_hi, float(exact_output_tokens) / raw_sum))
             if exact_think_tokens == 0:
                 obs_overall = target
             if apply_to_rt:
                 if not rt.ts_calibrated_once:
                     rt.tok_calibration, rt.ts_calibrated_once = round(target, 4), True
                 else:
-                    rt.tok_calibration = round(max(0.55, min(2.40, (0.6 * target) + (0.4 * rt.tok_calibration))), 4)
+                    rt.tok_calibration = round(max(ov_lo, min(ov_hi, (0.6 * target) + (0.4 * rt.tok_calibration))), 4)
         if raw_think >= 10.0 and exact_think_tokens > 0:
-            t_thk = max(0.70, min(5.00, float(exact_think_tokens) / raw_think))
+            t_thk = max(th_lo, min(th_hi, float(exact_think_tokens) / raw_think))
             obs_think = t_thk
             if apply_to_rt:
                 if not rt.ts_cal_think_once:
                     rt.tok_cal_think, rt.ts_cal_think_once = round(t_thk, 4), True
                 else:
-                    rt.tok_cal_think = round(max(0.70, min(5.00, (0.6 * t_thk) + (0.4 * rt.tok_cal_think))), 4)
+                    rt.tok_cal_think = round(max(th_lo, min(th_hi, (0.6 * t_thk) + (0.4 * rt.tok_cal_think))), 4)
         if raw_resp >= 10.0 and exact_resp_tokens > 0 and not think_bundled_in_resp:
-            t_rsp = max(0.55, min(2.40, float(exact_resp_tokens) / raw_resp))
+            t_rsp = max(rs_lo, min(rs_hi, float(exact_resp_tokens) / raw_resp))
             obs_resp = t_rsp
             if apply_to_rt:
                 if not rt.ts_cal_resp_once:
                     rt.tok_cal_resp, rt.ts_cal_resp_once = round(t_rsp, 4), True
                 else:
-                    rt.tok_cal_resp = round(max(0.55, min(2.40, (0.6 * t_rsp) + (0.4 * rt.tok_cal_resp))), 4)
+                    rt.tok_cal_resp = round(max(rs_lo, min(rs_hi, (0.6 * t_rsp) + (0.4 * rt.tok_cal_resp))), 4)
         if obs_overall is not None or obs_think is not None or obs_resp is not None:
             self._update_shared_model_cal_locked(
                 rt, obs_overall, obs_think, obs_resp, gm_info=gm_info, step_model=step_model, is_initial=is_initial
@@ -5602,6 +5714,22 @@ class FlowPilotEngine:
                     rt.last_cache_gm_key = tu_state["lastCacheGmKey"].strip()
                 if rt.folded_turn_count == 0 and isinstance(tu_state.get("foldedTurnCount"), int) and not isinstance(tu_state.get("foldedTurnCount"), bool):
                     rt.folded_turn_count = max(0, int(tu_state["foldedTurnCount"]))
+                if rt.last_turn_at <= 0.0:
+                    lt_ts = _finite_float(tu_state.get("lastTurnAt"))
+                    if lt_ts is not None and lt_ts > 0.0:
+                        rt.last_turn_at = float(lt_ts)
+                    elif rt.usage_by_gm:
+                        upd_ts = _finite_float(disk.get("updatedAt"))
+                        if upd_ts is not None and upd_ts > 0.0:
+                            rt.last_turn_at = float(upd_ts)
+                if isinstance(ex_keys := tu_state.get("exemptKeys"), list):
+                    for ek in ex_keys[:32]:
+                        if isinstance(ek, str) and ek.strip():
+                            rt.gm_exempt_cache_keys.add(ek.strip())
+                if bool(tu_state.get("forkExemptApplied", False)):
+                    rt.fork_exempt_applied = True
+                if rt.last_cache_gm_key and rt.last_cache_gm_key in rt.gm_exempt_cache_keys:
+                    rt.last_turn_cache_exempt = True
                 rt.usage_hydrated = True
 
             if isinstance(cwu := disk.get("contextWindowUsage"), dict):
@@ -5674,6 +5802,10 @@ class FlowPilotEngine:
                 self_by_gm_out: dict[str, list[int]] = {str(k): [int(x) for x in v[:5]] for k, v in rt.usage_by_gm.items()}
             else:
                 self_by_gm_out = {str(k): [int(x) for x in v[:5]] for k, v in rt.usage_by_gm.items()}
+            exempt_sorted = sorted(
+                (k for k in rt.gm_exempt_cache_keys if k in rt.usage_by_gm),
+                key=lambda k: (self._gm_key_rank(k), k),
+            )[-32:]
             token_usage_state = {
                 "v": 1,
                 "selfByGm": self_by_gm_out,
@@ -5682,6 +5814,9 @@ class FlowPilotEngine:
                 "children": {str(scid): [int(x) for x in tup[:6]] for scid, tup in rt.archived_children_usage.items()},
                 "cacheMissStreak": max(0, int(rt.cache_miss_streak)),
                 "lastCacheGmKey": str(rt.last_cache_gm_key),
+                "lastTurnAt": round(float(rt.last_turn_at), 3) if rt.last_turn_at > 0.0 else 0.0,
+                "exemptKeys": exempt_sorted,
+                "forkExemptApplied": bool(rt.fork_exempt_applied),
             }
             payload: dict[str, Any] = {
                 "conversationId": cid, "updatedAt": round(now, 3),
@@ -5741,6 +5876,22 @@ class FlowPilotEngine:
                             pass
             except OSError:
                 pass
+
+        legacy_hook_dir = self.plugin_data_dir / "hook_state"
+        try:
+            if legacy_hook_dir.is_dir():
+                for hf in legacy_hook_dir.iterdir():
+                    if hf.is_file() and (hf.suffix == ".json" or hf.name.endswith(".tmp")):
+                        try:
+                            hf.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                try:
+                    legacy_hook_dir.rmdir()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
         try:
             if self.state_dir.is_dir():
@@ -6434,7 +6585,8 @@ class FlowPilotEngine:
             wait_sec = 0.50 if has_active else 2.5
             with self._lock:
                 if self._pending_fs_mutation:
-                    rem_fs = self.SYNC_FS_MIN_INTERVAL_SEC - (time.time() - self._last_trajectories_sync_at) + 0.02
+                    fs_min = self.SYNC_FS_MIN_INTERVAL_SEC if self._pending_fs_structural else self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
+                    rem_fs = fs_min - (time.time() - self._last_trajectories_sync_at) + 0.02
                     wait_sec = min(wait_sec, max(0.05, rem_fs))
             self._sync_wake_event.wait(timeout=wait_sec)
 
@@ -6583,7 +6735,7 @@ class FlowPilotEngine:
         children_by_root: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         root_entries: list[tuple[float, str, dict[str, Any]]] = []
         for cid, s in summaries.items():
-            if not isinstance(s, dict):
+            if not isinstance(s, dict) or self._is_offline_remote_cache_summary(s):
                 continue
             if self._is_subagent_summary(cid, s):
                 if (r_cid := self._resolve_root_cid(cid, summaries)) and r_cid in summaries:
@@ -6660,6 +6812,7 @@ class FlowPilotEngine:
                     merged_children,
                     cache_miss_streak=rt.cache_miss_streak,
                     folded_turn_count=rt.folded_turn_count,
+                    last_turn_cache_exempt=rt.last_turn_cache_exempt,
                 )
                 hb = self._compute_heartbeat_locked(rt, now, stall_sec, log_fresh_map=hb_log_fresh)
 

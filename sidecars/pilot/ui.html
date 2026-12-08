@@ -6,7 +6,7 @@
   <link rel="icon" href="data:," />
   <title>Flow Pilot · 实时监控</title>
   <style>
-  /* Flow Pilot v3.11.1 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
+  /* Flow Pilot v3.11.2 — Light-Only Unified Capsule, Minimal Icon, Edge Auto-Hide & Real-Time SSE */
   :root,
   html[data-theme="light"] {
     color-scheme: light;
@@ -2627,9 +2627,11 @@
         ? null
         : (lastTurnDenom > 0 ? Math.round((lastTurnCacheTokens / lastTurnDenom) * 1000) / 10 : null));
     const cacheMissStreak = Math.round(num(o.cacheMissStreak, 0));
+    const lastTurnCacheExempt = Boolean(o.lastTurnCacheExempt);
     return {
       netTokens, inputTokens, cacheReadTokens, outputTokens, cacheHitPct, hasCacheData,
       lastTurnCacheHitPct, lastTurnCacheTokens, lastTurnInputTokens, lastTurnTotalTokens, cacheMissStreak,
+      lastTurnCacheExempt,
     };
   }
 
@@ -3053,11 +3055,23 @@
         ? `<span class="dot-swatch" style="background:var(--fp-ext)"></span>扩展 <strong>${fmtK(t.groups.ext)}</strong> · `
         : "";
       const grpColorMap = { sys: "var(--fp-sys)", ext: "var(--fp-ext)", tools: "var(--fp-tool)", chat: "var(--fp-chat)" };
-      const grpLabelMap = { "System Prompt": "系统", "Tools": "工具", "Chat Messages": "对话" };
+      const grpLabelMap = {
+        "system prompt": "系统",
+        "tools": "工具",
+        "mcp tools": "MCP 工具",
+        "chat messages": "对话",
+        "rules": "规则",
+        "skills": "技能",
+        "plugins": "插件",
+        "subagents": "子代理",
+        "workflows": "工作流",
+        "agents": "代理",
+        "memory": "记忆",
+      };
       const groupsLineHtml = (Array.isArray(t.rawGroups) && t.rawGroups.length > 0)
         ? t.rawGroups.map((g) => {
             const col = grpColorMap[g.cat] || "var(--fp-ext)";
-            const lbl = grpLabelMap[g.name] || g.name;
+            const lbl = grpLabelMap[String(g.name || "").trim().toLowerCase()] || g.name;
             return `<span class="dot-swatch" style="background:${col}"></span>${esc(lbl)} <strong>${fmtK(g.tokens)}</strong>`;
           }).join(" · ")
         : (
@@ -3073,11 +3087,11 @@
         const pctStr = fmtPctCompact(tu.lastTurnCacheHitPct);
         const showUncached = tu.lastTurnInputTokens > 0 && (tu.lastTurnCacheHitPct < 50 || tu.lastTurnInputTokens >= 40000);
         const uncachedNote = showUncached ? `（重算 ${fmtTok(tu.lastTurnInputTokens)}）` : "";
-        const isColdTurn = tu.lastTurnCacheHitPct < 10 && tu.lastTurnInputTokens >= 40000;
-        lastTurnCacheHtml = isColdTurn
+        const isSustainedCliff = tu.cacheMissStreak >= 2;
+        lastTurnCacheHtml = isSustainedCliff
           ? `<strong class="drawer-warn">${pctStr}${uncachedNote}</strong>`
           : `<strong>${pctStr}${uncachedNote}</strong>`;
-        if (tu.cacheMissStreak >= 2) {
+        if (isSustainedCliff) {
           lastTurnCacheHtml += ` · <span class="drawer-warn">连续未命中 ${tu.cacheMissStreak} 轮</span>`;
         }
       }
@@ -3349,14 +3363,21 @@
           pollNow(true);
         } catch (err) {
           const errData = err && err.data && typeof err.data === "object" ? err.data : null;
+          const errMsg = String((err && err.message) || "");
           if (
             (err && err.status === 409) ||
             (errData && errData.error === "already_running") ||
-            String((err && err.message) || "") === "already_running"
+            errMsg === "already_running"
           ) {
             showStepHint("仍在运行/重试中，请先点击中断步骤");
-          } else if (err && err.message) {
-            showStepHint(`操作失败：${err.message}`, 4000);
+          } else if ((err && err.status === 403) || /http\s*403|permission_denied/i.test(errMsg)) {
+            showStepHint("操作被客户端权限拒绝，请直接在对话窗口操作", 4500);
+          } else if ((err && (err.status === 404 || err.status === 501)) || /http\s*(?:404|501)|unimplemented/i.test(errMsg)) {
+            showStepHint("当前客户端暂不支持该控制接口，请在对话窗口操作", 4500);
+          } else if ((err && err.status >= 500) || /http\s*5\d\d/i.test(errMsg)) {
+            showStepHint("客户端接口暂时不可用，请稍后重试", 4000);
+          } else if (errMsg) {
+            showStepHint(`操作失败：${errMsg.slice(0, 80)}`, 4000);
           }
         } finally {
           setTimeout(() => {
@@ -3633,9 +3654,9 @@
       const pctStr = fmtPctCompact(stu.lastTurnCacheHitPct);
       const showUncached = stu.lastTurnInputTokens > 0 && (stu.lastTurnCacheHitPct < 50 || stu.lastTurnInputTokens >= 40000);
       const uncachedNote = showUncached ? `（重算 ${fmtTok(stu.lastTurnInputTokens)}）` : "";
-      const isCold = stu.lastTurnCacheHitPct < 10 && stu.lastTurnInputTokens >= 40000;
-      lastCachePart = ` · 上轮缓存 ${isCold ? `<strong class="drawer-warn">${pctStr}${uncachedNote}</strong>` : `<strong>${pctStr}${uncachedNote}</strong>`}`;
-      if (stu.cacheMissStreak >= 2) {
+      const isSustainedCliff = stu.cacheMissStreak >= 2;
+      lastCachePart = ` · 上轮缓存 ${isSustainedCliff ? `<strong class="drawer-warn">${pctStr}${uncachedNote}</strong>` : `<strong>${pctStr}${uncachedNote}</strong>`}`;
+      if (isSustainedCliff) {
         lastCachePart += ` <span class="drawer-warn">（连续未命中 ${stu.cacheMissStreak} 轮）</span>`;
       }
     }
@@ -3908,16 +3929,13 @@
       refs.branchBadge.style.display = "none";
     }
     const tu = t.tokenUsage;
-    const isCacheCliff = Boolean(
-      tu.cacheMissStreak >= 2 ||
-      (tu.lastTurnCacheHitPct !== null && tu.lastTurnCacheHitPct !== undefined && tu.lastTurnCacheHitPct < 10 && tu.lastTurnInputTokens >= 40000)
-    );
+    const isCacheCliff = Boolean(tu.cacheMissStreak >= 2);
     const cacheStr = tu.hasCacheData ? `${Math.round(tu.cacheHitPct)}%` : "--";
     setTextIfChanged(refs.usageChip, `${fmtTok(tu.netTokens)} · 缓存 ${cacheStr}${isCacheCliff ? " ↓" : ""}`);
     refs.usageChip.classList.toggle("is-cache-cliff", isCacheCliff);
     refs.usageChip.classList.toggle("has-cache", Boolean(tu.hasCacheData) && !isCacheCliff);
     const usageTip = isCacheCliff
-      ? (tu.cacheMissStreak >= 2 ? `缓存连续未命中 ${tu.cacheMissStreak} 轮，点击查看上下文详情` : "上轮大输入缓存未命中，点击查看上下文详情")
+      ? `缓存连续未命中 ${tu.cacheMissStreak} 轮，点击查看上下文详情`
       : "点击查看上下文与缓存详情";
     if (refs.usageChip.title !== usageTip) refs.usageChip.title = usageTip;
 
