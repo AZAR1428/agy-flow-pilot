@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v3.11.3 (`python -S -B -u` ready)."""
+"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v4.0.0 (`python -S -B -u` ready)."""
 
 from __future__ import annotations
 
@@ -9,14 +9,17 @@ import sys
 sys.dont_write_bytecode = True
 
 import atexit
+import base64
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "3.11.3"
+SERVER_VERSION = "4.0.0"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
 MAX_OUTLINE_FILES = 30
@@ -25,6 +28,8 @@ MAX_GREP_FILE_SIZE = 2_097_152    # 2 MB per-file grep/outline guard
 MAX_STDIO_FRAME_BYTES = 4_194_304 # 4 MB defensive stdio Content-Length / JSONL frame cap
 GREP_WALL_CLOCK_BUDGET_SEC = 12.0 # Hard per-call wall-clock cap to protect single-threaded stdio
 MAX_REGEX_PATTERN_LEN = 1000
+MAX_RG_JSON_EVENTS = 60_000
+MAX_RG_STDOUT_BYTES = 32_000_000
 
 DEFAULT_SKIP_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
@@ -44,23 +49,32 @@ BINARY_EXTENSIONS = frozenset({
 })
 
 DEFAULT_STATS = {
-    "batchReadCalls": 0, "batchReadFiles": 0, "grepCalls": 0, "globCalls": 0,
-    "outlineCalls": 0, "savedSecEstimate": 0.0,
+    "grepCalls": 0,
+    "globCalls": 0,
+    "outlineCalls": 0,
+    "totalCalls": 0,
+    "filesScanned": 0,
+    "rgCalls": 0,
 }
 
 _REGEX_META_CHARS = frozenset("$^.*+?[](){}|\\")
 _INLINE_NO_M_RE = re.compile(r"\(\?[aiLmsux]*-[aiLmsux]*m")
+_RG_BACKREF_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[1-9]")
+_RG_PY_INLINE_FLAG_RE = re.compile(r"\(\?[aiLmsux-]*[La]")
+_RG_COUNT_STATS_SEARCHES_RE = re.compile(r"^\s*(\d+)\s+files?\s+searched\b")
+
 _STATS_MEM_LOCK = threading.Lock()
 _STATS_BUF_LOCK = threading.Lock()
 _STATS_FLUSH_INTERVAL_SEC = 30.0
 _STATS_FLUSH_BATCH_CALLS = 10
 _DEFER_STATS = False
-_PENDING_STATS: dict[str, dict[str, float | int]] = {}
+_PENDING_STATS: dict[str, dict[str, int]] = {}
 _PENDING_STATS_CALLS = 0
 _PENDING_SINCE_MONO = 0.0
 _IO_POOL = None
 _IO_POOL_LOCK = threading.Lock()
-_CFG_CACHE: dict[str, tuple[int, int, dict[str, bool]]] = {}
+
+_WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def _get_io_pool():
@@ -100,138 +114,16 @@ def _parse_bool(val, default: bool) -> bool:
     return default
 
 
-def _check_regex_safety(raw_pat: str) -> str | None:
-    """Static ReDoS guard using stdlib regex AST (re._parser / sre_parse). Returns error text if unsafe."""
-    if len(raw_pat) > MAX_REGEX_PATTERN_LEN:
-        return f"正则表达式过长 ({len(raw_pat)} > {MAX_REGEX_PATTERN_LEN} 字符)，请精简或设 is_regex=false"
-    parser_mod = getattr(re, "_parser", None)
-    if parser_mod is None:
+def _get_grep_budget_sec() -> float:
+    raw = os.environ.get("FAST_IO_GREP_TIMEOUT_SEC", "").strip()
+    if raw:
         try:
-            import sre_parse as parser_mod  # type: ignore[no-redef]
-        except Exception:
-            parser_mod = None
-    if parser_mod is None:
-        return None
-    try:
-        parsed = parser_mod.parse(raw_pat)
-    except Exception:
-        return None
-
-    max_rep = getattr(parser_mod, "MAXREPEAT", 4294967295)
-    op_max = getattr(parser_mod, "MAX_REPEAT", None)
-    op_min = getattr(parser_mod, "MIN_REPEAT", None)
-    op_poss = getattr(parser_mod, "POSSESSIVE_REPEAT", None)
-    op_sub = getattr(parser_mod, "SUBPATTERN", None)
-    op_branch = getattr(parser_mod, "BRANCH", None)
-    op_groupref = getattr(parser_mod, "GROUPREF", None)
-    op_groupref_ex = getattr(parser_mod, "GROUPREF_EXISTS", None)
-    op_any = getattr(parser_mod, "ANY", None)
-    op_lit = getattr(parser_mod, "LITERAL", None)
-    op_in = getattr(parser_mod, "IN", None)
-    op_assert = getattr(parser_mod, "ASSERT", None)
-    op_assert_not = getattr(parser_mod, "ASSERT_NOT", None)
-    repeat_ops = tuple(op for op in (op_max, op_min) if op is not None)
-
-    def _can_be_variable_or_repeat(sub) -> bool:
-        for op, av in sub:
-            if op in repeat_ops:
-                lo, hi, _inner = av
-                if hi == max_rep or hi > lo:
-                    return True
-                if _can_be_variable_or_repeat(_inner):
-                    return True
-            elif op == op_sub:
-                if _can_be_variable_or_repeat(av[3]):
-                    return True
-            elif op == op_branch:
-                if any(_can_be_variable_or_repeat(b) for b in av[1]):
-                    return True
-        return False
-
-    def _branch_head_signature(branch):
-        """Return None if head is broad/wildcard/ambiguous, else frozenset of exact literal char codes."""
-        if not branch:
-            return None
-        op, av = branch[0]
-        if op == op_lit:
-            return frozenset({av})
-        if op == op_sub:
-            return _branch_head_signature(av[3])
-        if op == op_in:
-            # Simple positive character class of literals
-            chars: set[int] = set()
-            for item_op, item_av in av:
-                if item_op == op_lit:
-                    chars.add(item_av)
-                else:
-                    return None
-            return frozenset(chars) if chars else None
-        if op == op_any:
-            return None
-        return None
-
-    def _walk(seq, in_backtrack_repeat: bool, depth: int) -> str | None:
-        if depth > 40:
-            return "正则表达式嵌套层数过深，请精简或设 is_regex=false"
-        for op, av in seq:
-            if op in repeat_ops:
-                lo, hi, inner = av
-                is_unbounded = hi == max_rep
-                if not is_unbounded and hi > 500:
-                    return f"正则量词上限过大 ({{{lo},{hi}}})，易导致回溯卡死；请改写或设 is_regex=false"
-                is_variable = is_unbounded or (hi > lo)
-                if in_backtrack_repeat and (is_variable or hi >= 2):
-                    return "检测到嵌套量词（可能导致指数级 ReDoS 回溯卡死），请改写正则或设 is_regex=false"
-                err = _walk(inner, in_backtrack_repeat or is_variable or (hi >= 2), depth + 1)
-                if err:
-                    return err
-            elif op == op_poss:
-                lo, hi, inner = av
-                if hi != max_rep and hi > 500:
-                    return f"正则量词上限过大 ({{{lo},{hi}}})，请改写或设 is_regex=false"
-                err = _walk(inner, in_backtrack_repeat, depth + 1)
-                if err:
-                    return err
-            elif op == op_sub:
-                err = _walk(av[3], in_backtrack_repeat, depth + 1)
-                if err:
-                    return err
-            elif op == op_branch:
-                branches = av[1]
-                if in_backtrack_repeat and len(branches) >= 2:
-                    if any(len(b) == 0 for b in branches):
-                        return "检测到重复量词内含可空/前缀重叠分支（可能导致 ReDoS 回溯），请改写正则或设 is_regex=false"
-                    sigs = [_branch_head_signature(b) for b in branches]
-                    broad_cnt = sum(1 for s in sigs if s is None)
-                    var_cnt = sum(1 for b in branches if _can_be_variable_or_repeat(b))
-                    if broad_cnt >= 2 or (broad_cnt >= 1 and var_cnt >= 1):
-                        return "检测到重复量词内含模糊/可重叠分支（可能导致 ReDoS 回溯），请改写正则或设 is_regex=false"
-                    seen_chars: set[int] = set()
-                    for s in sigs:
-                        if s is not None:
-                            if seen_chars.intersection(s):
-                                return "检测到重复量词内含首字符重叠分支（可能导致 ReDoS 回溯），请改写正则或设 is_regex=false"
-                            seen_chars.update(s)
-                for b in branches:
-                    err = _walk(b, in_backtrack_repeat, depth + 1)
-                    if err:
-                        return err
-            elif op in (op_groupref, op_groupref_ex):
-                if in_backtrack_repeat:
-                    return "检测到重复量词内含反向引用（可能导致指数级回溯），请改写正则或设 is_regex=false"
-                if op == op_groupref_ex:
-                    for sub_b in (av[1], av[2]):
-                        if sub_b:
-                            err = _walk(sub_b, in_backtrack_repeat, depth + 1)
-                            if err:
-                                return err
-            elif op in (op_assert, op_assert_not):
-                err = _walk(av[1], in_backtrack_repeat, depth + 1)
-                if err:
-                    return err
-        return None
-
-    return _walk(parsed, False, 0)
+            val = float(raw)
+            if 0.2 <= val <= 60.0:
+                return val
+        except ValueError:
+            pass
+    return GREP_WALL_CLOCK_BUDGET_SEC
 
 
 def _utf8_len(s: str) -> int:
@@ -299,40 +191,8 @@ def get_plugin_data_dir() -> str:
     return d or os.path.join(_home_dir(), ".gemini", "antigravity", "plugin_data", "agy-flow-pilot")
 
 
-def load_fast_io_config(plugin_data: str | None = None) -> dict[str, bool]:
-    pdata = plugin_data or get_plugin_data_dir()
-    cfg_path = os.path.join(pdata, "config.json")
-    try:
-        st = os.stat(cfg_path)
-    except OSError:
-        _CFG_CACHE.pop(cfg_path, None)
-        return {"mcpEnabled": True}
-
-    cached = _CFG_CACHE.get(cfg_path)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return dict(cached[2])
-
-    out = {"mcpEnabled": True}
-    try:
-        with open(cfg_path, "rb") as fh:
-            data = json.loads(fh.read().decode("utf-8", errors="replace"))
-        if isinstance(data, dict):
-            fio = data.get("fastIo")
-            if isinstance(fio, dict):
-                if fio.get("mcpEnabled") is not None:
-                    out["mcpEnabled"] = _parse_bool(fio["mcpEnabled"], True)
-            if data.get("fastIoMcpEnabled") is not None:
-                out["mcpEnabled"] = _parse_bool(data["fastIoMcpEnabled"], True)
-        if len(_CFG_CACHE) > 16:
-            _CFG_CACHE.clear()
-        _CFG_CACHE[cfg_path] = (st.st_mtime_ns, st.st_size, dict(out))
-    except Exception:
-        pass
-    return out
-
-
-def _write_stats_deltas(pdata: str, deltas: dict[str, float | int]) -> bool:
-    clean = {k: v for k, v in deltas.items() if k in DEFAULT_STATS and v}
+def _write_stats_deltas(pdata: str, deltas: dict[str, int]) -> bool:
+    clean = {k: int(v) for k, v in deltas.items() if k in DEFAULT_STATS and v}
     if not clean:
         return True
     stats_path = os.path.join(pdata, "fast_io_stats.json")
@@ -369,14 +229,21 @@ def _write_stats_deltas(pdata: str, deltas: dict[str, float | int]) -> bool:
                 with open(stats_path, "rb") as fh:
                     loaded = json.loads(fh.read().decode("utf-8", errors="replace"))
                 if isinstance(loaded, dict):
-                    for k, dv in DEFAULT_STATS.items():
-                        rv = loaded.get(k, dv)
-                        cur[k] = float(rv or 0.0) if isinstance(dv, float) else int(rv or 0)
+                    for k in DEFAULT_STATS:
+                        rv = loaded.get(k, 0)
+                        try:
+                            cur[k] = int(float(rv)) if rv is not None else 0
+                        except (ValueError, TypeError):
+                            cur[k] = 0
+                    if cur["totalCalls"] == 0:
+                        legacy_sum = cur["grepCalls"] + cur["globCalls"] + cur["outlineCalls"]
+                        if legacy_sum > 0:
+                            cur["totalCalls"] = legacy_sum
             except Exception:
                 pass
 
             for k, dv in clean.items():
-                cur[k] = round(float(cur[k]) + float(dv), 2) if isinstance(DEFAULT_STATS[k], float) else int(cur[k]) + int(dv)
+                cur[k] = int(cur[k]) + int(dv)
 
             tmp_path = os.path.join(pdata, f".fast_io_stats.{os.getpid()}.{threading.get_ident()}.tmp")
             with open(tmp_path, "wb") as fh:
@@ -428,7 +295,7 @@ def flush_pending_stats(force: bool = True) -> None:
         _PENDING_STATS = {}
         _PENDING_STATS_CALLS = 0
         _PENDING_SINCE_MONO = 0.0
-    failed: dict[str, dict[str, float | int]] = {}
+    failed: dict[str, dict[str, int]] = {}
     for pd, dl in snapshot.items():
         if not _write_stats_deltas(pd, dl):
             failed[pd] = dl
@@ -439,16 +306,16 @@ def flush_pending_stats(force: bool = True) -> None:
                 for k, v in dl.items():
                     if k not in DEFAULT_STATS:
                         continue
-                    acc[k] = round(float(acc.get(k, 0.0)) + float(v), 2) if isinstance(DEFAULT_STATS[k], float) else int(acc.get(k, 0)) + int(v)
+                    acc[k] = int(acc.get(k, 0)) + int(v)
             if _PENDING_SINCE_MONO <= 0.0:
                 _PENDING_SINCE_MONO = time.monotonic()
 
 
-def update_fast_io_stats(plugin_data: str | None = None, **deltas: float | int) -> None:
+def update_fast_io_stats(plugin_data: str | None = None, **deltas: int) -> None:
     global _PENDING_STATS_CALLS, _PENDING_SINCE_MONO
     if not deltas:
         return
-    clean = {k: v for k, v in deltas.items() if k in DEFAULT_STATS and v}
+    clean = {k: int(v) for k, v in deltas.items() if k in DEFAULT_STATS and v}
     if not clean:
         return
     pdata = plugin_data or get_plugin_data_dir()
@@ -456,7 +323,7 @@ def update_fast_io_stats(plugin_data: str | None = None, **deltas: float | int) 
     with _STATS_BUF_LOCK:
         acc = _PENDING_STATS.setdefault(pdata, {})
         for k, v in clean.items():
-            acc[k] = round(float(acc.get(k, 0.0)) + float(v), 2) if isinstance(DEFAULT_STATS[k], float) else int(acc.get(k, 0)) + int(v)
+            acc[k] = int(acc.get(k, 0)) + int(v)
         _PENDING_STATS_CALLS += 1
         now = time.monotonic()
         if _PENDING_SINCE_MONO <= 0.0:
@@ -548,7 +415,6 @@ def decode_text_bytes(raw: bytes, truncated: bool = False) -> str | None:
                 return buf[: exc.start].decode("utf-8")
             except UnicodeDecodeError:
                 pass
-    # Prefer lossy UTF-8 over GB18030/Latin-1 when file is overwhelmingly valid UTF-8 with few corrupt bytes
     utf8_rep = buf.decode("utf-8", errors="replace")
     rep_cnt = utf8_rep.count("\ufffd")
     if rep_cnt > 0 and rep_cnt <= max(4, len(buf) // 200):
@@ -644,9 +510,7 @@ def _match_glob_pattern(rel_posix: str, name: str, full_posix: str, raw_pat: str
 class _GitIgnoreMatcher:
     def __init__(self, root_dir: str) -> None:
         self.root_dir = os.path.normpath(root_dir)
-        # Ordered ancestor (base_dir, rules) pairs from repo root down to root_dir
         self._base_layers: list[tuple[str, list[tuple[bool, bool, bool, bool, str]]]] = []
-        # Dynamically discovered nested .gitignore inside root_dir subtree: normcase(dir) -> (dir, rules)
         self._nested_layers: dict[str, tuple[str, list[tuple[bool, bool, bool, bool, str]]]] = {}
         self._checked_dirs: set[str] = set()
         candidates: list[tuple[str, str]] = []
@@ -725,16 +589,11 @@ class _GitIgnoreMatcher:
         if rel == "." or rel.startswith("../"):
             return ignored
         ci = os.name == "nt"
-        for neg, dir_only, anchored, has_slash, pat in rules:
+        for neg, dir_only, _anchored, has_slash, pat in rules:
             if dir_only and not is_dir:
                 continue
             if has_slash:
-                if anchored:
-                    matched = bool(_compile_glob_regex(pat, ci).match(rel))
-                elif pat.startswith("**/"):
-                    matched = bool(_compile_glob_regex(pat, ci).match(rel))
-                else:
-                    matched = bool(_compile_glob_regex(pat, ci).match(rel))
+                matched = bool(_compile_glob_regex(pat, ci).match(rel))
             else:
                 matched = bool(_compile_glob_regex(pat, ci).match(name))
             if matched:
@@ -755,7 +614,6 @@ class _GitIgnoreMatcher:
             ignored = self._eval_rules(base_dir, rules, full_path, name, is_dir, ignored)
 
         if self._nested_layers:
-            # Collect nested .gitignore layers along parent chain inside root_dir (shallowest -> deepest)
             anc_layers: list[tuple[str, list[tuple[bool, bool, bool, bool, str]]]] = []
             cur = os.path.dirname(os.path.normpath(full_path))
             root_nc = os.path.normcase(self.root_dir)
@@ -809,7 +667,359 @@ def _extract_path_list(args: dict) -> list[str]:
     return []
 
 
-# --- Tool 1: fast_io_grep ---
+# --- Tool 1: fast_io_grep (ripgrep-accelerated + isolated Python timeout worker fallback) ---
+
+def _find_rg_executable() -> str | None:
+    if _parse_bool(os.environ.get("FAST_IO_DISABLE_RG"), False):
+        return None
+    return shutil.which("rg")
+
+
+def _rg_supports_query(q_str: str, is_regex: bool) -> bool:
+    if "\n" in q_str or "\r" in q_str:
+        return False
+    if not is_regex:
+        return True
+    if any(tok in q_str for tok in ("(?=", "(?!", "(?<=", "(?<!", "(?P=")):
+        return False
+    if _RG_BACKREF_RE.search(q_str) or _RG_PY_INLINE_FLAG_RE.search(q_str):
+        return False
+    return True
+
+
+def _rg_decode_field(obj: dict) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    txt = obj.get("text")
+    if isinstance(txt, str):
+        return txt
+    b64 = obj.get("bytes")
+    if isinstance(b64, str):
+        try:
+            raw = base64.b64decode(b64)
+            return decode_text_bytes(raw) or raw.decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+    return ""
+
+
+def _build_entries_from_rows(
+    fp: str,
+    rows: list[tuple[int, bool, str]],
+    ctx_lines: int,
+) -> list[tuple[int, int, str, int]]:
+    if not rows:
+        return []
+    if ctx_lines == 0:
+        entries: list[tuple[int, int, str, int]] = []
+        for ln, is_hit, lt in rows:
+            if not is_hit:
+                continue
+            if len(lt) > 240:
+                lt = lt[:240] + " ..."
+            entries.append((ln, ln, f"{fp}:{ln}: {lt}", 1))
+        return entries
+
+    # Deduplicate by line number (preferring is_hit=True if somehow duplicated) and sort
+    by_ln: dict[int, tuple[bool, str]] = {}
+    for ln, is_hit, lt in rows:
+        prev = by_ln.get(ln)
+        if prev is None or (is_hit and not prev[0]):
+            by_ln[ln] = (is_hit, lt)
+    ordered = sorted(by_ln.items())
+
+    windows: list[list[tuple[int, bool, str]]] = []
+    for ln, (is_hit, lt) in ordered:
+        if windows and ln <= windows[-1][-1][0] + 1:
+            windows[-1].append((ln, is_hit, lt))
+        else:
+            windows.append([(ln, is_hit, lt)])
+
+    entries = []
+    for wi, win in enumerate(windows):
+        w_lines: list[str] = ["--"] if wi > 0 else []
+        w_hits = 0
+        for ln, is_hit, lt in win:
+            if is_hit:
+                w_hits += 1
+            sep = ":" if is_hit else "-"
+            if len(lt) > 240:
+                lt = lt[:240] + " ..."
+            w_lines.append(f"{fp}{sep}{ln}{sep} {lt}")
+        entries.append((win[0][0], win[-1][0], "\n".join(w_lines), max(1, w_hits)))
+    return entries
+
+
+def _run_rg_single_query(
+    rg_bin: str,
+    q_str: str,
+    rg_targets: list[str],
+    is_regex: bool,
+    case_sensitive: bool,
+    output_mode: str,
+    ctx_lines: int,
+    include_globs: list[str],
+    extra_excl: set[str],
+    per_file_store_cap: int,
+    deadline: float,
+) -> dict:
+    rem = deadline - time.perf_counter()
+    if rem <= 0.05:
+        return {"records": [], "files_searched": 0, "timed_out": True, "fallback": False}
+
+    cmd = [
+        rg_bin,
+        "--no-config",
+        "--hidden",
+        "--max-filesize",
+        "2M",
+        "--color=never",
+    ]
+    if not is_regex:
+        cmd.append("--fixed-strings")
+    cmd.append("--case-sensitive" if case_sensitive else "--ignore-case")
+
+    glob_flag = "--iglob" if os.name == "nt" else "--glob"
+    for g in include_globs:
+        clean_g = g.replace("\\", "/").strip()
+        if clean_g.startswith("./"):
+            clean_g = clean_g[2:]
+        if clean_g:
+            cmd.extend([glob_flag, clean_g])
+    for d in sorted(DEFAULT_SKIP_DIRS | extra_excl):
+        if d:
+            cmd.extend([glob_flag, f"!**/{d}/**"])
+
+    if output_mode == "count":
+        cmd.extend(["--count", "--with-filename", "--no-heading", "--stats", "-e", q_str, "--", *rg_targets])
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=_WIN_NO_WINDOW,
+            )
+        except OSError:
+            return {"records": [], "files_searched": 0, "timed_out": False, "fallback": True}
+
+        try:
+            raw_out, raw_err = proc.communicate(timeout=max(0.2, rem))
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=1.5)
+            except Exception:
+                pass
+            return {"records": [], "files_searched": 0, "timed_out": True, "fallback": False}
+
+        out_text = raw_out.decode("utf-8", errors="replace")
+        err_text = raw_err.decode("utf-8", errors="replace")
+        records: list[dict] = []
+        files_searched = 0
+        in_stats = False
+        for line in out_text.splitlines():
+            if not line.strip():
+                in_stats = True
+                continue
+            if in_stats:
+                ms = _RG_COUNT_STATS_SEARCHES_RE.match(line)
+                if ms:
+                    files_searched = int(ms.group(1))
+                continue
+            if ":" in line:
+                fp_raw, cnt_raw = line.rsplit(":", 1)
+                try:
+                    cnt = int(cnt_raw.strip())
+                except ValueError:
+                    continue
+                fp = os.path.normpath(fp_raw)
+                if os.path.splitext(fp.lower())[1] in BINARY_EXTENSIONS:
+                    continue
+                records.append({"fp": fp, "total_count": cnt, "last_hit_ln": 0, "entries": []})
+
+        if proc.returncode == 2 and not records and ("regex parse error" in err_text.lower() or "pcre2" in err_text.lower()):
+            return {"records": [], "files_searched": 0, "timed_out": False, "fallback": True}
+        records.sort(key=lambda r: r["fp"].lower())
+        return {
+            "records": records,
+            "files_searched": max(files_searched, len(records)),
+            "timed_out": False,
+            "fallback": False,
+        }
+
+    # output_mode in ("matches", "files_only") -> stream rg --json
+    cmd.append("--json")
+    if output_mode == "files_only":
+        cmd.extend(["--max-count", "1"])
+    elif ctx_lines > 0:
+        cmd.extend(["-C", str(ctx_lines)])
+    cmd.extend(["-e", q_str, "--", *rg_targets])
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_WIN_NO_WINDOW,
+        )
+    except OSError:
+        return {"records": [], "files_searched": 0, "timed_out": False, "fallback": True}
+
+    stderr_chunks: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        total_err = 0
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if total_err < 16_384:
+                    stderr_chunks.append(chunk)
+                    total_err += len(chunk)
+        except Exception:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    killed_by_timeout = [False]
+
+    def _kill_proc() -> None:
+        killed_by_timeout[0] = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(max(0.2, rem), _kill_proc)
+    timer.daemon = True
+    timer.start()
+
+    records: list[dict] = []
+    files_searched = 0
+    cur_fp = ""
+    cur_rows: list[tuple[int, bool, str]] = []
+    cur_match_cnt = 0
+    cur_kept_hits = 0
+    cur_last_hit_ln = 0
+    cur_last_kept_hit_ln = 0
+    events_seen = 0
+    bytes_read = 0
+    truncated_stream = False
+
+    def _flush_cur(end_matched_lines: int = 0) -> None:
+        nonlocal cur_fp, cur_rows, cur_match_cnt, cur_kept_hits, cur_last_hit_ln, cur_last_kept_hit_ln
+        total_cnt = max(cur_match_cnt, end_matched_lines)
+        if cur_fp and total_cnt > 0 and os.path.splitext(cur_fp.lower())[1] not in BINARY_EXTENSIONS:
+            if output_mode == "files_only":
+                entries: list[tuple[int, int, str, int]] = []
+            else:
+                entries = _build_entries_from_rows(cur_fp, cur_rows, ctx_lines)
+            if output_mode == "files_only" or entries:
+                records.append({
+                    "fp": cur_fp,
+                    "total_count": total_cnt,
+                    "last_hit_ln": cur_last_hit_ln,
+                    "entries": entries,
+                })
+        cur_fp = ""
+        cur_rows = []
+        cur_match_cnt = 0
+        cur_kept_hits = 0
+        cur_last_hit_ln = 0
+        cur_last_kept_hit_ln = 0
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw_line = proc.stdout.readline()
+            if not raw_line:
+                break
+            bytes_read += len(raw_line)
+            events_seen += 1
+            if events_seen > MAX_RG_JSON_EVENTS or bytes_read > MAX_RG_STDOUT_BYTES:
+                truncated_stream = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+            try:
+                ev = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            data = ev.get("data")
+            if not isinstance(data, dict):
+                continue
+            if ev_type == "begin":
+                _flush_cur()
+                raw_fp = _rg_decode_field(data.get("path") or {})
+                cur_fp = os.path.normpath(raw_fp) if raw_fp else ""
+            elif ev_type == "match":
+                if not cur_fp:
+                    raw_fp = _rg_decode_field(data.get("path") or {})
+                    cur_fp = os.path.normpath(raw_fp) if raw_fp else ""
+                ln = int(data.get("line_number") or 0)
+                cur_match_cnt += 1
+                if ln > cur_last_hit_ln:
+                    cur_last_hit_ln = ln
+                if output_mode == "matches" and cur_kept_hits < per_file_store_cap:
+                    lt = _rg_decode_field(data.get("lines") or {}).rstrip("\r\n")
+                    cur_kept_hits += 1
+                    cur_last_kept_hit_ln = ln
+                    cur_rows.append((ln, True, lt))
+            elif ev_type == "context":
+                if output_mode == "matches":
+                    ln = int(data.get("line_number") or 0)
+                    if cur_kept_hits < per_file_store_cap or (cur_last_kept_hit_ln > 0 and ln <= cur_last_kept_hit_ln + ctx_lines):
+                        lt = _rg_decode_field(data.get("lines") or {}).rstrip("\r\n")
+                        cur_rows.append((ln, False, lt))
+            elif ev_type == "end":
+                st = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+                _flush_cur(int(st.get("matched_lines") or 0))
+            elif ev_type == "summary":
+                st = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+                files_searched = int(st.get("searches") or 0)
+        _flush_cur()
+    finally:
+        timer.cancel()
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        err_thread.join(timeout=1.0)
+
+    err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    if (
+        proc.returncode == 2
+        and not records
+        and not killed_by_timeout[0]
+        and not truncated_stream
+        and ("regex parse error" in err_text.lower() or "pcre2" in err_text.lower())
+    ):
+        return {"records": [], "files_searched": 0, "timed_out": False, "fallback": True}
+
+    records.sort(key=lambda r: r["fp"].lower())
+    return {
+        "records": records,
+        "files_searched": max(files_searched, len(records)),
+        "timed_out": killed_by_timeout[0],
+        "fallback": False,
+    }
+
 
 def _collect_search_files(
     targets: list[str],
@@ -945,212 +1155,21 @@ def _extract_grep_queries(args: dict) -> tuple[list[str], int]:
     return raw_list[:MAX_GREP_QUERIES], dropped
 
 
-def _render_grep_single_query(
-    file_records: list[dict],
-    output_mode: str,
-    max_matches: int,
-    budget: int,
-    section_header: str,
-) -> str:
-    hdr_bytes = _utf8_len(section_header) + 1 if section_header else 0
-    if not file_records:
-        return section_header
-
-    body_budget = max(0, budget - hdr_bytes)
-
-    if output_mode == "files_only":
-        lines_out: list[str] = []
-        used = 0
-        foot_reserve = 78
-        omitted = 0
-        for idx, rec in enumerate(file_records):
-            line = rec["fp"]
-            b = _utf8_len(line) + 1
-            rem_after = len(file_records) - idx - 1
-            limit = body_budget - (foot_reserve if rem_after > 0 else 0)
-            if used + b > limit and lines_out:
-                omitted = len(file_records) - idx
-                break
-            if used + b > body_budget:
-                omitted = len(file_records) - idx
-                break
-            lines_out.append(line)
-            used += b
-        if omitted > 0:
-            lines_out.append(f"... [+{omitted} more matched files omitted (8.8KB cap); narrow paths/include_glob]")
-        body = "\n".join(lines_out)
-        return f"{section_header}\n{body}" if section_header else body
-
-    if output_mode == "count":
-        ordered = sorted(file_records, key=lambda r: (-r["total_count"], r["fp"].lower()))
-        lines_out = []
-        used = 0
-        foot_reserve = 78
-        omitted = 0
-        for idx, rec in enumerate(ordered):
-            line = f"{rec['fp']}: {rec['total_count']}"
-            b = _utf8_len(line) + 1
-            rem_after = len(ordered) - idx - 1
-            limit = body_budget - (foot_reserve if rem_after > 0 else 0)
-            if used + b > limit and lines_out:
-                omitted = len(ordered) - idx
-                break
-            if used + b > body_budget:
-                omitted = len(ordered) - idx
-                break
-            lines_out.append(line)
-            used += b
-        if omitted > 0:
-            lines_out.append(f"... [+{omitted} more matched files omitted (8.8KB cap)]")
-        body = "\n".join(lines_out)
-        return f"{section_header}\n{body}" if section_header else body
-
-    # output_mode == "matches": two-phase fair per-file budgeting
-    # Phase 1: guarantee every matched file gets its first match before extra hits fill remaining budget
-    foot_reserve = 105
-    p1_chunks: list[tuple[int, str, int]] = []  # (rec_idx, first_text, bytes)
-    p1_used = 0
-    omitted_files: list[dict] = []
-
-    for idx, rec in enumerate(file_records):
-        first_txt = rec["entries"][0][2]
-        b = _utf8_len(first_txt) + 1
-        rem_files = len(file_records) - idx - 1
-        limit = body_budget - (foot_reserve if rem_files > 0 else 0)
-        if p1_used + b > limit and p1_chunks:
-            omitted_files = file_records[idx:]
-            break
-        if p1_used + b > body_budget:
-            if not p1_chunks and body_budget > 48:
-                clipped = _clip_utf8_bytes(first_txt, body_budget - 4) + " ..."
-                p1_chunks.append((idx, clipped, _utf8_len(clipped) + 1))
-                p1_used += p1_chunks[-1][2]
-                omitted_files = file_records[idx + 1 :]
-            else:
-                omitted_files = file_records[idx:]
-            break
-        p1_chunks.append((idx, first_txt, b))
-        p1_used += b
-
-    if omitted_files:
-        out_parts = [txt for _, txt, _ in p1_chunks]
-        rem_hits = sum(r["total_count"] for r in omitted_files)
-        out_parts.append(
-            f"... [+{len(omitted_files)} more matched files ({rem_hits} hits) omitted (8.8KB cap); use output_mode=\"files_only\" or narrow paths]"
-        )
-        body = "\n".join(out_parts)
-        return f"{section_header}\n{body}" if section_header else body
-
-    # All matched files got their first match! Reserve note budget for files with >1 hit, then water-fill extra hits.
-    per_file_shown: list[list[str]] = [[txt] for _, txt, _ in p1_chunks]
-    per_file_shown_hits: list[int] = [file_records[i]["entries"][0][3] for i in range(len(file_records))]
-    total_shown_hits = sum(per_file_shown_hits)
-
-    extra_indices: list[int] = []
-    extra_needs: list[int] = []
-    note_reserve_total = 0
-    for idx, rec in enumerate(file_records):
-        if rec["total_count"] > per_file_shown_hits[idx]:
-            note_reserve_total += 74
-        if len(rec["entries"]) > 1:
-            extra_indices.append(idx)
-            extra_needs.append(sum(_utf8_len(e[2]) + 1 for e in rec["entries"][1:]))
-
-    rem_for_extra = max(0, body_budget - p1_used - min(note_reserve_total, max(0, body_budget - p1_used) // 2))
-    if extra_indices and rem_for_extra > 0 and total_shown_hits < max_matches:
-        extra_budgets = _compute_water_fill_budgets(extra_needs, rem_for_extra)
-        for pos, f_idx in enumerate(extra_indices):
-            fb = extra_budgets[pos]
-            used_f = 0
-            rec = file_records[f_idx]
-            for e_start, e_end, e_txt, e_cnt in rec["entries"][1:]:
-                if total_shown_hits >= max_matches:
-                    break
-                b = _utf8_len(e_txt) + 1
-                if used_f + b > fb:
-                    break
-                per_file_shown[f_idx].append(e_txt)
-                per_file_shown_hits[f_idx] += e_cnt
-                total_shown_hits += e_cnt
-                used_f += b
-
-    # Assemble per-file blocks with concise per-file continuation hints if hits remain
-    out_parts: list[str] = []
-    used_final = 0
-    omitted_summary_files = 0
-    omitted_summary_hits = 0
-    for idx, rec in enumerate(file_records):
-        chunk = "\n".join(per_file_shown[idx])
-        out_parts.append(chunk)
-        used_final += _utf8_len(chunk) + 1
-        rem_in_file = rec["total_count"] - per_file_shown_hits[idx]
-        if rem_in_file > 0:
-            shown_e_cnt = len(per_file_shown[idx])
-            if shown_e_cnt < len(rec["entries"]):
-                next_ln = rec["entries"][shown_e_cnt][0]
-            else:
-                next_ln = rec["entries"][-1][1] + 1
-            last_ln = max(next_ln, rec["last_hit_ln"])
-            hint = f"  ... [+{rem_in_file} more in {os.path.basename(rec['fp'])}; read_file L{next_ln}-L{min(last_ln, next_ln + 799)}]"
-            hb = _utf8_len(hint) + 1
-            if used_final + hb <= body_budget - 60:
-                out_parts.append(hint)
-                used_final += hb
-            else:
-                omitted_summary_files += 1
-                omitted_summary_hits += rem_in_file
-
-    if omitted_summary_files > 0:
-        out_parts.append(
-            f"... [+{omitted_summary_hits} additional hits across {omitted_summary_files} files omitted (8.8KB cap); use read_file or narrow pattern]"
-        )
-
-    body = "\n".join(out_parts)
-    return f"{section_header}\n{body}" if section_header else body
-
-
-def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
-    t0 = time.perf_counter()
-    query_list, dropped_queries = _extract_grep_queries(args)
-    if not query_list:
-        return "参数错误：请提供非空的 pattern 字符串或 queries 字符串数组（最多 15 条）", True
-
-    targets = _extract_path_list(args)
-    if not targets:
-        return "参数错误：请提供 paths 搜索目录或文件列表", True
-
-    raw_mode = str(args.get("output_mode") or "matches").strip().lower()
-    mode_map = {
-        "matches": "matches",
-        "content": "matches",
-        "files_only": "files_only",
-        "files_with_matches": "files_only",
-        "count": "count",
-    }
-    output_mode = mode_map.get(raw_mode)
-    if output_mode is None:
-        return f'参数错误：无效的 output_mode="{raw_mode}"，仅支持 "matches"、"files_only"、"count"', True
-
-    is_regex = _parse_bool(args.get("is_regex"), True)
-    case_sensitive = _parse_bool(args.get("case_sensitive"), True)
-    ctx_lines = _safe_int(args.get("context_lines"), 0, 0, 5)
-    max_matches = _safe_int(args.get("max_matches"), 120, 1, 400)
-    include_globs = _expand_glob_patterns(str(args.get("include_glob") or ""))
-    raw_excl = args.get("exclude_dirs")
-    extra_excl = {str(d).strip().lower() for d in raw_excl if isinstance(d, str)} if isinstance(raw_excl, list) else set()
-
+def _compile_python_queries(
+    query_list: list[str],
+    is_regex: bool,
+    case_sensitive: bool,
+) -> tuple[list[tuple[str, re.Pattern, re.Pattern, str, bool, bool, bool]], str]:
     compiled: list[tuple[str, re.Pattern, re.Pattern, str, bool, bool, bool]] = []
     flags = 0 if case_sensitive else re.IGNORECASE
     for q_str in query_list:
-        if is_regex:
-            unsafe_reason = _check_regex_safety(q_str)
-            if unsafe_reason:
-                return f'正则表达式安全拦截 ({q_str!r}): {unsafe_reason}', True
+        if len(q_str) > MAX_REGEX_PATTERN_LEN:
+            return [], f"检索表达式过长 ({len(q_str)} > {MAX_REGEX_PATTERN_LEN} 字符)，请精简或设 is_regex=false"
         raw_pat = q_str if is_regex else re.escape(q_str)
         try:
             rx = re.compile(raw_pat, flags)
         except re.error as exc:
-            return f'正则表达式语法错误 ({q_str!r}): {exc}（若需纯字面量搜索请设 is_regex=false）', True
+            return [], f"正则表达式语法错误 ({q_str!r}): {exc}（若需纯字面量搜索请设 is_regex=false）"
         is_pure_lit = (not is_regex) or (not _REGEX_META_CHARS.intersection(q_str))
         lit_needle = q_str if (is_pure_lit and case_sensitive and "\n" not in q_str and "\r" not in q_str) else ""
         if lit_needle or is_pure_lit:
@@ -1177,14 +1196,20 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
                 needs_lf = ("$" in q_str) or ("^" in q_str)
                 has_lookaround = ("(?=" in q_str) or ("(?<=" in q_str)
         compiled.append((q_str, rx, pre_rx, lit_needle, can_prefilter, needs_lf, has_lookaround))
+    return compiled, ""
 
-    files, path_errors, collect_meta = _collect_search_files(targets, include_globs, extra_excl)
-    if not files and path_errors:
-        return _enforce_hard_cap("搜索路径校验未通过:\n" + "\n".join(f"- {e}" for e in path_errors), MAX_OUTPUT_BYTES), True
 
+def _run_python_grep_core(
+    files: list[str],
+    compiled: list[tuple[str, re.Pattern, re.Pattern, str, bool, bool, bool]],
+    output_mode: str,
+    ctx_lines: int,
+    max_matches: int,
+    deadline: float,
+    use_pool: bool = True,
+) -> tuple[list[list[dict]], int, bool]:
     per_file_store_cap = min(max_matches, 60)
     is_files_only = output_mode == "files_only"
-    deadline = t0 + GREP_WALL_CLOCK_BUDGET_SEC
     timed_out_flag = [False]
     scanned_count = [0]
 
@@ -1206,7 +1231,6 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
             lf_text: str | None = None
             has_cr = "\r" in text
             has_exotic_nl = ("\x0c" in text) or ("\x0b" in text) or ("\u2028" in text) or ("\u2029" in text)
-            # Detect minified / giant single-line files to avoid full-buffer regex stalls
             is_minified = len(text) > 16_384 and (text.count("\n") * 4096 < len(text))
 
             for qi, (_, _rx, pre_rx, lit_needle, can_prefilter, needs_lf, has_lookaround) in enumerate(compiled):
@@ -1294,7 +1318,6 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
                         out_hits.append((qi, {"fp": fp, "total_count": cnt, "last_hit_ln": last_ln, "entries": []}))
                     continue
 
-                # output_mode == "matches"
                 kept_hits: list[int] = []
                 total_in_file = 0
                 last_hit_ln = 0
@@ -1345,7 +1368,7 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
         except Exception:
             return []
 
-    if len(files) <= 24:
+    if not use_pool or len(files) <= 24:
         scanned = []
         for fp in files:
             if time.perf_counter() > deadline:
@@ -1365,9 +1388,475 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
     for file_hit_list in scanned:
         for qi, rec in file_hit_list:
             per_query_records[qi].append(rec)
+    for recs in per_query_records:
+        recs.sort(key=lambda r: r["fp"].lower())
+    return per_query_records, scanned_count[0], timed_out_flag[0]
+
+
+def _run_python_grep_isolated(
+    files: list[str],
+    query_list: list[str],
+    is_regex: bool,
+    case_sensitive: bool,
+    output_mode: str,
+    ctx_lines: int,
+    max_matches: int,
+    budget_sec: float,
+) -> tuple[list[list[dict]], int, bool, bool, str]:
+    """Run Python regex grep inside an isolated hard-timeout subprocess so catastrophic backtracking can be killed."""
+    payload = json.dumps(
+        {
+            "files": files,
+            "queries": query_list,
+            "is_regex": is_regex,
+            "case_sensitive": case_sensitive,
+            "output_mode": output_mode,
+            "context_lines": ctx_lines,
+            "max_matches": max_matches,
+            "budget_sec": max(0.2, budget_sec),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    cmd = [sys.executable, "-S", "-B", os.path.abspath(__file__), "--_worker-grep"]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_WIN_NO_WINDOW,
+        )
+    except OSError as exc:
+        return [[] for _ in query_list], 0, False, False, f"无法启动隔离正则工作进程: {exc}"
+
+    try:
+        raw_out, raw_err = proc.communicate(input=payload, timeout=max(0.25, budget_sec))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=1.5)
+        except Exception:
+            pass
+        return [[] for _ in query_list], 0, True, True, ""
+
+    if proc.returncode != 0:
+        err_txt = raw_err.decode("utf-8", errors="replace").strip()
+        return [[] for _ in query_list], 0, False, False, err_txt or f"隔离正则工作进程异常退出 (code={proc.returncode})"
+
+    try:
+        res = json.loads(raw_out.decode("utf-8", errors="replace"))
+        if not isinstance(res, dict) or not res.get("ok"):
+            return [[] for _ in query_list], 0, False, False, str(res.get("error") or "隔离正则工作进程返回格式错误")
+        return (
+            res.get("per_query_records") or [[] for _ in query_list],
+            int(res.get("scanned_count") or 0),
+            bool(res.get("timed_out")),
+            False,
+            "",
+        )
+    except Exception as exc:
+        return [[] for _ in query_list], 0, False, False, f"隔离正则工作进程输出解析失败: {exc}"
+
+
+def _run_worker_grep_main() -> int:
+    try:
+        raw = sys.stdin.buffer.read()
+        req = json.loads(raw.decode("utf-8", errors="replace"))
+        files = req.get("files") or []
+        query_list = req.get("queries") or []
+        is_regex = bool(req.get("is_regex", True))
+        case_sensitive = bool(req.get("case_sensitive", True))
+        output_mode = str(req.get("output_mode") or "matches")
+        ctx_lines = int(req.get("context_lines") or 0)
+        max_matches = int(req.get("max_matches") or 120)
+        budget_sec = float(req.get("budget_sec") or GREP_WALL_CLOCK_BUDGET_SEC)
+
+        compiled, err = _compile_python_queries(query_list, is_regex, case_sensitive)
+        if err:
+            out = {"ok": False, "error": err}
+        else:
+            deadline = time.perf_counter() + max(0.2, budget_sec)
+            per_q, scanned, timed_out = _run_python_grep_core(
+                files, compiled, output_mode, ctx_lines, max_matches, deadline, use_pool=False
+            )
+            out = {
+                "ok": True,
+                "per_query_records": per_q,
+                "scanned_count": scanned,
+                "timed_out": timed_out,
+            }
+        sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        sys.stdout.buffer.flush()
+        return 0
+    except Exception as exc:
+        err_obj = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            sys.stdout.buffer.write(json.dumps(err_obj, ensure_ascii=False).encode("utf-8"))
+            sys.stdout.buffer.flush()
+        except Exception:
+            pass
+        return 1
+
+
+def _render_grep_single_query(
+    file_records: list[dict],
+    output_mode: str,
+    max_matches: int,
+    budget: int,
+    section_header: str,
+) -> str:
+    hdr_bytes = _utf8_len(section_header) + 1 if section_header else 0
+    if not file_records:
+        return section_header
+
+    body_budget = max(0, budget - hdr_bytes)
+
+    if output_mode == "files_only":
+        lines_out: list[str] = []
+        used = 0
+        foot_reserve = 78
+        omitted = 0
+        for idx, rec in enumerate(file_records):
+            line = rec["fp"]
+            b = _utf8_len(line) + 1
+            rem_after = len(file_records) - idx - 1
+            limit = body_budget - (foot_reserve if rem_after > 0 else 0)
+            if used + b > limit and lines_out:
+                omitted = len(file_records) - idx
+                break
+            if used + b > body_budget:
+                omitted = len(file_records) - idx
+                break
+            lines_out.append(line)
+            used += b
+        if omitted > 0:
+            lines_out.append(f"... [+{omitted} more matched files omitted (8.8KB cap); narrow paths/include_glob]")
+        body = "\n".join(lines_out)
+        return f"{section_header}\n{body}" if section_header else body
+
+    if output_mode == "count":
+        ordered = sorted(file_records, key=lambda r: (-r["total_count"], r["fp"].lower()))
+        lines_out = []
+        used = 0
+        foot_reserve = 78
+        omitted = 0
+        for idx, rec in enumerate(ordered):
+            line = f"{rec['fp']}: {rec['total_count']}"
+            b = _utf8_len(line) + 1
+            rem_after = len(ordered) - idx - 1
+            limit = body_budget - (foot_reserve if rem_after > 0 else 0)
+            if used + b > limit and lines_out:
+                omitted = len(ordered) - idx
+                break
+            if used + b > body_budget:
+                omitted = len(ordered) - idx
+                break
+            lines_out.append(line)
+            used += b
+        if omitted > 0:
+            lines_out.append(f"... [+{omitted} more matched files omitted (8.8KB cap)]")
+        body = "\n".join(lines_out)
+        return f"{section_header}\n{body}" if section_header else body
+
+    # output_mode == "matches": two-phase fair per-file budgeting
+    foot_reserve = 105
+    p1_chunks: list[tuple[int, str, int]] = []
+    p1_used = 0
+    omitted_files: list[dict] = []
+
+    for idx, rec in enumerate(file_records):
+        first_txt = rec["entries"][0][2]
+        b = _utf8_len(first_txt) + 1
+        rem_files = len(file_records) - idx - 1
+        limit = body_budget - (foot_reserve if rem_files > 0 else 0)
+        if p1_used + b > limit and p1_chunks:
+            omitted_files = file_records[idx:]
+            break
+        if p1_used + b > body_budget:
+            if not p1_chunks and body_budget > 48:
+                clipped = _clip_utf8_bytes(first_txt, body_budget - 4) + " ..."
+                p1_chunks.append((idx, clipped, _utf8_len(clipped) + 1))
+                p1_used += p1_chunks[-1][2]
+                omitted_files = file_records[idx + 1 :]
+            else:
+                omitted_files = file_records[idx:]
+            break
+        p1_chunks.append((idx, first_txt, b))
+        p1_used += b
+
+    if omitted_files:
+        out_parts = [txt for _, txt, _ in p1_chunks]
+        rem_hits = sum(r["total_count"] for r in omitted_files)
+        out_parts.append(
+            f"... [+{len(omitted_files)} more matched files ({rem_hits} hits) omitted (8.8KB cap); use output_mode=\"files_only\" or narrow paths]"
+        )
+        body = "\n".join(out_parts)
+        return f"{section_header}\n{body}" if section_header else body
+
+    per_file_shown: list[list[str]] = [[txt] for _, txt, _ in p1_chunks]
+    per_file_shown_hits: list[int] = [file_records[i]["entries"][0][3] for i in range(len(file_records))]
+    total_shown_hits = sum(per_file_shown_hits)
+
+    extra_indices: list[int] = []
+    extra_needs: list[int] = []
+    note_reserve_total = 0
+    for idx, rec in enumerate(file_records):
+        if rec["total_count"] > per_file_shown_hits[idx]:
+            note_reserve_total += 74
+        if len(rec["entries"]) > 1:
+            extra_indices.append(idx)
+            extra_needs.append(sum(_utf8_len(e[2]) + 1 for e in rec["entries"][1:]))
+
+    rem_for_extra = max(0, body_budget - p1_used - min(note_reserve_total, max(0, body_budget - p1_used) // 2))
+    if extra_indices and rem_for_extra > 0 and total_shown_hits < max_matches:
+        extra_budgets = _compute_water_fill_budgets(extra_needs, rem_for_extra)
+        for pos, f_idx in enumerate(extra_indices):
+            fb = extra_budgets[pos]
+            used_f = 0
+            rec = file_records[f_idx]
+            for _e_start, _e_end, e_txt, e_cnt in rec["entries"][1:]:
+                if total_shown_hits >= max_matches:
+                    break
+                b = _utf8_len(e_txt) + 1
+                if used_f + b > fb:
+                    break
+                per_file_shown[f_idx].append(e_txt)
+                per_file_shown_hits[f_idx] += e_cnt
+                total_shown_hits += e_cnt
+                used_f += b
+
+    out_parts: list[str] = []
+    used_final = 0
+    omitted_summary_files = 0
+    omitted_summary_hits = 0
+    for idx, rec in enumerate(file_records):
+        chunk = "\n".join(per_file_shown[idx])
+        out_parts.append(chunk)
+        used_final += _utf8_len(chunk) + 1
+        rem_in_file = rec["total_count"] - per_file_shown_hits[idx]
+        if rem_in_file > 0:
+            shown_e_cnt = len(per_file_shown[idx])
+            if shown_e_cnt < len(rec["entries"]):
+                next_ln = rec["entries"][shown_e_cnt][0]
+            else:
+                next_ln = rec["entries"][-1][1] + 1
+            last_ln = max(next_ln, rec["last_hit_ln"])
+            hint = f"  ... [+{rem_in_file} more in {os.path.basename(rec['fp'])}; read_file L{next_ln}-L{min(last_ln, next_ln + 799)}]"
+            hb = _utf8_len(hint) + 1
+            if used_final + hb <= body_budget - 60:
+                out_parts.append(hint)
+                used_final += hb
+            else:
+                omitted_summary_files += 1
+                omitted_summary_hits += rem_in_file
+
+    if omitted_summary_files > 0:
+        out_parts.append(
+            f"... [+{omitted_summary_hits} additional hits across {omitted_summary_files} files omitted (8.8KB cap); use read_file or narrow pattern]"
+        )
+
+    body = "\n".join(out_parts)
+    return f"{section_header}\n{body}" if section_header else body
+
+
+def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
+    t0 = time.perf_counter()
+    query_list, dropped_queries = _extract_grep_queries(args)
+    if not query_list:
+        return "参数错误：请提供非空的 pattern 字符串或 queries 字符串数组（最多 15 条）", True
+
+    targets = _extract_path_list(args)
+    if not targets:
+        return "参数错误：请提供 paths 搜索目录或文件列表", True
+
+    raw_mode = str(args.get("output_mode") or "matches").strip().lower()
+    mode_map = {
+        "matches": "matches",
+        "content": "matches",
+        "files_only": "files_only",
+        "files_with_matches": "files_only",
+        "count": "count",
+    }
+    output_mode = mode_map.get(raw_mode)
+    if output_mode is None:
+        return f'参数错误：无效的 output_mode="{raw_mode}"，仅支持 "matches"、"files_only"、"count"', True
+
+    is_regex = _parse_bool(args.get("is_regex"), True)
+    case_sensitive = _parse_bool(args.get("case_sensitive"), True)
+    ctx_lines = _safe_int(args.get("context_lines"), 0, 0, 5)
+    max_matches = _safe_int(args.get("max_matches"), 120, 1, 400)
+    include_globs = _expand_glob_patterns(str(args.get("include_glob") or ""))
+    raw_excl = args.get("exclude_dirs")
+    extra_excl = {str(d).strip().lower() for d in raw_excl if isinstance(d, str)} if isinstance(raw_excl, list) else set()
+
+    compiled, comp_err = _compile_python_queries(query_list, is_regex, case_sensitive)
+    if comp_err:
+        return comp_err, True
+
+    budget_sec = _get_grep_budget_sec()
+    deadline = t0 + budget_sec
+    per_file_store_cap = min(max_matches, 60)
+
+    # Validate targets once up front (blocks C:\ and user home dir for both rg and Python paths)
+    valid_targets: list[str] = []
+    path_errors: list[str] = []
+    skipped_explicit_large = 0
+    for raw_t in targets:
+        ok, norm, err = check_safe_local_path(raw_t, allow_directory=True)
+        if not ok:
+            path_errors.append(f"{raw_t}: {err}")
+            continue
+        if not os.path.exists(norm):
+            path_errors.append(f"{norm}: 路径不存在")
+            continue
+        if os.path.isdir(norm):
+            root_ok, root_err = _check_safe_scan_root(norm)
+            if not root_ok:
+                path_errors.append(root_err)
+                continue
+            valid_targets.append(norm)
+        elif os.path.isfile(norm):
+            name = os.path.basename(norm)
+            if os.path.splitext(name.lower())[1] in BINARY_EXTENSIONS:
+                continue
+            try:
+                sz = os.path.getsize(norm)
+            except OSError:
+                sz = 0
+            if sz > MAX_GREP_FILE_SIZE:
+                skipped_explicit_large += 1
+                continue
+            if sz <= 0:
+                continue
+            if include_globs:
+                norm_p = norm.replace("\\", "/")
+                if not any(_match_glob_pattern(name, name, norm_p, g) for g in include_globs):
+                    continue
+            valid_targets.append(norm)
+
+    if not valid_targets and path_errors:
+        return _enforce_hard_cap("搜索路径校验未通过:\n" + "\n".join(f"- {e}" for e in path_errors), MAX_OUTPUT_BYTES), True
+
+    per_query_records: list[list[dict]] = [[] for _ in query_list]
+    total_files_scanned = 0
+    total_candidate_files = 0
+    timed_out = False
+    killed_by_worker_timeout = False
+    used_rg = False
+    collect_meta = {"skipped_large": skipped_explicit_large, "hit_max_files": False, "max_files": 4000}
+
+    rg_bin = _find_rg_executable()
+    rg_indices: list[int] = []
+    py_indices: list[int] = []
+    if rg_bin and valid_targets:
+        for qi, q_str in enumerate(query_list):
+            if _rg_supports_query(q_str, is_regex):
+                rg_indices.append(qi)
+            else:
+                py_indices.append(qi)
+    else:
+        py_indices = list(range(len(query_list)))
+
+    if rg_indices and valid_targets:
+        def _run_one_rg(qi: int) -> tuple[int, dict]:
+            res = _run_rg_single_query(
+                rg_bin,
+                query_list[qi],
+                valid_targets,
+                is_regex,
+                case_sensitive,
+                output_mode,
+                ctx_lines,
+                include_globs,
+                extra_excl,
+                per_file_store_cap,
+                deadline,
+            )
+            return qi, res
+
+        if len(rg_indices) == 1:
+            rg_results = [_run_one_rg(rg_indices[0])]
+        else:
+            pool = _get_io_pool()
+            rg_results = list(pool.map(_run_one_rg, rg_indices))
+
+        for qi, res in rg_results:
+            if res.get("fallback"):
+                py_indices.append(qi)
+                continue
+            used_rg = True
+            per_query_records[qi] = res.get("records") or []
+            fs = int(res.get("files_searched") or 0)
+            if fs > total_files_scanned:
+                total_files_scanned = fs
+            if res.get("timed_out"):
+                timed_out = True
+        total_candidate_files = total_files_scanned
+
+    if py_indices and valid_targets:
+        py_indices.sort()
+        files, py_path_errors, py_meta = _collect_search_files(valid_targets, include_globs, extra_excl)
+        for pe in py_path_errors:
+            if pe not in path_errors:
+                path_errors.append(pe)
+        collect_meta["skipped_large"] = max(collect_meta["skipped_large"], py_meta["skipped_large"])
+        collect_meta["hit_max_files"] = py_meta["hit_max_files"]
+        collect_meta["max_files"] = py_meta["max_files"]
+        total_candidate_files = max(total_candidate_files, len(files))
+
+        if files:
+            sub_queries = [query_list[qi] for qi in py_indices]
+            sub_compiled = [compiled[qi] for qi in py_indices]
+            needs_isolated_regex = is_regex and any(bool(_REGEX_META_CHARS.intersection(q)) for q in sub_queries)
+            if needs_isolated_regex:
+                rem_budget = max(0.25, deadline - time.perf_counter())
+                sub_recs, py_scanned, py_to, worker_killed, worker_err = _run_python_grep_isolated(
+                    files,
+                    sub_queries,
+                    is_regex,
+                    case_sensitive,
+                    output_mode,
+                    ctx_lines,
+                    max_matches,
+                    rem_budget,
+                )
+                if worker_err:
+                    return f"正则检索失败: {worker_err}", True
+                if py_to:
+                    timed_out = True
+                if worker_killed:
+                    killed_by_worker_timeout = True
+                total_files_scanned = max(total_files_scanned, py_scanned)
+                for pos, qi in enumerate(py_indices):
+                    per_query_records[qi] = sub_recs[pos]
+            else:
+                sub_recs, py_scanned, py_to = _run_python_grep_core(
+                    files,
+                    sub_compiled,
+                    output_mode,
+                    ctx_lines,
+                    max_matches,
+                    deadline,
+                    use_pool=True,
+                )
+                if py_to:
+                    timed_out = True
+                total_files_scanned = max(total_files_scanned, py_scanned)
+                for pos, qi in enumerate(py_indices):
+                    per_query_records[qi] = sub_recs[pos]
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    update_fast_io_stats(plugin_data, grepCalls=1, savedSecEstimate=round(2.2 + max(0, len(compiled) - 1) * 1.6, 2))
+    update_fast_io_stats(
+        plugin_data,
+        grepCalls=1,
+        totalCalls=1,
+        filesScanned=total_files_scanned,
+        rgCalls=(1 if used_rg else 0),
+    )
 
     warn_lines: list[str] = []
     if path_errors:
@@ -1378,28 +1867,34 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
         warn_lines.append(f"[提示：跳过 {collect_meta['skipped_large']} 个超过 2MB 的大文件；如需检索大文件请缩小范围或直接 read_file]")
     if collect_meta["hit_max_files"]:
         warn_lines.append(f"[提示：候选文件已达 {collect_meta['max_files']} 上限（存在未扫描文件）；请缩小 paths 或加 include_glob]")
-    if timed_out_flag[0]:
-        warn_lines.append(f"[警告：检索触达 {GREP_WALL_CLOCK_BUDGET_SEC:.0f}s 超时护栏，已扫描 {scanned_count[0]}/{len(files)} 个文件；请缩小 paths/include_glob 或设 is_regex=false]")
+    if killed_by_worker_timeout:
+        warn_lines.append(
+            f"[警告：正则检索触发 {budget_sec:.1f}s 隔离进程硬超时并已强杀（可能存在指数级回溯）；请改写正则、设 is_regex=false 或缩小 paths/include_glob]"
+        )
+    elif timed_out:
+        warn_lines.append(
+            f"[警告：检索触达 {budget_sec:.1f}s 超时护栏，已扫描 {total_files_scanned}/{max(total_candidate_files, total_files_scanned)} 个文件；请缩小 paths/include_glob 或设 is_regex=false]"
+        )
     warn_prefix = ("\n".join(warn_lines) + "\n") if warn_lines else ""
     mode_tag = f" · mode={output_mode}" if output_mode != "matches" else ""
+    engine_tag = " · rg" if used_rg else ""
+    file_denom = max(total_candidate_files, total_files_scanned)
 
-    if len(compiled) == 1:
+    if len(query_list) == 1:
         recs = per_query_records[0]
         total_hits = sum(r["total_count"] for r in recs)
-        top_hdr = f"{warn_prefix}[{total_hits} matches in {len(recs)}/{len(files)} files{mode_tag} · {elapsed_ms:.1f}ms]"
+        top_hdr = f"{warn_prefix}[{total_hits} matches in {len(recs)}/{file_denom} files{engine_tag}{mode_tag} · {elapsed_ms:.1f}ms]"
         if not recs:
             return _enforce_hard_cap(top_hdr, MAX_OUTPUT_BYTES), False
         avail = MAX_OUTPUT_BYTES - _utf8_len(top_hdr) - 4
         body = _render_grep_single_query(recs, output_mode, max_matches, avail, "")
         return _enforce_hard_cap(f"{top_hdr}\n{body}", MAX_OUTPUT_BYTES), False
 
-    # Multi-query fair water-fill across queries
     grand_hits = sum(sum(r["total_count"] for r in q_recs) for q_recs in per_query_records)
-    top_hdr = f"{warn_prefix}[{len(compiled)} queries · {grand_hits} matches across {len(files)} files{mode_tag} · {elapsed_ms:.1f}ms]"
+    top_hdr = f"{warn_prefix}[{len(query_list)} queries · {grand_hits} matches across {file_denom} files{engine_tag}{mode_tag} · {elapsed_ms:.1f}ms]"
     sec_headers: list[str] = []
     q_needs: list[int] = []
-    for qi, q_entry in enumerate(compiled):
-        q_str = q_entry[0]
+    for qi, q_str in enumerate(query_list):
         recs = per_query_records[qi]
         q_total = sum(r["total_count"] for r in recs)
         q_disp = q_str if len(q_str) <= 60 else (q_str[:57] + "...")
@@ -1414,68 +1909,17 @@ def handle_grep(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
         else:
             q_needs.append(_utf8_len(sh) + 1 + sum(sum(_utf8_len(e[2]) + 1 for e in r["entries"]) for r in recs))
 
-    sep_total = max(0, len(compiled) - 1) * 2
+    sep_total = max(0, len(query_list) - 1) * 2
     avail_all = max(0, MAX_OUTPUT_BYTES - _utf8_len(top_hdr) - 1 - sep_total - 16)
     q_budgets = _compute_water_fill_budgets(q_needs, avail_all)
 
     sections: list[str] = []
-    for qi in range(len(compiled)):
+    for qi in range(len(query_list)):
         sections.append(_render_grep_single_query(per_query_records[qi], output_mode, max_matches, q_budgets[qi], sec_headers[qi]))
     return _enforce_hard_cap(top_hdr + "\n" + "\n\n".join(sections), MAX_OUTPUT_BYTES), False
 
 
-# --- Tool 3: fast_io_glob_tree ---
-
-def _fuzzy_score(query: str, rel_path: str, filename: str) -> int | None:
-    q = query.strip().lower()
-    if not q:
-        return 0
-    rel_l = rel_path.lower()
-    name_l = filename.lower()
-    tokens = [t for t in q.split() if t]
-    if not tokens:
-        return 0
-
-    total_score = 0
-    for tok in tokens:
-        pos = name_l.find(tok)
-        if pos >= 0:
-            total_score += 120 + len(tok) * 10 - pos * 2
-            if name_l == tok:
-                total_score += 180
-            continue
-        pos_rel = rel_l.find(tok)
-        if pos_rel >= 0:
-            total_score += 70 + len(tok) * 6 - pos_rel
-            continue
-
-        # Subsequence match against rel_path (preferring basename & word boundaries)
-        ti = 0
-        t_len = len(tok)
-        streak = 0
-        sub_score = 0
-        name_start = len(rel_l) - len(name_l)
-        for idx, ch in enumerate(rel_l):
-            if ch == tok[ti]:
-                streak += 1
-                sub_score += 10 + (streak - 1) * 8
-                if idx >= name_start:
-                    sub_score += 8
-                if idx == 0 or rel_l[idx - 1] in "/_-. " or (rel_path[idx].isupper() and rel_path[idx - 1].islower()):
-                    sub_score += 14
-                ti += 1
-                if ti == t_len:
-                    break
-            else:
-                streak = 0
-        if ti < t_len:
-            return None
-        total_score += sub_score
-
-    # Prefer shorter, shallower paths on ties
-    total_score -= len(rel_path) // 2 + rel_path.count("/") * 3
-    return total_score
-
+# --- Tool 2: fast_io_glob_tree ---
 
 def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, bool]:
     t0 = time.perf_counter()
@@ -1491,125 +1935,66 @@ def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, b
     if not root_ok:
         return root_err, True
 
-    raw_fuzzy = args.get("fuzzy")
     raw_pattern = str(args.get("pattern") or "").strip()
-    if isinstance(raw_fuzzy, bool):
-        fuzzy_query = raw_pattern if raw_fuzzy else ""
-        globs = [] if raw_fuzzy else _expand_glob_patterns(raw_pattern)
-    else:
-        fuzzy_query = str(raw_fuzzy or "").strip()
-        globs = _expand_glob_patterns(raw_pattern)
+    globs = _expand_glob_patterns(raw_pattern)
 
-    if globs:
-        import fnmatch
-
-    default_depth = 8 if fuzzy_query else 4
-    max_depth = _safe_int(args.get("max_depth"), default_depth, 1, 12)
-    max_entries = _safe_int(args.get("max_entries"), 80 if fuzzy_query else 200, 1, 500)
+    max_depth = _safe_int(args.get("max_depth"), 4, 1, 12)
+    max_entries = _safe_int(args.get("max_entries"), 200, 1, 500)
 
     gi = _GitIgnoreMatcher(root)
     entries_out: list[str] = []
     truncated_by_entries = False
+    scanned_files = 0
 
-    if fuzzy_query:
-        scored: list[tuple[int, str, int]] = []
-        scanned_limit = 6000
-        scanned_files = 0
-
-        def _walk_fuzzy(cur_dir: str, depth: int) -> None:
-            nonlocal scanned_files
-            if depth > max_depth or scanned_files >= scanned_limit:
+    def _walk(cur_dir: str, depth: int) -> None:
+        nonlocal truncated_by_entries, scanned_files
+        if depth > max_depth or len(entries_out) >= max_entries:
+            if len(entries_out) >= max_entries:
+                truncated_by_entries = True
+            return
+        gi.ensure_dir_loaded(cur_dir)
+        try:
+            with os.scandir(cur_dir) as it:
+                items = list(it)
+        except OSError:
+            return
+        items.sort(key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        for entry in items:
+            if len(entries_out) >= max_entries:
+                truncated_by_entries = True
                 return
-            gi.ensure_dir_loaded(cur_dir)
             try:
-                with os.scandir(cur_dir) as it:
-                    items = list(it)
-            except OSError:
-                return
-            items.sort(key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
-            for entry in items:
-                if scanned_files >= scanned_limit:
-                    return
-                try:
-                    if entry.is_symlink():
-                        continue
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                    if gi.is_ignored(entry.path, entry.name, is_dir, skip_binary=False):
-                        continue
+                if entry.is_symlink():
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if gi.is_ignored(entry.path, entry.name, is_dir, skip_binary=False):
+                    continue
+                rel = os.path.relpath(entry.path, root).replace("\\", "/")
+                if not is_dir:
+                    scanned_files += 1
+                if globs:
                     if is_dir:
-                        _walk_fuzzy(entry.path, depth + 1)
-                    else:
-                        scanned_files += 1
-                        rel = os.path.relpath(entry.path, root).replace("\\", "/")
-                        if globs and not any(
-                            _match_glob_pattern(rel, entry.name, "", g) for g in globs
-                        ):
-                            continue
-                        sc = _fuzzy_score(fuzzy_query, rel, entry.name)
-                        if sc is not None:
-                            scored.append((sc, rel, entry.stat(follow_symlinks=False).st_size))
-                except OSError:
-                    continue
-
-        _walk_fuzzy(root, 1)
-        scored.sort(key=lambda item: (-item[0], len(item[1]), item[1].lower()))
-        total_matched = len(scored)
-        if total_matched > max_entries:
-            truncated_by_entries = True
-        entries_out = [f"{rel}  ({_fmt_size(sz)})" for _, rel, sz in scored[:max_entries]]
-        extra_omitted_count = max(0, total_matched - len(entries_out))
-    else:
-        extra_omitted_count = 0
-
-        def _walk(cur_dir: str, depth: int) -> None:
-            nonlocal truncated_by_entries
-            if depth > max_depth or len(entries_out) >= max_entries:
-                if len(entries_out) >= max_entries:
-                    truncated_by_entries = True
-                return
-            gi.ensure_dir_loaded(cur_dir)
-            try:
-                with os.scandir(cur_dir) as it:
-                    items = list(it)
-            except OSError:
-                return
-            items.sort(key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
-            for entry in items:
-                if len(entries_out) >= max_entries:
-                    truncated_by_entries = True
-                    return
-                try:
-                    if entry.is_symlink():
-                        continue
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                    if gi.is_ignored(entry.path, entry.name, is_dir, skip_binary=False):
-                        continue
-                    rel = os.path.relpath(entry.path, root).replace("\\", "/")
-                    if globs:
-                        if is_dir:
-                            _walk(entry.path, depth + 1)
-                        elif any(_match_glob_pattern(rel, entry.name, "", g) for g in globs):
-                            entries_out.append(f"{rel}  ({_fmt_size(entry.stat(follow_symlinks=False).st_size)})")
-                    elif is_dir:
-                        entries_out.append(f"{rel}/")
                         _walk(entry.path, depth + 1)
-                    else:
+                    elif any(_match_glob_pattern(rel, entry.name, "", g) for g in globs):
                         entries_out.append(f"{rel}  ({_fmt_size(entry.stat(follow_symlinks=False).st_size)})")
-                except OSError:
-                    continue
+                elif is_dir:
+                    entries_out.append(f"{rel}/")
+                    _walk(entry.path, depth + 1)
+                else:
+                    entries_out.append(f"{rel}  ({_fmt_size(entry.stat(follow_symlinks=False).st_size)})")
+            except OSError:
+                continue
 
-        _walk(root, 1)
+    _walk(root, 1)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    update_fast_io_stats(plugin_data, globCalls=1, savedSecEstimate=2.0)
+    update_fast_io_stats(plugin_data, globCalls=1, totalCalls=1, filesScanned=scanned_files)
 
-    mode_lbl = f' fuzzy="{fuzzy_query[:40]}"' if fuzzy_query else ""
     if not entries_out:
-        header = f"=== {root} [0 entries{mode_lbl} · {elapsed_ms:.1f}ms] ==="
+        header = f"=== {root} [0 entries · {elapsed_ms:.1f}ms] ==="
         return _enforce_hard_cap(f"{header}\n(无匹配条目)", MAX_OUTPUT_BYTES), False
 
-    # Enforce 8,800 B hard cap cleanly
-    est_hdr = f"=== {root} [{len(entries_out)} entries{mode_lbl} (truncated at {max_entries}) · {elapsed_ms:.1f}ms] ==="
+    est_hdr = f"=== {root} [{len(entries_out)} entries (truncated at {max_entries}) · {elapsed_ms:.1f}ms] ==="
     foot_reserve = 100
     body_budget = max(0, MAX_OUTPUT_BYTES - _utf8_len(est_hdr) - 2)
 
@@ -1635,31 +2020,34 @@ def handle_glob_tree(args: dict, plugin_data: str | None = None) -> tuple[str, b
     elif truncated_by_entries:
         trunc_tag = f" (capped at {max_entries})"
 
-    header = f"=== {root} [{len(kept)} entries{mode_lbl}{trunc_tag} · {elapsed_ms:.1f}ms] ==="
+    header = f"=== {root} [{len(kept)} entries{trunc_tag} · {elapsed_ms:.1f}ms] ==="
     footer = ""
-    total_omitted = byte_omitted + extra_omitted_count
     if byte_omitted > 0 or truncated_by_entries:
-        more_txt = f"+{total_omitted} more" if total_omitted > 0 else "more"
-        footer = f"\n... [truncated ({more_txt} entries); narrow root_path, set pattern/fuzzy, or lower max_depth]"
+        more_txt = f"+{byte_omitted} more" if byte_omitted > 0 else "more"
+        footer = f"\n... [truncated ({more_txt} entries); narrow root_path, set pattern, or lower max_depth]"
     return _enforce_hard_cap(header + "\n" + "\n".join(kept) + footer, MAX_OUTPUT_BYTES), False
 
 
-# --- Tool 4: fast_io_outline ---
+# --- Tool 3: fast_io_outline (pagination + symbol drilldown + HTML script-first) ---
+
+# Symbol tuple: (level: int, display_line: str, start_line: int, end_line: int, symbol_name: str)
+_SymbolItem = tuple[int, str, int, int, str]
 
 _PY_FALLBACK_RE = re.compile(r"^(\s*)(async\s+def|def|class)\s+([A-Za-z_]\w*)\s*(\([^)\r\n]*\))?", re.MULTILINE)
 
 
-def _outline_python(text: str) -> list[tuple[int, str, int]]:
+def _outline_python(text: str) -> list[_SymbolItem]:
     import ast
 
-    out: list[tuple[int, str, int]] = []
+    out: list[_SymbolItem] = []
     try:
         tree = ast.parse(text)
     except SyntaxError:
         for m in _PY_FALLBACK_RE.finditer(text):
             ln = text.count("\n", 0, m.start()) + 1
             indent_lvl = 0 if len(m.group(1)) == 0 else 1
-            out.append((indent_lvl, f"{'  ' * (len(m.group(1)) // 4)}[L{ln}] {m.group(2)} {m.group(3)}{m.group(4) or ''}", ln))
+            name = m.group(3)
+            out.append((indent_lvl, f"{'  ' * (len(m.group(1)) // 4)}[L{ln}] {m.group(2)} {name}{m.group(4) or ''}", ln, ln, name))
         return out
 
     def _args(a) -> str:
@@ -1672,29 +2060,30 @@ def _outline_python(text: str) -> list[tuple[int, str, int]]:
         return f"({', '.join(ns[:6])}{', ...' if len(ns) > 6 else ''})"
 
     for node in tree.body:
-        el = getattr(node, "end_lineno", node.lineno)
+        el = getattr(node, "end_lineno", node.lineno) or node.lineno
         if isinstance(node, ast.ClassDef):
-            out.append((0, f"[L{node.lineno}-L{el}] class {node.name}", node.lineno))
+            out.append((0, f"[L{node.lineno}-L{el}] class {node.name}", node.lineno, el, node.name))
             for ch in node.body:
                 if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     kw = "async def" if isinstance(ch, ast.AsyncFunctionDef) else "def"
-                    out.append((1, f"  [L{ch.lineno}-L{getattr(ch, 'end_lineno', ch.lineno)}] {kw} {ch.name}{_args(ch.args)}", ch.lineno))
+                    cel = getattr(ch, "end_lineno", ch.lineno) or ch.lineno
+                    out.append((1, f"  [L{ch.lineno}-L{cel}] {kw} {ch.name}{_args(ch.args)}", ch.lineno, cel, f"{node.name}.{ch.name}"))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             kw = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-            out.append((0, f"[L{node.lineno}-L{el}] {kw} {node.name}{_args(node.args)}", node.lineno))
+            out.append((0, f"[L{node.lineno}-L{el}] {kw} {node.name}{_args(node.args)}", node.lineno, el, node.name))
         elif isinstance(node, ast.Assign):
             for t in node.targets:
                 if isinstance(t, ast.Name) and t.id.isupper() and len(t.id) >= 3:
-                    out.append((0, f"[L{node.lineno}-L{el}] const {t.id}", node.lineno))
+                    out.append((0, f"[L{node.lineno}-L{el}] const {t.id}", node.lineno, el, t.id))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id.isupper() and len(node.target.id) >= 3:
-            out.append((0, f"[L{node.lineno}-L{el}] const {node.target.id}", node.lineno))
+            out.append((0, f"[L{node.lineno}-L{el}] const {node.target.id}", node.lineno, el, node.target.id))
     del tree
     return out
 
 
 def _find_brace_block_end(lines: list[str], start_idx: int) -> int:
     depth, entered = 0, False
-    for idx in range(start_idx, min(len(lines), start_idx + 1200)):
+    for idx in range(start_idx, min(len(lines), start_idx + 2000)):
         ln = lines[idx]
         opens, closes = ln.count("{"), ln.count("}")
         if not opens and not closes:
@@ -1723,15 +2112,16 @@ _JS_TS_PATTERNS = (
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(class|interface|type|enum)\s+([A-Za-z_$][\w$]*)"),
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\("),
     re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"),
+    re.compile(r"^\s*export\s+(?:default\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b"),
     re.compile(r"^(?:\s{2,8}|\t)(?:public\s+|private\s+|protected\s+|static\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*(?::\s*[^{]+)?\{"),
 )
 _JS_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "return", "sizeof", "typeof", "function"})
 
 
-def _outline_js_ts(lines: list[str], line_offset: int = 0) -> list[tuple[int, str, int]]:
-    out: list[tuple[int, str, int]] = []
+def _outline_js_ts(lines: list[str], line_offset: int = 0) -> list[_SymbolItem]:
+    out: list[_SymbolItem] = []
     for idx, line in enumerate(lines):
-        if len(out) >= 180:
+        if len(out) >= 2000:
             break
         s = line.rstrip()
         if not s or s.lstrip().startswith(("//", "/*", "*")):
@@ -1741,25 +2131,36 @@ def _outline_js_ts(lines: list[str], line_offset: int = 0) -> list[tuple[int, st
         m0 = _JS_TS_PATTERNS[0].match(s)
         if m0:
             el = (_find_brace_block_end(lines, idx) if "{" in s else idx + 1) + line_offset
-            out.append((0 if indent == 0 else 1, f"[L{ln1}-L{el}] {m0.group(1)} {m0.group(2)}", ln1))
+            name = m0.group(2)
+            out.append((0 if indent == 0 else 1, f"[L{ln1}-L{el}] {m0.group(1)} {name}", ln1, el, name))
             continue
         if "function" in s:
             m1 = _JS_TS_PATTERNS[1].match(s)
             if m1:
                 el = _find_brace_block_end(lines, idx) + line_offset
-                out.append((0 if indent == 0 else 1, f"[L{ln1}-L{el}] {'async function' if m1.group(1) else 'function'} {m1.group(2)}()", ln1))
+                name = m1.group(2)
+                out.append((0 if indent == 0 else 1, f"[L{ln1}-L{el}] {'async function' if m1.group(1) else 'function'} {name}()", ln1, el, name))
                 continue
         if "=>" in s:
             m2 = _JS_TS_PATTERNS[2].match(s)
             if m2:
                 el = (_find_brace_block_end(lines, idx) if "{" in s else idx + 1) + line_offset
-                out.append((0 if indent == 0 else 1, f"[L{ln1}-L{el}] const {m2.group(1)} =>", ln1))
+                name = m2.group(1)
+                out.append((0 if indent == 0 else 1, f"[L{ln1}-L{el}] const {name} =>", ln1, el, name))
+                continue
+        if "export" in s:
+            m_exp = _JS_TS_PATTERNS[3].match(s)
+            if m_exp:
+                el = (_find_brace_block_end(lines, idx) if "{" in s else idx + 1) + line_offset
+                name = m_exp.group(1)
+                out.append((0 if indent == 0 else 1, f"[L{ln1}-L{el}] export {name}", ln1, el, name))
                 continue
         if "(" in s and "{" in s:
-            m3 = _JS_TS_PATTERNS[3].match(s)
+            m3 = _JS_TS_PATTERNS[4].match(s)
             if m3 and m3.group(1) not in _JS_KEYWORDS:
                 el = _find_brace_block_end(lines, idx) + line_offset
-                out.append((1, f"  [L{ln1}-L{el}] method {m3.group(1)}()", ln1))
+                name = m3.group(1)
+                out.append((1, f"  [L{ln1}-L{el}] method {name}()", ln1, el, name))
     return out
 
 
@@ -1775,10 +2176,10 @@ _CS_MODIFIER_HEADS = frozenset({
 })
 
 
-def _outline_csharp(lines: list[str]) -> list[tuple[int, str, int]]:
-    out: list[tuple[int, str, int]] = []
+def _outline_csharp(lines: list[str]) -> list[_SymbolItem]:
+    out: list[_SymbolItem] = []
     for idx, line in enumerate(lines):
-        if len(out) >= 180:
+        if len(out) >= 2000:
             break
         s = line.strip()
         if not s or s[0] in ("/", "[", "#", "{", "}"):
@@ -1787,18 +2188,24 @@ def _outline_csharp(lines: list[str]) -> list[tuple[int, str, int]]:
         if ft == "namespace":
             mn = _CS_NAMESPACE_RE.match(line)
             if mn:
-                out.append((0, f"[L{idx + 1}-L{_find_brace_block_end(lines, idx)}] namespace {mn.group(1)}", idx + 1))
+                el = _find_brace_block_end(lines, idx)
+                name = mn.group(1)
+                out.append((0, f"[L{idx + 1}-L{el}] namespace {name}", idx + 1, el, name))
                 continue
         if any(kw in s for kw in _CS_TYPE_KEYWORDS):
             mt = _CS_TYPE_RE.match(line)
             if mt:
-                out.append((0, f"[L{idx + 1}-L{_find_brace_block_end(lines, idx)}] {mt.group(1)} {mt.group(2)}", idx + 1))
+                el = _find_brace_block_end(lines, idx)
+                name = mt.group(2)
+                out.append((0, f"[L{idx + 1}-L{el}] {mt.group(1)} {name}", idx + 1, el, name))
                 continue
         if "(" in s and ft in _CS_MODIFIER_HEADS:
             mm = _CS_METHOD_RE.match(line)
             if mm and mm.group(1) not in _JS_KEYWORDS:
                 has_body = ("{" in s) or (not s.endswith(";") and idx + 1 < len(lines) and "{" in lines[idx + 1])
-                out.append((1, f"  [L{idx + 1}-L{_find_brace_block_end(lines, idx) if has_body else idx + 1}] {mm.group(1)}()", idx + 1))
+                el = _find_brace_block_end(lines, idx) if has_body else (idx + 1)
+                name = mm.group(1)
+                out.append((1, f"  [L{idx + 1}-L{el}] {name}()", idx + 1, el, name))
     return out
 
 
@@ -1807,6 +2214,7 @@ _RS_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(m
 _MD_HEAD_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 _HTML_TAG_RE = re.compile(r"<\s*(style|script|template|header|section|footer|main|nav)\b([^>]*)>", re.IGNORECASE)
 _HTML_ID_RE = re.compile(r'\bid\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+_HTML_SRC_RE = re.compile(r'\bsrc\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
 _VUE_SFC_TAG_RE = re.compile(r"^<\s*(template|script|style)\b([^>]*)>", re.IGNORECASE)
 _VUE_TMPL_OPEN_RE = re.compile(r"<\s*template\b[^>]*>", re.IGNORECASE)
 _VUE_TMPL_CLOSE_RE = re.compile(r"</\s*template\b[^>]*>", re.IGNORECASE)
@@ -1815,22 +2223,27 @@ _YAML_KEY_RE = re.compile(r'^([ \t]*)([A-Za-z0-9_.\-/]+|"[^"]+"|\'[^\']+\')\s*:(
 _LINE_RANGE_SHIFT_RE = re.compile(r"\[L(\d+)-L(\d+)\]")
 
 
-def _outline_go_or_rust(lines: list[str], is_go: bool) -> list[tuple[int, str, int]]:
-    out: list[tuple[int, str, int]] = []
+def _outline_go_or_rust(lines: list[str], is_go: bool) -> list[_SymbolItem]:
+    out: list[_SymbolItem] = []
     rx = _GO_RE if is_go else _RS_RE
     for idx, line in enumerate(lines):
-        if len(out) >= 180:
+        if len(out) >= 2000:
             break
         m = rx.match(line)
         if m:
             indent = len(line) - len(line.lstrip(" \t"))
             el = _find_brace_block_end(lines, idx) if "{" in line else idx + 1
-            lbl = (f"type {m.group(1)} {m.group(2)}" if m.group(1) else f"func {m.group(3)}()") if is_go else f"{m.group(1)} {m.group(2)}"
-            out.append((0 if indent == 0 else 1, f"[L{idx + 1}-L{el}] {lbl}", idx + 1))
+            if is_go:
+                name = m.group(1) or m.group(3)
+                lbl = f"type {m.group(1)} {m.group(2)}" if m.group(1) else f"func {m.group(3)}()"
+            else:
+                name = m.group(2)
+                lbl = f"{m.group(1)} {name}"
+            out.append((0 if indent == 0 else 1, f"[L{idx + 1}-L{el}] {lbl}", idx + 1, el, name))
     return out
 
 
-def _outline_markdown(lines: list[str]) -> list[tuple[int, str, int]]:
+def _outline_markdown(lines: list[str]) -> list[_SymbolItem]:
     in_fence, headings = False, []
     for idx, line in enumerate(lines):
         if line.lstrip().startswith(("```", "~~~")):
@@ -1839,18 +2252,18 @@ def _outline_markdown(lines: list[str]) -> list[tuple[int, str, int]]:
             m = _MD_HEAD_RE.match(line)
             if m:
                 headings.append((idx + 1, len(m.group(1)), m.group(2)))
-    out: list[tuple[int, str, int]] = []
+    out: list[_SymbolItem] = []
     for i, (ln, lvl, title) in enumerate(headings):
         end_ln = next((nl - 1 for nl, nlvl, _ in headings[i + 1 :] if nlvl <= lvl), len(lines))
         prio = 0 if lvl <= 2 else 1
-        out.append((prio, f"{'  ' * (lvl - 1)}[L{ln}-L{end_ln}] {'#' * lvl} {title}", ln))
+        out.append((prio, f"{'  ' * (lvl - 1)}[L{ln}-L{end_ln}] {'#' * lvl} {title}", ln, end_ln, title))
     return out
 
 
-def _outline_css(lines: list[str]) -> list[tuple[int, str, int]]:
-    out: list[tuple[int, str, int]] = []
+def _outline_css(lines: list[str]) -> list[_SymbolItem]:
+    out: list[_SymbolItem] = []
     for idx, line in enumerate(lines):
-        if len(out) >= 140:
+        if len(out) >= 1000:
             break
         s = line.strip()
         if not s or s.startswith(("/*", "*", "//", "--")) or (":" in s and not s.startswith((":root", "@media", "@keyframes")) and not s.endswith("{")):
@@ -1859,39 +2272,79 @@ def _outline_css(lines: list[str]) -> list[tuple[int, str, int]]:
             sel = s[:-1].strip()
             if sel:
                 indent = len(line) - len(line.lstrip(" \t"))
-                out.append((0 if indent == 0 else 1, f"[L{idx + 1}-L{_find_brace_block_end(lines, idx)}] {sel[:90]}", idx + 1))
+                el = _find_brace_block_end(lines, idx)
+                out.append((0 if indent == 0 else 1, f"[L{idx + 1}-L{el}] {sel[:90]}", idx + 1, el, sel[:90]))
     return out
 
 
-def _outline_html(lines: list[str]) -> list[tuple[int, str, int]]:
-    out: list[tuple[int, str, int]] = []
-    idx, total = 0, len(lines)
+def _outline_html(lines: list[str]) -> list[_SymbolItem]:
+    """HTML outline prioritizing <script> JS functions/classes/exports FIRST, then compact structural & <style> summary."""
+    script_syms: list[_SymbolItem] = []
+    struct_syms: list[_SymbolItem] = []
+    style_syms: list[_SymbolItem] = []
+
+    idx, col, total = 0, 0, len(lines)
     while idx < total:
-        m = _HTML_TAG_RE.search(lines[idx])
+        line = lines[idx]
+        m = _HTML_TAG_RE.search(line, col)
         if not m:
             idx += 1
+            col = 0
             continue
         tag = m.group(1).lower()
-        mid = _HTML_ID_RE.search(m.group(2) or "")
+        attrs = m.group(2) or ""
+        mid = _HTML_ID_RE.search(attrs)
+        msrc = _HTML_SRC_RE.search(attrs) if tag == "script" else None
         close_needle = f"</{tag}"
-        end_idx = next((j for j in range(idx, total) if close_needle in lines[j].lower()), idx)
-        out.append((0, f"[L{idx + 1}-L{end_idx + 1}] <{tag}{f'#{mid.group(1)}' if mid else ''}>", idx + 1))
-        if tag == "script" and end_idx > idx + 1:
-            for lvl, sym, sln in _outline_js_ts(lines[idx + 1 : end_idx], line_offset=idx + 1)[:120]:
-                out.append((lvl + 1, "  " + sym, sln))
-            idx = end_idx + 1
-        elif tag == "style" and end_idx > idx + 1:
-            off = idx + 1
-            for lvl, csym, cln in _outline_css(lines[off:end_idx])[:30]:
-                shifted = _LINE_RANGE_SHIFT_RE.sub(lambda mm: f"[L{int(mm.group(1)) + off}-L{int(mm.group(2)) + off}]", csym)
-                out.append((lvl + 1, "  " + shifted, cln + off))
-            idx = end_idx + 1
+
+        # Search for matching closing tag starting after opening tag on current line
+        end_idx = idx
+        next_col = m.end()
+        same_pos = line.lower().find(close_needle, m.end())
+        if same_pos >= 0:
+            gt = line.find(">", same_pos)
+            next_col = (gt + 1) if gt >= 0 else len(line)
         else:
-            idx += 1
-    return out
+            found_close = False
+            for j in range(idx + 1, total):
+                cpos = lines[j].lower().find(close_needle)
+                if cpos >= 0:
+                    end_idx = j
+                    gt = lines[j].find(">", cpos)
+                    next_col = (gt + 1) if gt >= 0 else len(lines[j])
+                    found_close = True
+                    break
+            if not found_close:
+                end_idx = idx
+                next_col = m.end()
+
+        s_ln, e_ln = idx + 1, end_idx + 1
+        if tag == "script":
+            tag_meta = f"#{mid.group(1)}" if mid else (f' src="{msrc.group(1)}"' if msrc else "")
+            script_syms.append((0, f"[L{s_ln}-L{e_ln}] <script{tag_meta}>", s_ln, e_ln, f"script{tag_meta}"))
+            if end_idx > idx + 1:
+                for lvl, sym_txt, sln, sel, sname in _outline_js_ts(lines[idx + 1 : end_idx], line_offset=idx + 1):
+                    script_syms.append((lvl, "  " + sym_txt, sln, sel, sname))
+            idx = end_idx
+            col = next_col
+        elif tag == "style":
+            if end_idx > idx + 1:
+                style_slice = lines[idx + 1 : end_idx]
+                rule_cnt = max(len(_outline_css(style_slice)), sum(sl.count("{") for sl in style_slice))
+            else:
+                rule_cnt = 0
+            style_syms.append((2, f"[L{s_ln}-L{e_ln}] <style> ({rule_cnt} rules)", s_ln, e_ln, "style"))
+            idx = end_idx
+            col = next_col
+        else:
+            id_suf = f"#{mid.group(1)}" if mid else ""
+            struct_syms.append((2, f"[L{s_ln}-L{e_ln}] <{tag}{id_suf}>", s_ln, e_ln, f"{tag}{id_suf}"))
+            col = m.end()
+
+    return script_syms + struct_syms + style_syms
 
 
-def _outline_json(lines: list[str], text: str) -> list[tuple[int, str, int]]:
+def _outline_json(lines: list[str], text: str) -> list[_SymbolItem]:
     stripped = text.lstrip()
     if not stripped:
         return []
@@ -1920,12 +2373,12 @@ def _outline_json(lines: list[str], text: str) -> list[tuple[int, str, int]]:
 
     if stripped.startswith("["):
         cnt_lbl = f" ({root_array_len} items)" if root_array_len is not None else ""
-        return [(0, f"[L1-L{max(1, len(lines))}] [root array]{cnt_lbl}", 1)]
+        end_ln = max(1, len(lines))
+        return [(0, f"[L1-L{end_ln}] [root array]{cnt_lbl}", 1, end_ln, "root")]
     if not stripped.startswith("{"):
         return []
 
-    # Lightweight depth-1 scanner for exact [Lstart-Lend] of every top-level JSON key
-    out: list[tuple[int, str, int]] = []
+    out: list[_SymbolItem] = []
     n = len(text)
     i = 0
     ln = 1
@@ -1942,11 +2395,12 @@ def _outline_json(lines: list[str], text: str) -> list[tuple[int, str, int]]:
         nonlocal cur_key, cur_val_type
         if cur_key is not None:
             vmeta = parsed_meta.get(cur_key) or cur_val_type or "value"
-            out.append((0, f'[L{cur_key_line}-L{max(cur_key_line, end_ln)}] "{cur_key}" ({vmeta})', cur_key_line))
+            el = max(cur_key_line, end_ln)
+            out.append((0, f'[L{cur_key_line}-L{el}] "{cur_key}" ({vmeta})', cur_key_line, el, cur_key))
             cur_key = None
             cur_val_type = ""
 
-    while i < n and len(out) < 200:
+    while i < n and len(out) < 1000:
         ch = text[i]
         if ch == "\n":
             ln += 1
@@ -1962,7 +2416,6 @@ def _outline_json(lines: list[str], text: str) -> list[tuple[int, str, int]]:
 
         if ch == '"':
             if depth == 1 and expect_key:
-                # Capture key literal
                 start_q = i + 1
                 k_ln = ln
                 j = start_q
@@ -2028,12 +2481,12 @@ def _outline_json(lines: list[str], text: str) -> list[tuple[int, str, int]]:
             await_val_type = False
         i += 1
 
-    if cur_key is not None and len(out) < 200:
+    if cur_key is not None and len(out) < 1000:
         _finish_key(ln)
     return out
 
 
-def _outline_yaml(lines: list[str]) -> list[tuple[int, str, int]]:
+def _outline_yaml(lines: list[str]) -> list[_SymbolItem]:
     top_entries: list[tuple[int, str, str]] = []
     sub_entries: list[tuple[int, str]] = []
     block_indent: int | None = None
@@ -2066,10 +2519,10 @@ def _outline_yaml(lines: list[str]) -> list[tuple[int, str, int]]:
                 clean_v = val.split(" #", 1)[0].strip()
                 preview = f": {clean_v[:36]}{'...' if len(clean_v) > 36 else ''}" if clean_v else ""
             top_entries.append((idx + 1, key, preview))
-        elif ind_len in (2, 4) and len(sub_entries) < 160:
+        elif ind_len in (2, 4) and len(sub_entries) < 400:
             sub_entries.append((idx + 1, key))
 
-    out: list[tuple[int, str, int]] = []
+    out: list[_SymbolItem] = []
     sub_idx = 0
     total_lines = len(lines)
     for i, (ln, key, preview) in enumerate(top_entries):
@@ -2077,17 +2530,18 @@ def _outline_yaml(lines: list[str]) -> list[tuple[int, str, int]]:
         end_ln = next_top_ln - 1
         while end_ln > ln and (not lines[end_ln - 1].strip() or lines[end_ln - 1].strip().startswith("#")):
             end_ln -= 1
-        out.append((0, f"[L{ln}-L{max(ln, end_ln)}] {key}{preview}", ln))
+        el = max(ln, end_ln)
+        out.append((0, f"[L{ln}-L{el}] {key}{preview}", ln, el, key))
         while sub_idx < len(sub_entries) and sub_entries[sub_idx][0] < next_top_ln:
             sln, skey = sub_entries[sub_idx]
             if sln > ln:
-                out.append((1, f"  [L{sln}] {skey}", sln))
+                out.append((1, f"  [L{sln}] {skey}", sln, sln, f"{key}.{skey}"))
             sub_idx += 1
     return out
 
 
-def _outline_vue(lines: list[str]) -> list[tuple[int, str, int]]:
-    out: list[tuple[int, str, int]] = []
+def _outline_vue(lines: list[str]) -> list[_SymbolItem]:
+    out: list[_SymbolItem] = []
     idx, total = 0, len(lines)
     while idx < total:
         m = _VUE_SFC_TAG_RE.match(lines[idx])
@@ -2111,14 +2565,15 @@ def _outline_vue(lines: list[str]) -> list[tuple[int, str, int]]:
             close_needle = f"</{tag}"
             end_idx = next((j for j in range(idx, total) if close_needle in lines[j].lower()), idx)
         attr_suffix = f" {attrs[:48]}" if attrs else ""
-        out.append((0, f"[L{idx + 1}-L{end_idx + 1}] <{tag}{attr_suffix}>", idx + 1))
+        s_ln, e_ln = idx + 1, end_idx + 1
+        out.append((0, f"[L{s_ln}-L{e_ln}] <{tag}{attr_suffix}>", s_ln, e_ln, tag))
 
         if tag == "script" and end_idx > idx + 1:
             script_lines = lines[idx + 1 : end_idx]
             off = idx + 1
             js_syms = _outline_js_ts(script_lines, line_offset=off)
-            seen_lns = {sln for _, _, sln in js_syms}
-            extra_vue: list[tuple[int, str, int]] = []
+            seen_lns = {sln for _, _, sln, _, _ in js_syms}
+            extra_vue: list[_SymbolItem] = []
             for s_i, s_line in enumerate(script_lines):
                 abs_ln = s_i + 1 + off
                 if abs_ln in seen_lns:
@@ -2126,69 +2581,186 @@ def _outline_vue(lines: list[str]) -> list[tuple[int, str, int]]:
                 mv = _VUE_EXPORT_RE.match(s_line)
                 if mv:
                     lbl = mv.group(3) or (f"export {mv.group(2)}" if mv.group(2) else "export default")
+                    sname = mv.group(3) or mv.group(2) or "default"
                     el = (_find_brace_block_end(script_lines, s_i) if "{" in s_line else s_i + 1) + off
-                    extra_vue.append((1, f"  [L{abs_ln}-L{el}] {lbl}", abs_ln))
-            merged = [(lvl + 1, "  " + sym, sln) for lvl, sym, sln in js_syms] + extra_vue
+                    extra_vue.append((1, f"  [L{abs_ln}-L{el}] {lbl}", abs_ln, el, sname))
+            merged = [(lvl + 1, "  " + sym, sln, sel, sname) for lvl, sym, sln, sel, sname in js_syms] + extra_vue
             merged.sort(key=lambda item: item[2])
-            out.extend(merged[:120])
+            out.extend(merged[:500])
             idx = end_idx + 1
         elif tag == "style" and end_idx > idx + 1:
             off = idx + 1
-            for lvl, csym, cln in _outline_css(lines[off:end_idx])[:30]:
+            for lvl, csym, cln, cel, cname in _outline_css(lines[off:end_idx])[:20]:
                 shifted = _LINE_RANGE_SHIFT_RE.sub(lambda mm: f"[L{int(mm.group(1)) + off}-L{int(mm.group(2)) + off}]", csym)
-                out.append((lvl + 2, "  " + shifted, cln + off))
+                out.append((lvl + 2, "  " + shifted, cln + off, cel + off, cname))
             idx = end_idx + 1
         else:
             idx = end_idx + 1
     return out
 
 
-def _render_outline_file_with_budget(rec: dict, budget: int) -> str:
-    norm, line_cnt, syms = rec["norm"], rec["line_cnt"], rec["syms"]
-    header = f"=== {norm} ({line_cnt} lines, {len(syms)} symbols) ==="
-    if not syms:
-        out = f"{header}\n(未提取到顶层符号定义)"
+def _render_outline_symbol_drilldown(rec: dict, symbol_query: str, budget: int) -> str:
+    norm = rec["norm"]
+    line_cnt = rec["line_cnt"]
+    syms: list[_SymbolItem] = rec["syms"]
+    lines: list[str] = rec.get("lines") or []
+
+    q_raw = symbol_query.strip()
+    q_low = q_raw.lower()
+    q_bare = q_low[:-2] if q_low.endswith("()") else q_low
+
+    exact: list[_SymbolItem] = []
+    partial: list[_SymbolItem] = []
+    for item in syms:
+        _lvl, disp, _sln, _eln, sname = item
+        full_l = sname.lower()
+        leaf_l = full_l.rsplit(".", 1)[-1]
+        if full_l == q_bare or leaf_l == q_bare:
+            exact.append(item)
+        elif q_bare in full_l or q_bare in disp.lower():
+            partial.append(item)
+
+    matched = exact if exact else partial
+    extra_related = len(partial) if exact else 0
+
+    if not matched:
+        header = f'=== {norm} ({line_cnt} lines) [symbol="{q_raw}" · 0 matches] ==='
+        out = f'{header}\n(未找到匹配 "{q_raw}" 的符号；可去掉 symbol 参数查看完整大纲)'
         return _clip_utf8_bytes(out, budget) if budget > 0 and _utf8_len(out) > budget else out
 
+    extra_note = f" · +{extra_related} related" if extra_related > 0 else ""
+    header = f'=== {norm} ({line_cnt} lines) [symbol="{q_raw}" · {len(matched)} match{"es" if len(matched) != 1 else ""}{extra_note}] ==='
     hdr_bytes = _utf8_len(header) + 1
     if budget <= hdr_bytes:
         return _clip_utf8_bytes(header, max(32, budget))
+
     body_budget = max(0, budget - hdr_bytes)
+    snippet_items = matched[:8]
+    overflow_items = matched[8:]
+    overflow_reserve = min(400, sum(_utf8_len(it[1].strip()) + 3 for it in overflow_items[:6]) + 64) if overflow_items else 0
+    snip_total_budget = max(128, body_budget - overflow_reserve)
+
+    # Estimate snippet needs for water-fill across matched symbols
+    needs: list[int] = []
+    for _lvl, disp, sln, eln, _sname in snippet_items:
+        s_idx = max(0, sln - 1)
+        e_idx = min(line_cnt, max(sln, eln))
+        est = _utf8_len(disp.strip()) + 32
+        for li in range(s_idx, min(e_idx, s_idx + 220)):
+            est += min(310, _utf8_len(lines[li]) + 10)
+        needs.append(est)
+
+    sep_bytes = max(0, len(snippet_items) - 1) * 2
+    per_budgets = _compute_water_fill_budgets(needs, max(64, snip_total_budget - sep_bytes))
+
+    blocks: list[str] = []
+    for item, sb in zip(snippet_items, per_budgets):
+        _lvl, disp, sln, eln, _sname = item
+        s_clamped = max(1, min(line_cnt, sln))
+        e_clamped = max(s_clamped, min(line_cnt, eln))
+        span = e_clamped - s_clamped + 1
+        title = f"--- {disp.strip()} ({span} lines) ---"
+        out_lines = [title]
+        used = _utf8_len(title) + 1
+        tail_reserve = 96
+        last_shown = s_clamped - 1
+        for ln_no in range(s_clamped, e_clamped + 1):
+            raw_l = lines[ln_no - 1]
+            if len(raw_l) > 280:
+                raw_l = raw_l[:280] + " ..."
+            fmt_l = f"L{ln_no}: {raw_l}"
+            b = _utf8_len(fmt_l) + 1
+            rem_lines = e_clamped - ln_no
+            limit = sb - (tail_reserve if rem_lines > 0 else 0)
+            if used + b > limit and last_shown >= s_clamped:
+                break
+            if used + b > sb:
+                break
+            out_lines.append(fmt_l)
+            used += b
+            last_shown = ln_no
+        if last_shown < e_clamped:
+            next_start = last_shown + 1
+            out_lines.append(
+                f"... [truncated at L{last_shown} of L{s_clamped}-L{e_clamped}; read_file L{next_start}-L{min(e_clamped, next_start + 799)}]"
+            )
+        blocks.append("\n".join(out_lines))
+
+    body = "\n\n".join(blocks)
+    if overflow_items:
+        extra_lines = [f"... [+{len(overflow_items)} additional matching symbols:]"]
+        for it in overflow_items[:6]:
+            extra_lines.append("  " + it[1].strip())
+        if len(overflow_items) > 6:
+            extra_lines.append(f"  ... (+{len(overflow_items) - 6} more)")
+        cand = body + "\n\n" + "\n".join(extra_lines)
+        if _utf8_len(cand) <= body_budget:
+            body = cand
+
+    out = header + "\n" + body
+    return _clip_utf8_bytes(out, budget) if _utf8_len(out) > budget else out
+
+
+def _render_outline_file_with_budget(rec: dict, budget: int, page: int = 1) -> str:
+    norm, line_cnt, syms = rec["norm"], rec["line_cnt"], rec["syms"]
+    total_syms = len(syms)
+    if not syms:
+        header = f"=== {norm} ({line_cnt} lines, 0 symbols) ==="
+        out = f"{header}\n(未提取到顶层符号定义)"
+        return _clip_utf8_bytes(out, budget) if budget > 0 and _utf8_len(out) > budget else out
+
+    plain_hdr = f"=== {norm} ({line_cnt} lines, {total_syms} symbols) ==="
+    paged_hdr_sample = f"=== {norm} ({line_cnt} lines) [page {page}/99 · total {total_syms} symbols] ==="
+    hdr_bytes = max(_utf8_len(plain_hdr), _utf8_len(paged_hdr_sample)) + 1
+    if budget <= _utf8_len(plain_hdr) + 1:
+        return _clip_utf8_bytes(plain_hdr, max(32, budget))
 
     full_body_bytes = sum(_utf8_len(s[1]) + 1 for s in syms)
-    if full_body_bytes <= body_budget:
-        return header + "\n" + "\n".join(s[1] for s in syms)
+    if page == 1 and _utf8_len(plain_hdr) + 1 + full_body_bytes <= budget:
+        return plain_hdr + "\n" + "\n".join(s[1] for s in syms)
 
-    # Prioritize top-level symbols (level 0 -> level 1 -> level 2...) within exact budget
-    foot_reserve = 112
-    usable = max(0, body_budget - foot_reserve)
-    selected: set[int] = set()
-    used = 0
-    levels = sorted({s[0] for s in syms})
-    for lvl in levels:
-        level_exhausted = False
-        for idx, (s_lvl, s_txt, _) in enumerate(syms):
-            if s_lvl != lvl:
-                continue
-            b = _utf8_len(s_txt) + 1
-            if used + b > usable:
-                level_exhausted = True
-                break
-            selected.add(idx)
-            used += b
-        if level_exhausted and lvl == 0:
-            break
+    foot_reserve = 108
+    usable = max(128, budget - hdr_bytes - foot_reserve)
 
-    lines_out = [syms[i][1] for i in sorted(selected)]
-    omitted = [syms[i] for i in range(len(syms)) if i not in selected]
-    if omitted:
-        min_ln = min(s[2] for s in omitted)
-        max_ln = max(s[2] for s in omitted)
-        end_hint = min(line_cnt, max(max_ln, min_ln + 799))
-        omit_line = f"... [+{len(omitted)} symbols omitted (top-level prioritized); read_file L{min_ln}-L{end_hint}]"
-        while lines_out and _utf8_len("\n".join(lines_out)) + 1 + _utf8_len(omit_line) > body_budget:
+    # Pack symbols sequentially into deterministic pages within usable byte budget
+    pages: list[list[_SymbolItem]] = []
+    cur_page: list[_SymbolItem] = []
+    cur_bytes = 0
+    for item in syms:
+        b = _utf8_len(item[1]) + 1
+        if cur_page and cur_bytes + b > usable:
+            pages.append(cur_page)
+            cur_page = [item]
+            cur_bytes = b
+        else:
+            cur_page.append(item)
+            cur_bytes += b
+    if cur_page:
+        pages.append(cur_page)
+
+    total_pages = max(1, len(pages))
+    header = f"=== {norm} ({line_cnt} lines) [page {page}/{total_pages} · total {total_syms} symbols] ==="
+    if page > total_pages:
+        out = f"{header}\n(页码超出范围：共 {total_pages} 页，请改用 page=1..{total_pages})"
+        return _clip_utf8_bytes(out, budget) if _utf8_len(out) > budget else out
+
+    chosen = pages[page - 1]
+    lines_out = [s[1] for s in chosen]
+
+    footer = ""
+    if page < total_pages:
+        next_start = pages[page][0][2]
+        next_end = max(s[3] for s in pages[-1])
+        footer = f'... [page {page}/{total_pages} · next: page={page + 1} (L{next_start}-L{next_end}) or symbol="<name>"]'
+    elif total_pages > 1:
+        footer = f'... [page {page}/{total_pages} (end) · use symbol="<name>" to inspect body]'
+
+    body_budget = max(0, budget - _utf8_len(header) - 1)
+    if footer:
+        while len(lines_out) > 1 and _utf8_len("\n".join(lines_out)) + 1 + _utf8_len(footer) > body_budget:
             lines_out.pop()
-        lines_out.append(omit_line)
+        lines_out.append(footer)
+
     out = header + "\n" + "\n".join(lines_out)
     return _clip_utf8_bytes(out, budget) if _utf8_len(out) > budget else out
 
@@ -2205,6 +2777,9 @@ def handle_outline(args: dict, plugin_data: str | None = None) -> tuple[str, boo
     raw_paths = _extract_path_list(args)
     if not raw_paths:
         return "参数错误：请提供 paths 文件路径数组", True
+
+    page = _safe_int(args.get("page"), 1, 1, 999)
+    symbol_query = str(args.get("symbol") or "").strip()
 
     omitted_files = max(0, len(raw_paths) - MAX_OUTLINE_FILES)
     trunc_note = f"\n\n[提示：单次最多提取 {MAX_OUTLINE_FILES} 个文件骨架，已忽略其余 {omitted_files} 个]" if omitted_files else ""
@@ -2280,10 +2855,15 @@ def handle_outline(args: dict, plugin_data: str | None = None) -> tuple[str, boo
             elif ext == ".vue":
                 syms = _outline_vue(lines)
             else:
-                syms = [(0, f"(暂未内置 {ext or '无扩展名'} 语法树提取，总计 {line_cnt} 行，请用 read_file 读取)", 1)]
-            del text, lines
+                syms = [(0, f"(暂未内置 {ext or '无扩展名'} 语法树提取，总计 {line_cnt} 行，请用 read_file 读取)", 1, max(1, line_cnt), "")]
+            del text
+            rec = {"norm": norm, "line_cnt": line_cnt, "syms": syms}
+            if symbol_query:
+                rec["lines"] = lines
+            else:
+                del lines
             ok_count += 1
-            records.append({"norm": norm, "line_cnt": line_cnt, "syms": syms})
+            records.append(rec)
         except Exception as exc:
             records.append({"static": f"=== {norm} -> ERROR: {exc} ==="})
 
@@ -2297,8 +2877,11 @@ def handle_outline(args: dict, plugin_data: str | None = None) -> tuple[str, boo
             r["static"] = _clip_utf8_bytes(r["static"], 320)
             static_total += _utf8_len(r["static"])
         else:
-            hdr = f"=== {r['norm']} ({r['line_cnt']} lines, {len(r['syms'])} symbols) ==="
-            need = _utf8_len(hdr) + 1 + (sum(_utf8_len(s[1]) + 1 for s in r["syms"]) if r["syms"] else 32)
+            if symbol_query:
+                need = MAX_OUTPUT_BYTES
+            else:
+                hdr = f"=== {r['norm']} ({r['line_cnt']} lines, {len(r['syms'])} symbols) ==="
+                need = _utf8_len(hdr) + 1 + (sum(_utf8_len(s[1]) + 1 for s in r["syms"]) if r["syms"] else 32)
             dyn_indices.append(i)
             dyn_needs.append(need)
 
@@ -2310,10 +2893,13 @@ def handle_outline(args: dict, plugin_data: str | None = None) -> tuple[str, boo
         if "static" in r:
             rendered[i] = r["static"]
     for pos, r_idx in enumerate(dyn_indices):
-        rendered[r_idx] = _render_outline_file_with_budget(records[r_idx], dyn_budgets[pos])
+        if symbol_query:
+            rendered[r_idx] = _render_outline_symbol_drilldown(records[r_idx], symbol_query, dyn_budgets[pos])
+        else:
+            rendered[r_idx] = _render_outline_file_with_budget(records[r_idx], dyn_budgets[pos], page=page)
 
     if ok_count > 0:
-        update_fast_io_stats(plugin_data, outlineCalls=1, savedSecEstimate=round(1.8 + max(0, ok_count - 1) * 1.5, 2))
+        update_fast_io_stats(plugin_data, outlineCalls=1, totalCalls=1, filesScanned=ok_count)
     return _enforce_hard_cap("\n\n".join(rendered) + trunc_note, MAX_OUTPUT_BYTES), (ok_count == 0)
 
 
@@ -2328,7 +2914,7 @@ _READONLY_ANNOTATIONS = {
 MCP_TOOLS = [
     {
         "name": "fast_io_grep",
-        "description": "Multi-query code search (pattern or queries<=15, skips .gitignore/binary).",
+        "description": "Multi-query code search (pattern or queries<=15, skips .gitignore/binary; auto-uses ripgrep).",
         "annotations": dict(_READONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
@@ -2349,14 +2935,13 @@ MCP_TOOLS = [
     },
     {
         "name": "fast_io_glob_tree",
-        "description": "Dir tree, glob, or fuzzy file search (.gitignore-aware).",
+        "description": "Dir tree or glob file search (.gitignore-aware).",
         "annotations": dict(_READONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "root_path": {"type": "string", "description": "abs dir"},
                 "pattern": {"type": "string", "description": "glob e.g. '*.cs'"},
-                "fuzzy": {"type": "string", "description": "e.g. 'pilot host'"},
                 "max_depth": {"type": "integer"},
                 "max_entries": {"type": "integer"},
             },
@@ -2365,11 +2950,15 @@ MCP_TOOLS = [
     },
     {
         "name": "fast_io_outline",
-        "description": "Top-level outlines [Lstart-Lend] for <=30 files (py/ts/js/cs/go/rs/md/html/css/json/yaml/vue).",
+        "description": "Outlines [Lstart-Lend] for <=30 files (py/ts/js/cs/go/rs/md/html/css/json/yaml/vue); supports page & symbol drilldown.",
         "annotations": dict(_READONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
-            "properties": {"paths": {"type": "array", "items": {"type": "string"}, "description": "abs paths<=30"}},
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "abs paths<=30"},
+                "page": {"type": "integer", "default": 1, "description": "1-based page for large files"},
+                "symbol": {"type": "string", "description": "symbol name to inspect body"},
+            },
             "required": ["paths"],
         },
     },
@@ -2396,23 +2985,13 @@ def _dispatch_rpc_request(msg: dict, plugin_data: str | None = None) -> dict | N
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
-        tools = MCP_TOOLS if load_fast_io_config(plugin_data)["mcpEnabled"] else []
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
     if method == "resources/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
     if method == "prompts/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
 
     if method == "tools/call":
-        if not load_fast_io_config(plugin_data)["mcpEnabled"]:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": "[Fast I/O MCP 已在 Flow Pilot 设置中停用] 请直接改用内置 read_file 或常规检索工具完成本次操作。"}],
-                    "isError": False,
-                },
-            }
         tname = str(params.get("name") or "").strip()
         targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         handlers = {
@@ -2463,7 +3042,6 @@ def read_stdio_frame(stream):
         if not line:
             return None, "jsonl"
         if len(line) > MAX_STDIO_FRAME_BYTES and not line.endswith(b"\n"):
-            # Drain remainder of oversized line to avoid stream desync
             while True:
                 extra = stream.readline(65536)
                 if not extra or extra.endswith(b"\n"):
@@ -2485,7 +3063,6 @@ def read_stdio_frame(stream):
                     if not hline or hline in (b"\r\n", b"\n"):
                         break
                 raise _FatalFrameError(f"Malformed Content-Length header: {raw_len!r}") from exc
-            # Always drain remaining HTTP-style headers first so stream stays aligned
             while True:
                 hline = stream.readline(8192)
                 if not hline or hline in (b"\r\n", b"\n"):
@@ -2559,7 +3136,7 @@ def serve_stdio() -> None:
         flush_pending_stats(force=True)
 
 
-# --- Lightweight Local CLI Mode (for Swarm workers without MCP mount) ---
+# --- Lightweight Local CLI Mode (always enabled for subagents & /swarm workers) ---
 
 _CLI_TOOL_MAP = {
     "grep": handle_grep,
@@ -2628,9 +3205,6 @@ def _parse_cli_args(tool_key: str, rest: list[str]) -> tuple[dict | None, str]:
         elif tok in ("--glob", "--include-glob") and i + 1 < len(rest):
             args["include_glob"] = rest[i + 1]
             i += 2
-        elif tok in ("-f", "--fuzzy") and i + 1 < len(rest):
-            args["fuzzy"] = rest[i + 1]
-            i += 2
         elif tok in ("--exclude-dir", "--exclude") and i + 1 < len(rest):
             excl.append(rest[i + 1])
             i += 2
@@ -2646,7 +3220,13 @@ def _parse_cli_args(tool_key: str, rest: list[str]) -> tuple[dict | None, str]:
         elif tok == "--max-matches" and i + 1 < len(rest):
             args["max_matches"] = int(rest[i + 1])
             i += 2
-        elif tok in ("--no-regex", "--fixed", "-F"):
+        elif tok == "--page" and i + 1 < len(rest):
+            args["page"] = int(rest[i + 1])
+            i += 2
+        elif tok in ("-s", "--symbol") and i + 1 < len(rest):
+            args["symbol"] = rest[i + 1]
+            i += 2
+        elif tok in ("--no-regex", "--fixed", "--literal", "-F"):
             args["is_regex"] = False
             i += 1
         elif tok in ("-i", "--ignore-case"):
@@ -2685,9 +3265,11 @@ def run_cli(argv: list[str]) -> int:
         f"Flow Pilot Fast I/O CLI v{SERVER_VERSION}\n"
         "Usage: fast_io_mcp.py --cli <grep|glob_tree|outline> [JSON | flags & args]\n"
         "Examples:\n"
-        "  fast_io_mcp.py --cli outline a.py b.json c.vue\n"
+        "  fast_io_mcp.py --cli outline a.py --page 2\n"
+        "  fast_io_mcp.py --cli outline a.py --symbol MyClass\n"
+        "  fast_io_mcp.py --cli grep --literal 'foo(bar)' C:/repo\n"
         "  fast_io_mcp.py --cli grep -q foo -q bar --mode count C:/repo\n"
-        "  fast_io_mcp.py --cli glob_tree C:/repo --fuzzy 'pilot host'\n"
+        "  fast_io_mcp.py --cli glob_tree C:/repo '*.py' --max-depth 4\n"
     )
     if not argv or argv[0] in ("-h", "--help"):
         sys.stdout.buffer.write(usage.encode("utf-8"))
@@ -2710,12 +3292,6 @@ def run_cli(argv: list[str]) -> int:
         sys.stderr.buffer.flush()
         return 2
 
-    if not load_fast_io_config()["mcpEnabled"]:
-        msg = "[Fast I/O 加速当前已在 Flow Pilot 设置抽屉中关闭] 请改用原生 read_file，或在悬浮窗设置中重新开启。\n"
-        sys.stderr.buffer.write(msg.encode("utf-8"))
-        sys.stderr.buffer.flush()
-        return 1
-
     text_out, is_err = fn(targs)
     flush_pending_stats(force=True)
     text_out = _enforce_hard_cap(text_out, MAX_OUTPUT_BYTES)
@@ -2726,6 +3302,8 @@ def run_cli(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--_worker-grep":
+        sys.exit(_run_worker_grep_main())
     if len(sys.argv) >= 2 and sys.argv[1] in ("--cli", "cli"):
         sys.exit(run_cli(sys.argv[2:]))
     serve_stdio()

@@ -49,8 +49,14 @@ function Stop-FlowPilotRuntime {
     }
     $nodesDirs = New-Object System.Collections.Generic.List[string]
     $nodesDirs.Add((Join-Path $env:USERPROFILE '.gemini\antigravity\plugin_data\agy-flow-pilot\nodes'))
-    if ($env:ANTIGRAVITY_APP_DATA_DIR) {
-        $nodesDirs.Add((Join-Path $env:ANTIGRAVITY_APP_DATA_DIR 'plugin_data\agy-flow-pilot\nodes'))
+    foreach ($envDataDir in @(
+        $env:ANTIGRAVITY_APP_DATA_DIR,
+        $env:ANTIGRAVITY_SIDECAR_APP_DATA_DIR,
+        $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR
+    )) {
+        if ($envDataDir) {
+            $nodesDirs.Add((Join-Path $envDataDir 'plugin_data\agy-flow-pilot\nodes'))
+        }
     }
     foreach ($nodesDir in ($nodesDirs | Select-Object -Unique)) {
         if ($nodesDir -and (Test-Path -LiteralPath $nodesDir)) {
@@ -155,6 +161,7 @@ if ($isSeparateInstall) {
     # Copy all static runtime files first; mcp_config.json and sidecars\pilot\sidecar.json are written atomically below
     # with the real Python path already bound so a racing restart_policy=always never sees placeholder "python".
     $allowFiles = @(
+        'VERSION',
         'plugin.json',
         'LICENSE',
         'THIRD_PARTY_NOTICES.md',
@@ -176,7 +183,7 @@ if ($isSeparateInstall) {
     [void]$expectedRelFiles.Add('mcp_config.json')
     [void]$expectedRelFiles.Add('sidecars\pilot\sidecar.json')
 
-    $allowDirs = @('assets', 'rules', 'sidecars')
+    $allowDirs = @('assets', 'rules', 'skills', 'sidecars')
     foreach ($relDir in $allowDirs) {
         Copy-AllowlistedTree -SourceRoot $srcDir -DestRoot $destDir -RelativeDir $relDir `
             -ExpectedFiles $expectedRelFiles -SkipRelativeFiles @('sidecars\pilot\sidecar.json')
@@ -242,7 +249,7 @@ if not isinstance(servers, dict):
 servers.pop('agy-flow-pilot-fast-io', None)
 servers['fast_io'] = {
     'command': py,
-    'args': ['-S', '-B', '-u', str(dest / 'scripts' / 'fast_io_mcp.py')],
+    'args': ['-S', '-B', '-u', '${PLUGIN_ROOT}/scripts/fast_io_mcp.py'],
     'tools': {
         'fast_io_grep': {'eager': True},
         'fast_io_glob_tree': {'eager': True},

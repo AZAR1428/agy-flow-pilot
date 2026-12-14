@@ -1,0 +1,303 @@
+{
+  "description": "Sanitized synthetic stream and telemetry replay fixtures for Flow Pilot v4.0.0 deterministic verification.",
+  "cases": {
+    "cold_start_backoff": {
+      "failure_attempts": 10,
+      "window_sec": 52.0,
+      "max_allowed_calls": 14,
+      "expected_backoff_schedule_sec": [0.5, 1.0, 2.0, 5.0]
+    },
+    "cache_exempt_ttl_and_history": {
+      "initial_snapshot_ttl_expired": {
+        "conversationId": "conv-cache-ttl-01",
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "mainTrajectoryUpdate": {
+          "stepsUpdate": {
+            "totalLength": 4,
+            "indices": [0, 1, 2, 3],
+            "steps": [
+              {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-10T10:00:00Z"}
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                  "createdAt": "2026-12-10T10:00:02Z",
+                  "completedAt": "2026-12-10T10:00:10Z",
+                  "generatorModel": "model-alpha"
+                }
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-10T10:07:30Z"}
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                  "createdAt": "2026-12-10T10:07:32Z",
+                  "completedAt": "2026-12-10T10:07:45Z",
+                  "generatorModel": "model-alpha"
+                }
+              }
+            ]
+          },
+          "generatorMetadatasUpdate": {
+            "totalLength": 2,
+            "indices": [0, 1],
+            "generatorMetadatas": [
+              {
+                "stepIndices": [1],
+                "chatModel": {
+                  "model": "model-alpha",
+                  "usage": {
+                    "inputTokens": 60000,
+                    "outputTokens": 1200,
+                    "cacheReadTokens": 50000,
+                    "thinkingOutputTokens": 400
+                  }
+                }
+              },
+              {
+                "stepIndices": [3],
+                "chatModel": {
+                  "model": "model-alpha",
+                  "usage": {
+                    "inputTokens": 65000,
+                    "outputTokens": 1400,
+                    "cacheReadTokens": 0,
+                    "thinkingOutputTokens": 500
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "initial_snapshot_active_true_cliff": {
+        "conversationId": "conv-cache-cliff-02",
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "mainTrajectoryUpdate": {
+          "stepsUpdate": {
+            "totalLength": 4,
+            "indices": [0, 1, 2, 3],
+            "steps": [
+              {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-10T10:00:00Z"}
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                  "createdAt": "2026-12-10T10:00:02Z",
+                  "completedAt": "2026-12-10T10:00:10Z",
+                  "generatorModel": "model-alpha"
+                }
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-10T10:00:40Z"}
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                  "createdAt": "2026-12-10T10:00:42Z",
+                  "completedAt": "2026-12-10T10:00:55Z",
+                  "generatorModel": "model-alpha"
+                }
+              }
+            ]
+          },
+          "generatorMetadatasUpdate": {
+            "totalLength": 2,
+            "indices": [0, 1],
+            "generatorMetadatas": [
+              {
+                "stepIndices": [1],
+                "chatModel": {
+                  "model": "model-alpha",
+                  "usage": {
+                    "inputTokens": 60000,
+                    "outputTokens": 1200,
+                    "cacheReadTokens": 50000,
+                    "thinkingOutputTokens": 400
+                  }
+                }
+              },
+              {
+                "stepIndices": [3],
+                "chatModel": {
+                  "model": "model-alpha",
+                  "usage": {
+                    "inputTokens": 65000,
+                    "outputTokens": 1400,
+                    "cacheReadTokens": 1000,
+                    "thinkingOutputTokens": 500
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "initial_snapshot_model_switch": {
+        "conversationId": "conv-cache-switch-03",
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "mainTrajectoryUpdate": {
+          "stepsUpdate": {
+            "totalLength": 4,
+            "indices": [0, 1, 2, 3],
+            "steps": [
+              {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-10T10:00:00Z"}
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                  "createdAt": "2026-12-10T10:00:02Z",
+                  "completedAt": "2026-12-10T10:00:10Z",
+                  "generatorModel": "model-alpha"
+                }
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"createdAt": "2026-12-10T10:00:30Z"}
+              },
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                  "createdAt": "2026-12-10T10:00:32Z",
+                  "completedAt": "2026-12-10T10:00:45Z",
+                  "generatorModel": "model-beta"
+                }
+              }
+            ]
+          },
+          "generatorMetadatasUpdate": {
+            "totalLength": 2,
+            "indices": [0, 1],
+            "generatorMetadatas": [
+              {
+                "stepIndices": [1],
+                "chatModel": {
+                  "model": "model-alpha",
+                  "usage": {
+                    "inputTokens": 60000,
+                    "outputTokens": 1200,
+                    "cacheReadTokens": 50000,
+                    "thinkingOutputTokens": 400
+                  }
+                }
+              },
+              {
+                "stepIndices": [3],
+                "chatModel": {
+                  "model": "model-beta",
+                  "usage": {
+                    "inputTokens": 65000,
+                    "outputTokens": 1400,
+                    "cacheReadTokens": 0,
+                    "thinkingOutputTokens": 500
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "long_think_and_overthinking": {
+      "streaming_thinking_frame": {
+        "conversationId": "conv-think-01",
+        "status": "CASCADE_RUN_STATUS_RUNNING",
+        "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+        "mainTrajectoryUpdate": {
+          "stepsUpdate": {
+            "totalLength": 2,
+            "indices": [0, 1],
+            "steps": [
+              {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": {"createdAt": "2026-12-10T11:00:00Z"}},
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_GENERATING",
+                "metadata": {"createdAt": "2026-12-10T11:00:01Z", "startedAt": "2026-12-10T11:00:01Z"},
+                "plannerResponse": {
+                  "thinking": "Analyzing architecture modules and evaluating data flow boundaries carefully across components..."
+                }
+              }
+            ]
+          }
+        }
+      },
+      "completed_overthinking_frame": {
+        "conversationId": "conv-think-01",
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+        "mainTrajectoryUpdate": {
+          "stepsUpdate": {
+            "totalLength": 2,
+            "indices": [1],
+            "steps": [
+              {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                  "createdAt": "2026-12-10T11:00:01Z",
+                  "startedAt": "2026-12-10T11:00:01Z",
+                  "completedAt": "2026-12-10T11:01:35Z"
+                },
+                "plannerResponse": {
+                  "thinking": "Long reasoning summary text.",
+                  "response": "Short final conclusion."
+                }
+              }
+            ]
+          },
+          "generatorMetadatasUpdate": {
+            "totalLength": 1,
+            "indices": [0],
+            "generatorMetadatas": [
+              {
+                "stepIndices": [1],
+                "chatModel": {
+                  "model": "model-thinker",
+                  "usage": {
+                    "inputTokens": 45000,
+                    "outputTokens": 5000,
+                    "cacheReadTokens": 40000,
+                    "thinkingOutputTokens": 4400
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "native_execution_status_retry": {
+      "conversationId": "conv-retry-01",
+      "status": "CASCADE_RUN_STATUS_RUNNING",
+      "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+      "executionStatus": {
+        "modelRequest": {
+          "attempt": 2,
+          "maxAttempts": 5,
+          "retryAt": "2026-12-10T12:00:25Z"
+        }
+      }
+    }
+  }
+}

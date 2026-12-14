@@ -790,31 +790,82 @@ def check_git_commit_emails(
     return checked, "git-reflog-fallback"
 
 
+def compute_host_sources_hash12(host_dir: pathlib.Path) -> Optional[str]:
+    """Compute the combined SHA-256 prefix across sorted sidecars/pilot/host/*.cs files."""
+    if not host_dir.is_dir():
+        return None
+    cs_files = sorted(
+        (
+            p
+            for p in host_dir.iterdir()
+            if p.is_file()
+            and p.suffix.lower() == ".cs"
+            and p.name.lower() != "assemblyinfo.gen.cs"
+        ),
+        key=lambda p: p.name,
+    )
+    if not cs_files:
+        return None
+    h = hashlib.sha256()
+    for p in cs_files:
+        norm = p.read_text("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        h.update(f"{p.name}\n{norm}\n".encode("utf-8"))
+    return h.hexdigest().lower()[:12]
+
+
 def check_version_and_host_sync(
     root: pathlib.Path,
     findings: List[Dict[str, object]],
 ) -> Tuple[str, int]:
-    """Verify cross-file version sync and FlowPilotHost.exe <-> FlowPilotHost.cs source hash match."""
+    """Verify VERSION/plugin.json sync, cross-file version sync, and FlowPilotHost.exe <-> host/*.cs hash match."""
     manifest = root / "plugin.json"
-    if not manifest.is_file():
-        return "", 0
-    try:
-        expected = str(json.loads(manifest.read_text("utf-8-sig")).get("version") or "").strip()
-    except Exception as exc:
-        add_finding(findings, "plugin.json", 0, "VERSION_MANIFEST_ERROR", f"Failed to parse plugin.json: {exc}")
-        return "", 0
-    if not expected:
-        add_finding(findings, "plugin.json", 0, "VERSION_MANIFEST_ERROR", "Missing version field in plugin.json")
+    version_file = root / "VERSION"
+    if not manifest.is_file() and not version_file.is_file():
         return "", 0
 
     checks = 0
+    manifest_ver = ""
+    if manifest.is_file():
+        try:
+            manifest_ver = str(json.loads(manifest.read_text("utf-8-sig")).get("version") or "").strip()
+        except Exception as exc:
+            add_finding(findings, "plugin.json", 0, "VERSION_MANIFEST_ERROR", f"Failed to parse plugin.json: {exc}")
+            return "", 0
+        if not manifest_ver:
+            add_finding(findings, "plugin.json", 0, "VERSION_MANIFEST_ERROR", "Missing version field in plugin.json")
+            return "", 0
+
+    version_ver = ""
+    checks += 1
+    if not version_file.is_file():
+        add_finding(findings, "VERSION", 0, "VERSION_FILE_MISSING", "Missing repo root VERSION file")
+    else:
+        try:
+            version_ver = version_file.read_text("utf-8-sig", errors="replace").strip()
+        except OSError as exc:
+            add_finding(findings, "VERSION", 0, "VERSION_FILE_ERROR", f"Failed to read VERSION: {exc}")
+        if not version_ver:
+            add_finding(findings, "VERSION", 0, "VERSION_FILE_ERROR", "VERSION file is empty")
+        elif manifest_ver and version_ver != manifest_ver:
+            add_finding(
+                findings,
+                "VERSION",
+                0,
+                "VERSION_FILE_MISMATCH",
+                f"VERSION is '{version_ver}', expected '{manifest_ver}' matching plugin.json",
+            )
+
+    expected = version_ver or manifest_ver
+    if not expected:
+        return "", checks
+
     file_patterns: List[Tuple[str, re.Pattern[str], str]] = [
         ("sidecars/pilot/server.py", re.compile(r'APP_VERSION\s*=\s*"([^"]+)"'), "APP_VERSION"),
         ("scripts/fast_io_mcp.py", re.compile(r'SERVER_VERSION\s*=\s*"([^"]+)"'), "SERVER_VERSION"),
         ("sidecars/pilot/ui.html", re.compile(r"Flow Pilot v(\d+\.\d+\.\d+)"), "UI header version"),
-        ("sidecars/pilot/host/FlowPilotHost.cs", re.compile(r'AssemblyVersion\("(\d+\.\d+\.\d+)\.0"\)'), "AssemblyVersion"),
-        ("sidecars/pilot/host/FlowPilotHost.cs", re.compile(r'AssemblyFileVersion\("(\d+\.\d+\.\d+)\.0"\)'), "AssemblyFileVersion"),
-        ("sidecars/pilot/host/FlowPilotHost.cs", re.compile(r'HostVersion\s*=\s*"([^"]+)"'), "HostVersion"),
+        ("sidecars/pilot/host/AssemblyInfo.cs", re.compile(r'AssemblyVersion\("(\d+\.\d+\.\d+)\.0"\)'), "AssemblyVersion"),
+        ("sidecars/pilot/host/AssemblyInfo.cs", re.compile(r'AssemblyFileVersion\("(\d+\.\d+\.\d+)\.0"\)'), "AssemblyFileVersion"),
+        ("sidecars/pilot/host/HudWindow.cs", re.compile(r'HostVersion\s*=\s*"([^"]+)"'), "HostVersion"),
         ("README.md", re.compile(r"plugin\.json[^\r\n]*\(v(\d+\.\d+\.\d+)\)"), "README plugin.json tree version"),
     ]
     for rel_p, rx, label in file_patterns:
@@ -825,22 +876,21 @@ def check_version_and_host_sync(
         txt = fp.read_text("utf-8", errors="replace")
         m = rx.search(txt)
         if not m:
-            add_finding(findings, rel_p, 0, "VERSION_SYNC_MISSING", f"Could not find {label} matching plugin.json ({expected})")
+            add_finding(findings, rel_p, 0, "VERSION_SYNC_MISSING", f"Could not find {label} matching VERSION ({expected})")
         elif m.group(1) != expected:
             add_finding(
                 findings,
                 rel_p,
                 0,
                 "VERSION_SYNC_MISMATCH",
-                f"{label} is '{m.group(1)}', expected '{expected}' from plugin.json",
+                f"{label} is '{m.group(1)}', expected '{expected}' from VERSION/plugin.json",
             )
 
-    host_cs = root / "sidecars" / "pilot" / "host" / "FlowPilotHost.cs"
-    host_exe = root / "sidecars" / "pilot" / "host" / "FlowPilotHost.exe"
-    if host_cs.is_file() and host_exe.is_file():
+    host_dir = root / "sidecars" / "pilot" / "host"
+    host_exe = host_dir / "FlowPilotHost.exe"
+    src_hash12 = compute_host_sources_hash12(host_dir)
+    if src_hash12 and host_exe.is_file():
         checks += 2
-        src_norm = host_cs.read_text("utf-8", errors="replace").replace("\r\n", "\n").encode("utf-8")
-        src_hash12 = hashlib.sha256(src_norm).hexdigest().lower()[:12]
         expected_prod = f"{expected}+src.{src_hash12}"
         expected_fv = f"{expected}.0"
         try:
@@ -862,7 +912,7 @@ def check_version_and_host_sync(
                 "sidecars/pilot/host/FlowPilotHost.exe",
                 0,
                 "HOST_BINARY_STALE",
-                f"FlowPilotHost.exe ProductVersion missing '{expected_prod}'; FlowPilotHost.cs changed without rebuild",
+                f"FlowPilotHost.exe ProductVersion missing '{expected_prod}'; host C# sources changed without rebuild",
             )
     return expected, checks
 

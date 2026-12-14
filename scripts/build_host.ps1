@@ -2,10 +2,12 @@
 .SYNOPSIS
     Reproducible clean x64 build, self-test & PE privacy verification for FlowPilotHost.exe.
 .DESCRIPTION
-    1. Compiles a temporary FlowPilotHost.selftest.exe with /define:SELF_TEST and executes --self-test.
-    2. Compiles the lean production sidecars\pilot\host\FlowPilotHost.exe WITHOUT /define:SELF_TEST
+    1. Reads target version from repo root VERSION (falling back to plugin.json) and computes a
+       deterministic combined SHA-256 hash across all sorted sidecars\pilot\host\*.cs files.
+    2. Compiles a temporary FlowPilotHost.selftest.exe with /define:SELF_TEST and executes --self-test.
+    3. Compiles the lean production sidecars\pilot\host\FlowPilotHost.exe WITHOUT /define:SELF_TEST
        using /nologo /target:winexe /platform:x64 /optimize+ /debug-.
-    3. Verifies PE32+ x64 headers, IMAGE_DEBUG_DIRECTORY == (0, 0), version metadata matching plugin.json,
+    4. Verifies PE32+ x64 headers, IMAGE_DEBUG_DIRECTORY == (0, 0), version metadata matching VERSION,
        zero RSDS/NB10/.pdb/Users\ path strings across ASCII and even/odd UTF-16LE encodings,
        and confirms negative --url exits with code 2 on the production binary.
 #>
@@ -18,33 +20,62 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$versionFilePath = Join-Path $repoRoot "VERSION"
 $manifestPath = Join-Path $repoRoot "plugin.json"
-if (-not (Test-Path -LiteralPath $manifestPath)) {
-    throw "Plugin manifest not found: $manifestPath"
+
+$expectedVersion = ""
+if (Test-Path -LiteralPath $versionFilePath) {
+    $expectedVersion = ([System.IO.File]::ReadAllText($versionFilePath, [System.Text.Encoding]::UTF8)).Trim()
 }
-$expectedVersion = [string]((Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+$manifestVersion = ""
+if (Test-Path -LiteralPath $manifestPath) {
+    $manifestVersion = [string]((Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+    if ($manifestVersion) { $manifestVersion = $manifestVersion.Trim() }
+}
 if (-not $expectedVersion) {
-    throw "Failed to read version from $manifestPath"
+    $expectedVersion = $manifestVersion
 }
+if (-not $expectedVersion) {
+    throw "Failed to read version from $versionFilePath or $manifestPath"
+}
+if ($manifestVersion -and $manifestVersion -ne $expectedVersion) {
+    Write-Warning "[build_host] plugin.json version '$manifestVersion' differs from VERSION '$expectedVersion' (using VERSION '$expectedVersion')."
+}
+
 $expectedFileVersion = "$expectedVersion.0"
 $hostDir = Join-Path $repoRoot "sidecars\pilot\host"
-$srcPath = Join-Path $hostDir "FlowPilotHost.cs"
 $outPath = Join-Path $hostDir "FlowPilotHost.exe"
 $wv2CoreDll = Join-Path $hostDir "Microsoft.Web.WebView2.Core.dll"
 $cscExe = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
-if (-not (Test-Path -LiteralPath $srcPath)) {
-    throw "Source file not found: $srcPath"
+$csFiles = @(Get-ChildItem -LiteralPath $hostDir -Filter "*.cs" -File | Where-Object { $_.Name -ine "AssemblyInfo.gen.cs" })
+if ($csFiles.Count -eq 0) {
+    throw "No C# source files found under: $hostDir"
 }
-$srcNorm = ([System.IO.File]::ReadAllText($srcPath, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n"
+$csNames = [string[]]@($csFiles | ForEach-Object { $_.Name })
+[System.Array]::Sort($csNames, $csFiles, [System.StringComparer]::Ordinal)
+
 $shaObj = [System.Security.Cryptography.SHA256]::Create()
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
-    $srcHashBytes = $shaObj.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($srcNorm))
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        foreach ($f in $csFiles) {
+            $rawText = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+            $normText = $rawText.Replace("`r`n", "`n").Replace("`r", "`n")
+            $chunk = $utf8NoBom.GetBytes($f.Name + "`n" + $normText + "`n")
+            $ms.Write($chunk, 0, $chunk.Length)
+        }
+        $srcHashBytes = $shaObj.ComputeHash($ms.ToArray())
+    } finally {
+        $ms.Dispose()
+    }
 } finally {
     $shaObj.Dispose()
 }
 $srcHash12 = ([System.BitConverter]::ToString($srcHashBytes).Replace("-", "").ToLowerInvariant()).Substring(0, 12)
 $expectedProductVersion = "$expectedVersion+src.$srcHash12"
+
 if (-not (Test-Path -LiteralPath $wv2CoreDll)) {
     throw "Required WebView2 reference not found: $wv2CoreDll"
 }
@@ -76,7 +107,9 @@ function Invoke-HostCompile {
     if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
         $cscArgs += $ExtraArgs
     }
-    $cscArgs += $srcPath
+    foreach ($f in $csFiles) {
+        $cscArgs += $f.FullName
+    }
     if ($InfoCsPath) {
         $cscArgs += $InfoCsPath
     }
@@ -198,6 +231,8 @@ try {
         (New-Object System.Text.UTF8Encoding($false))
     )
 
+    Write-Host ("[build_host] Modular sources ({0} files): {1} (src={2})" -f $csFiles.Count, ($csNames -join ", "), $srcHash12)
+
     if (-not $SkipSelfTest) {
         Get-ChildItem -LiteralPath $hostDir -Filter "*.dll" -File | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tmpDir $_.Name) -Force
@@ -254,8 +289,17 @@ try {
         if (-not $parsed.topMostOcclusionGuardOk) {
             throw "FlowPilotHost.selftest.exe --self-test reported topMostOcclusionGuardOk=false"
         }
-        Write-Host ("[build_host] Self-test PASSED: ok={0} version={1} is64Bit={2} multiMonitorDragOk={3} loopbackUrlGuardOk={4} topMostOcclusionGuardOk={5}" -f `
-            $parsed.ok, $parsed.version, $parsed.is64BitProcess, $parsed.multiMonitorDragOk, $parsed.loopbackUrlGuardOk, $parsed.topMostOcclusionGuardOk)
+        if (-not $parsed.displayTopologyOk) {
+            throw "FlowPilotHost.selftest.exe --self-test reported displayTopologyOk=false"
+        }
+        if (-not $parsed.approvalEdgeStripOk) {
+            throw "FlowPilotHost.selftest.exe --self-test reported approvalEdgeStripOk=false"
+        }
+        if (-not $parsed.hostActivatorFilterOk) {
+            throw "FlowPilotHost.selftest.exe --self-test reported hostActivatorFilterOk=false"
+        }
+        Write-Host ("[build_host] Self-test PASSED: ok={0} version={1} is64Bit={2} multiMonitorDragOk={3} loopbackUrlGuardOk={4} topMostOcclusionGuardOk={5} displayTopologyOk={6} approvalEdgeStripOk={7} hostActivatorFilterOk={8}" -f `
+            $parsed.ok, $parsed.version, $parsed.is64BitProcess, $parsed.multiMonitorDragOk, $parsed.loopbackUrlGuardOk, $parsed.topMostOcclusionGuardOk, $parsed.displayTopologyOk, $parsed.approvalEdgeStripOk, $parsed.hostActivatorFilterOk)
     }
 
     $stagedExe = Join-Path $tmpDir "FlowPilotHost.exe"
@@ -263,15 +307,15 @@ try {
     Invoke-HostCompile -OutputExe $stagedExe -InfoCsPath $infoCsPath
 
     $peCheck = Test-CleanPeBinary -ExePath $stagedExe
-    Write-Host ("[build_host] PE privacy check PASSED: size={0} B machine={1} magic={2} debugDir={3} version={4} title={5}" -f `
-        $peCheck.SizeBytes, $peCheck.MachineHex, $peCheck.OptMagicHex, $peCheck.DebugDirectory, $peCheck.FileVersion, $peCheck.FileDescription)
+    Write-Host ("[build_host] PE privacy check PASSED: size={0} B machine={1} magic={2} debugDir={3} version={4} product={5} title={6}" -f `
+        $peCheck.SizeBytes, $peCheck.MachineHex, $peCheck.OptMagicHex, $peCheck.DebugDirectory, $peCheck.FileVersion, $peCheck.ProductVersion, $peCheck.FileDescription)
 
     Copy-Item -LiteralPath $stagedExe -Destination $outPath -Force
 
     $finalCheck = Test-CleanPeBinary -ExePath $outPath
     $sha256 = (Get-FileHash -LiteralPath $outPath -Algorithm SHA256).Hash
-    Write-Host ("[build_host] Installed {0} (SHA256={1}, size={2} B, version={3}, debugDir={4})" -f `
-        $outPath, $sha256, $finalCheck.SizeBytes, $finalCheck.FileVersion, $finalCheck.DebugDirectory)
+    Write-Host ("[build_host] Installed {0} (SHA256={1}, size={2} B, version={3}, product={4}, debugDir={5})" -f `
+        $outPath, $sha256, $finalCheck.SizeBytes, $finalCheck.FileVersion, $finalCheck.ProductVersion, $finalCheck.DebugDirectory)
 
     Write-Host "[build_host] Verifying negative --url guard on production FlowPilotHost.exe..."
     $negPsi = New-Object System.Diagnostics.ProcessStartInfo

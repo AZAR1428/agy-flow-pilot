@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -14,1029 +12,11 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 
-[assembly: AssemblyTitle("FlowPilotHost")]
-[assembly: AssemblyProduct("Flow Pilot")]
-[assembly: AssemblyVersion("3.11.3.0")]
-[assembly: AssemblyFileVersion("3.11.3.0")]
-
 namespace AgyFlowPilot
 {
-    internal static class NativeMethods
+    internal sealed class HudWindow : Form
     {
-        public const int GWL_STYLE = -16;
-        public const int GWL_EXSTYLE = -20;
-        public const long WS_POPUP = 0x80000000L;
-        public const int WS_EX_TOPMOST = 0x00000008;
-        public const int WS_EX_TRANSPARENT = 0x00000020;
-        public const int WS_EX_TOOLWINDOW = 0x00000080;
-        public const int WS_EX_LAYERED = 0x00080000;
-        public const int WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
-        public const int WS_EX_NOACTIVATE = 0x08000000;
-        public const uint GW_HWNDPREV = 3;
-        public const uint GW_OWNER = 4;
-        public const int QUNS_BUSY = 2;
-        public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
-        public const int QUNS_PRESENTATION_MODE = 4;
-        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
-        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
-        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
-
-        public const int WM_MOVE = 0x0003;
-        public const int WM_SIZE = 0x0005;
-        public const int WM_SETTINGCHANGE = 0x001A;
-        public const int WM_MOUSEACTIVATE = 0x0021;
-        public const int WM_GETMINMAXINFO = 0x0024;
-        public const int WM_WINDOWPOSCHANGED = 0x0047;
-        public const int WM_DISPLAYCHANGE = 0x007E;
-        public const int WM_NCLBUTTONDOWN = 0x00A1;
-        public const int WM_SYSCOMMAND = 0x0112;
-        public const int WM_MOVING = 0x0216;
-        public const int WM_POWERBROADCAST = 0x0218;
-        public const int WM_ENTERSIZEMOVE = 0x0231;
-        public const int WM_EXITSIZEMOVE = 0x0232;
-        public const int WM_DPICHANGED = 0x02E0;
-        public const int WM_DWMCOMPOSITIONCHANGED = 0x031E;
-
-        public const int MA_NOACTIVATE = 3;
-        public const int SW_HIDE = 0;
-        public const int SW_SHOWNOACTIVATE = 4;
-        public const int SW_SHOWNA = 8;
-
-        public const uint ULW_ALPHA = 0x00000002;
-        public const byte AC_SRC_OVER = 0x00;
-        public const byte AC_SRC_ALPHA = 0x01;
-
-        public const int SC_MINIMIZE = 0xF020;
-        public const int SC_MAXIMIZE = 0xF030;
-        public const int SC_CLOSE = 0xF060;
-
-        public const int SPI_SETWORKAREA = 0x002F;
-        public const int PBT_APMRESUMESUSPEND = 0x0007;
-        public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
-
-        public const int HTCAPTION = 0x0002;
-        public const int HTLEFT = 10;
-        public const int HTRIGHT = 11;
-        public const int HTTOP = 12;
-        public const int HTTOPLEFT = 13;
-        public const int HTTOPRIGHT = 14;
-        public const int HTBOTTOM = 15;
-        public const int HTBOTTOMLEFT = 16;
-        public const int HTBOTTOMRIGHT = 17;
-
-        public static readonly IntPtr HWND_TOP = IntPtr.Zero;
-        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
-
-        public const uint SWP_NOSIZE = 0x0001;
-        public const uint SWP_NOMOVE = 0x0002;
-        public const uint SWP_NOZORDER = 0x0004;
-        public const uint SWP_NOREDRAW = 0x0008;
-        public const uint SWP_NOACTIVATE = 0x0010;
-        public const uint SWP_FRAMECHANGED = 0x0020;
-        public const uint SWP_SHOWWINDOW = 0x0040;
-        public const uint SWP_NOOWNERZORDER = 0x0200;
-        public const int GWLP_HWNDPARENT = -8;
-        public const int DWMWA_CLOAKED = 14;
-
-        public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
-        public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
-
-        public const uint SYNCHRONIZE = 0x00100000;
-        public const uint INFINITE = 0xFFFFFFFF;
-        public const uint WAIT_OBJECT_0 = 0x00000000;
-        public const uint WAIT_ABANDONED = 0x00000080;
-        public const uint WAIT_TIMEOUT = 0x00000102;
-
-        public const int STD_INPUT_HANDLE = -10;
-        public const uint FILE_TYPE_DISK = 0x0001;
-        public const uint FILE_TYPE_PIPE = 0x0003;
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct POINT { public int X; public int Y; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct SIZE { public int cx; public int cy; }
-
-        [StructLayout(LayoutKind.Sequential, Pack = 1)]
-        public struct BLENDFUNCTION
-        {
-            public byte BlendOp;
-            public byte BlendFlags;
-            public byte SourceConstantAlpha;
-            public byte AlphaFormat;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct MINMAXINFO
-        {
-            public POINT ptReserved;
-            public POINT ptMaxSize;
-            public POINT ptMaxPosition;
-            public POINT ptMinTrackSize;
-            public POINT ptMaxTrackSize;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct RECT
-        {
-            public int Left;
-            public int Top;
-            public int Right;
-            public int Bottom;
-            public int Width { get { return Right - Left; } }
-            public int Height { get { return Bottom - Top; } }
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-        public struct MONITORINFO
-        {
-            public int cbSize;
-            public RECT rcMonitor;
-            public RECT rcWork;
-            public uint dwFlags;
-        }
-
-        public struct MonitorDisplayInfo
-        {
-            public IntPtr Handle;
-            public RECT MonitorRect;
-            public RECT WorkRect;
-            public uint Dpi;
-            public bool IsPrimary;
-        }
-
-        public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
-        public delegate void WinEventDelegate(
-            IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
-        [DllImport("shcore.dll", SetLastError = true)]
-        public static extern int SetProcessDpiAwareness(int awareness);
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool SetProcessDPIAware();
-        [DllImport("user32.dll")]
-        public static extern uint GetDpiForWindow(IntPtr hwnd);
-        [DllImport("user32.dll")]
-        public static extern uint GetDpiForSystem();
-        [DllImport("shcore.dll")]
-        public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
-        private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
-        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
-        private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
-        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-        [DllImport("user32.dll")]
-        public static extern bool IsWindowVisible(IntPtr hWnd);
-        [DllImport("user32.dll")]
-        public static extern bool IsIconic(IntPtr hWnd);
-        [DllImport("user32.dll")]
-        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
-        [DllImport("user32.dll")]
-        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-        [DllImport("user32.dll", EntryPoint = "GetWindowTextLengthW")]
-        public static extern int GetWindowTextLength(IntPtr hWnd);
-        [DllImport("shell32.dll")]
-        public static extern int SHQueryUserNotificationState(out int pquns);
-        [DllImport("user32.dll")]
-        public static extern IntPtr SetWinEventHook(
-            uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc,
-            uint idProcess, uint idThread, uint dwFlags);
-        [DllImport("user32.dll")]
-        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
-        [DllImport("user32.dll")]
-        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool UpdateLayeredWindow(
-            IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
-            IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
-        [DllImport("user32.dll")]
-        public static extern IntPtr GetDC(IntPtr hWnd);
-        [DllImport("user32.dll")]
-        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-        [DllImport("gdi32.dll")]
-        public static extern IntPtr CreateCompatibleDC(IntPtr hDC);
-        [DllImport("gdi32.dll")]
-        public static extern bool DeleteDC(IntPtr hDC);
-        [DllImport("gdi32.dll")]
-        public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hGdiObj);
-        [DllImport("user32.dll")]
-        public static extern bool ReleaseCapture();
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
-        [DllImport("user32.dll")]
-        public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
-        [DllImport("user32.dll")]
-        public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
-        [DllImport("user32.dll")]
-        public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
-        [DllImport("user32.dll")]
-        public static extern bool GetCursorPos(out POINT lpPoint);
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
-        [DllImport("user32.dll")]
-        public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
-        [DllImport("gdi32.dll")]
-        public static extern IntPtr CreateRoundRectRgn(int nLeft, int nTop, int nRight, int nBottom, int nWidthEllipse, int nHeightEllipse);
-        [DllImport("gdi32.dll")]
-        public static extern bool DeleteObject(IntPtr hObject);
-        [DllImport("dwmapi.dll")]
-        public static extern int DwmIsCompositionEnabled(out bool enabled);
-        [DllImport("dwmapi.dll")]
-        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern IntPtr CreateMutexW(IntPtr lpMutexAttributes, bool bInitialOwner, string lpName);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool ReleaseMutex(IntPtr hMutex);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern IntPtr CreateEventW(IntPtr lpEventAttributes, bool bManualReset, bool bInitialState, string lpName);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool SetEvent(IntPtr hEvent);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern uint WaitForMultipleObjects(uint nCount, IntPtr[] lpHandles, bool bWaitAll, uint dwMilliseconds);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool CloseHandle(IntPtr hObject);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern IntPtr GetStdHandle(int nStdHandle);
-        [DllImport("kernel32.dll")]
-        public static extern uint GetFileType(IntPtr hFile);
-
-        public static long GetWindowStyle(IntPtr hWnd)
-        {
-            if (hWnd == IntPtr.Zero) return 0L;
-            try
-            {
-                if (IntPtr.Size == 8) return GetWindowLongPtr64(hWnd, GWL_STYLE).ToInt64();
-                return (long)GetWindowLong32(hWnd, GWL_STYLE);
-            }
-            catch { return 0L; }
-        }
-
-        public static long GetWindowExStyle(IntPtr hWnd)
-        {
-            if (hWnd == IntPtr.Zero) return 0L;
-            try
-            {
-                if (IntPtr.Size == 8) return GetWindowLongPtr64(hWnd, GWL_EXSTYLE).ToInt64();
-                return (long)GetWindowLong32(hWnd, GWL_EXSTYLE);
-            }
-            catch { return 0L; }
-        }
-
-        public static bool DetachHiddenOwnerWindow(IntPtr hWnd)
-        {
-            if (hWnd == IntPtr.Zero) return false;
-            try
-            {
-                IntPtr owner = (IntPtr.Size == 8)
-                    ? GetWindowLongPtr64(hWnd, GWLP_HWNDPARENT)
-                    : new IntPtr(GetWindowLong32(hWnd, GWLP_HWNDPARENT));
-                if (owner == IntPtr.Zero) return false;
-                if (IntPtr.Size == 8)
-                    SetWindowLongPtr64(hWnd, GWLP_HWNDPARENT, IntPtr.Zero);
-                else
-                    SetWindowLong32(hWnd, GWLP_HWNDPARENT, 0);
-                return true;
-            }
-            catch { return false; }
-        }
-
-        public static bool IsUserInFullscreenOrPresentation()
-        {
-            try
-            {
-                int quns;
-                if (SHQueryUserNotificationState(out quns) == 0)
-                {
-                    return quns == QUNS_BUSY
-                        || quns == QUNS_RUNNING_D3D_FULL_SCREEN
-                        || quns == QUNS_PRESENTATION_MODE;
-                }
-            }
-            catch { }
-            return false;
-        }
-
-        public static bool HasTopMostExStyle(IntPtr hWnd)
-        {
-            return (GetWindowExStyle(hWnd) & WS_EX_TOPMOST) != 0;
-        }
-
-        public static bool IsWindowCloaked(IntPtr hWnd)
-        {
-            if (hWnd == IntPtr.Zero) return false;
-            try
-            {
-                int cloaked = 0;
-                int hr = DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int)));
-                return hr == 0 && cloaked != 0;
-            }
-            catch { return false; }
-        }
-
-        public static bool ForceReassertTopMost(IntPtr hWnd, bool alreadyHasTopMostStyle)
-        {
-            if (hWnd == IntPtr.Zero) return false;
-            const uint baseFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            if (alreadyHasTopMostStyle)
-            {
-                SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, baseFlags | SWP_NOREDRAW);
-            }
-            bool ok = SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, baseFlags);
-            if (ok)
-            {
-                SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0, baseFlags);
-            }
-            return ok;
-        }
-
-        private static bool IsSystemOrTransientYieldClass(string className)
-        {
-            if (string.IsNullOrEmpty(className)) return false;
-            if (string.Equals(className, "#32768", StringComparison.Ordinal)
-                || string.Equals(className, "tooltips_class32", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "ComboLBox", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "DropDown", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "SysShadow", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "IME", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "MSCTFIME UI", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "TaskListThumbnailWnd", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "MultitaskingViewFrame", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "ForegroundStaging", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "NativeHWNDHost", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "ScreenClippingHost", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "SnippingTool", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "Snipaste", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(className, "PixPin", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-            if (className.IndexOf("Screenshot", StringComparison.OrdinalIgnoreCase) >= 0
-                || className.IndexOf("ScreenCapture", StringComparison.OrdinalIgnoreCase) >= 0
-                || className.IndexOf("ScreenClip", StringComparison.OrdinalIgnoreCase) >= 0
-                || className.IndexOf("Snipping", StringComparison.OrdinalIgnoreCase) >= 0
-                || className.IndexOf("TrayWnd", StringComparison.OrdinalIgnoreCase) >= 0
-                || className.IndexOf("SysShadow", StringComparison.OrdinalIgnoreCase) >= 0
-                || className.IndexOf("PopupMenu", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return true;
-            }
-            return false;
-        }
-
-        internal static bool ShouldTreatHigherWindowAsOccluder(
-            bool isVisible,
-            bool isIconic,
-            uint otherPid,
-            uint ownPid,
-            long otherExStyle,
-            string className,
-            RECT myRect,
-            RECT otherRect,
-            long otherStyle = 0L,
-            bool hasOwner = false,
-            bool hasTitle = true,
-            bool coversMonitorFullscreen = false)
-        {
-            if (!isVisible || isIconic) return false;
-            if (ownPid != 0 && otherPid == ownPid) return false;
-            if ((otherExStyle & WS_EX_TRANSPARENT) != 0) return false;
-            if (myRect.Width <= 0 || myRect.Height <= 0 || otherRect.Width <= 0 || otherRect.Height <= 0) return false;
-            if (IsSystemOrTransientYieldClass(className)) return false;
-
-            bool isTopMost = (otherExStyle & WS_EX_TOPMOST) != 0;
-            if (isTopMost)
-            {
-                // Yield to fullscreen TopMost overlays (video players, snipping dimmers, screen recorders, games)
-                if (coversMonitorFullscreen) return false;
-                // Yield to non-activating floating tool/tooltip/menu surfaces
-                if ((otherExStyle & WS_EX_NOACTIVATE) != 0 && (otherExStyle & WS_EX_TOOLWINDOW) != 0) return false;
-                // Yield to transient popup menus/dropdowns (e.g., Chrome/Electron context menus & popovers)
-                bool isPopup = (otherStyle & WS_POPUP) != 0;
-                if (isPopup && (hasOwner || !hasTitle))
-                {
-                    if ((otherExStyle & WS_EX_TOOLWINDOW) != 0
-                        || (otherExStyle & WS_EX_NOACTIVATE) != 0
-                        || (!string.IsNullOrEmpty(className) && (
-                            className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)
-                            || className.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0
-                            || className.IndexOf("DropShadow", StringComparison.OrdinalIgnoreCase) >= 0)))
-                    {
-                        return false;
-                    }
-                }
-            }
-
-            return myRect.Left < otherRect.Right
-                && myRect.Right > otherRect.Left
-                && myRect.Top < otherRect.Bottom
-                && myRect.Bottom > otherRect.Top;
-        }
-
-        private static bool DoesRectCoverMonitor(IntPtr hWnd, RECT rect)
-        {
-            try
-            {
-                IntPtr hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-                if (hMon == IntPtr.Zero) return false;
-                MONITORINFO mi = new MONITORINFO();
-                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
-                if (!GetMonitorInfo(hMon, ref mi)) return false;
-                int monW = mi.rcMonitor.Width;
-                int monH = mi.rcMonitor.Height;
-                if (monW <= 0 || monH <= 0) return false;
-                return rect.Width >= (int)(monW * 0.92) && rect.Height >= (int)(monH * 0.92);
-            }
-            catch { return false; }
-        }
-
-        public static bool IsOccludedBySolidHigherWindow(
-            IntPtr hWnd, uint ownPid, out IntPtr occluderHwnd, out string occluderClass, out uint occluderPid, out long occluderExStyle)
-        {
-            occluderHwnd = IntPtr.Zero;
-            occluderClass = string.Empty;
-            occluderPid = 0;
-            occluderExStyle = 0;
-            if (hWnd == IntPtr.Zero) return false;
-            RECT myRect;
-            if (!GetWindowRect(hWnd, out myRect) || myRect.Width <= 0 || myRect.Height <= 0) return false;
-
-            IntPtr cur = GetWindow(hWnd, GW_HWNDPREV);
-            StringBuilder clsBuf = new StringBuilder(96);
-            int totalSteps = 0;
-            while (cur != IntPtr.Zero && totalSteps < 2048)
-            {
-                totalSteps++;
-                if (IsWindowVisible(cur) && !IsIconic(cur) && !IsWindowCloaked(cur))
-                {
-                    uint pid;
-                    GetWindowThreadProcessId(cur, out pid);
-                    if (ownPid == 0 || pid != ownPid)
-                    {
-                        long exStyle = GetWindowExStyle(cur);
-                        if ((exStyle & WS_EX_TRANSPARENT) == 0)
-                        {
-                            RECT otherRect;
-                            if (GetWindowRect(cur, out otherRect)
-                                && myRect.Left < otherRect.Right
-                                && myRect.Right > otherRect.Left
-                                && myRect.Top < otherRect.Bottom
-                                && myRect.Bottom > otherRect.Top)
-                            {
-                                clsBuf.Length = 0;
-                                string cls = GetClassName(cur, clsBuf, clsBuf.Capacity) > 0 ? clsBuf.ToString() : string.Empty;
-                                long style = GetWindowStyle(cur);
-                                bool hasOwner = GetWindow(cur, GW_OWNER) != IntPtr.Zero;
-                                bool hasTitle = GetWindowTextLength(cur) > 0;
-                                bool coversMon = ((exStyle & WS_EX_TOPMOST) != 0) && DoesRectCoverMonitor(cur, otherRect);
-                                if (ShouldTreatHigherWindowAsOccluder(
-                                    true, false, pid, ownPid, exStyle, cls, myRect, otherRect,
-                                    style, hasOwner, hasTitle, coversMon))
-                                {
-                                    occluderHwnd = cur;
-                                    occluderClass = cls;
-                                    occluderPid = pid;
-                                    occluderExStyle = exStyle;
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-                cur = GetWindow(cur, GW_HWNDPREV);
-            }
-            return false;
-        }
-
-        public static bool HasRedirectedStdinPipe()
-        {
-            try
-            {
-                IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
-                if (hIn == IntPtr.Zero || hIn == new IntPtr(-1)) return false;
-                uint ft = GetFileType(hIn);
-                return ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK;
-            }
-            catch { return false; }
-        }
-
-        public static void EnablePerMonitorDpiV2()
-        {
-            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch { }
-            try { if (SetProcessDpiAwareness(2) == 0) return; } catch { }
-            try { SetProcessDPIAware(); } catch { }
-        }
-
-        public static bool IsDwmActive()
-        {
-            try { bool en = false; return DwmIsCompositionEnabled(out en) == 0 && en; }
-            catch { return false; }
-        }
-
-        public static uint GetSafeDpiForWindow(IntPtr hwnd)
-        {
-            if (hwnd != IntPtr.Zero)
-            {
-                try
-                {
-                    uint wdpi = GetDpiForWindow(hwnd);
-                    if (wdpi >= 72 && wdpi <= 576) return wdpi;
-                }
-                catch { }
-            }
-            return GetSafeSystemDpi();
-        }
-
-        public static uint GetSafeDpiForMonitor(IntPtr hMon)
-        {
-            if (hMon != IntPtr.Zero)
-            {
-                try
-                {
-                    uint dx = 96, dy = 96;
-                    if (GetDpiForMonitor(hMon, 0, out dx, out dy) == 0 && dx >= 72 && dx <= 576) return dx;
-                }
-                catch { }
-            }
-            return GetSafeSystemDpi();
-        }
-
-        public static uint GetSafeSystemDpi()
-        {
-            try
-            {
-                uint sdpi = GetDpiForSystem();
-                if (sdpi >= 72 && sdpi <= 576) return sdpi;
-            }
-            catch { }
-            return 96;
-        }
-
-        public static RECT GetWorkAreaForWindow(IntPtr hwnd)
-        {
-            return GetWorkAreaFromMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
-        }
-
-        public static RECT GetWorkAreaForPoint(int x, int y)
-        {
-            return GetWorkAreaFromMonitor(MonitorFromPoint(new POINT { X = x, Y = y }, MONITOR_DEFAULTTONEAREST));
-        }
-
-        public static RECT GetPrimaryWorkArea(out uint dpi)
-        {
-            IntPtr hMon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTOPRIMARY);
-            dpi = GetSafeDpiForMonitor(hMon);
-            return GetWorkAreaFromMonitor(hMon);
-        }
-
-        public static bool TryGetMonitorDisplayInfo(IntPtr hMon, out MonitorDisplayInfo info)
-        {
-            info = new MonitorDisplayInfo();
-            if (hMon == IntPtr.Zero) return false;
-            try
-            {
-                MONITORINFO mi = new MONITORINFO();
-                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
-                if (GetMonitorInfo(hMon, ref mi) && mi.rcMonitor.Width > 0 && mi.rcMonitor.Height > 0)
-                {
-                    info.Handle = hMon;
-                    info.MonitorRect = mi.rcMonitor;
-                    info.WorkRect = (mi.rcWork.Width > 0 && mi.rcWork.Height > 0) ? mi.rcWork : mi.rcMonitor;
-                    info.Dpi = GetSafeDpiForMonitor(hMon);
-                    info.IsPrimary = (mi.dwFlags & 1u) != 0;
-                    return true;
-                }
-            }
-            catch { }
-            return false;
-        }
-
-        public static MonitorDisplayInfo[] GetAllMonitors()
-        {
-            List<MonitorDisplayInfo> list = new List<MonitorDisplayInfo>();
-            try
-            {
-                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, ref RECT clipRect, IntPtr data)
-                {
-                    MonitorDisplayInfo info;
-                    if (TryGetMonitorDisplayInfo(hMon, out info))
-                        list.Add(info);
-                    return true;
-                }, IntPtr.Zero);
-            }
-            catch { }
-
-            if (list.Count == 0)
-            {
-                uint primaryDpi;
-                RECT fbWork = GetPrimaryWorkArea(out primaryDpi);
-                Rectangle fbBounds = Screen.PrimaryScreen != null
-                    ? Screen.PrimaryScreen.Bounds
-                    : new Rectangle(fbWork.Left, fbWork.Top, fbWork.Width, fbWork.Height);
-                RECT fbMon = new RECT
-                {
-                    Left = fbBounds.Left,
-                    Top = fbBounds.Top,
-                    Right = fbBounds.Right,
-                    Bottom = fbBounds.Bottom
-                };
-                list.Add(new MonitorDisplayInfo
-                {
-                    Handle = IntPtr.Zero,
-                    MonitorRect = (fbMon.Width > 0 && fbMon.Height > 0) ? fbMon : fbWork,
-                    WorkRect = fbWork,
-                    Dpi = primaryDpi,
-                    IsPrimary = true
-                });
-            }
-            return list.ToArray();
-        }
-
-        public static MonitorDisplayInfo GetCursorOrPrimaryMonitorInfo()
-        {
-            try
-            {
-                POINT curPt;
-                if (GetCursorPos(out curPt))
-                {
-                    IntPtr hMon = MonitorFromPoint(curPt, MONITOR_DEFAULTTONEAREST);
-                    MonitorDisplayInfo curInfo;
-                    if (TryGetMonitorDisplayInfo(hMon, out curInfo))
-                        return curInfo;
-                }
-            }
-            catch { }
-
-            IntPtr hPri = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTOPRIMARY);
-            MonitorDisplayInfo priInfo;
-            if (TryGetMonitorDisplayInfo(hPri, out priInfo))
-                return priInfo;
-
-            uint dpi;
-            RECT work = GetPrimaryWorkArea(out dpi);
-            return new MonitorDisplayInfo
-            {
-                Handle = IntPtr.Zero,
-                MonitorRect = work,
-                WorkRect = work,
-                Dpi = dpi,
-                IsPrimary = true
-            };
-        }
-
-        public static RECT GetCursorOrPrimaryWorkArea(out uint dpi)
-        {
-            MonitorDisplayInfo info = GetCursorOrPrimaryMonitorInfo();
-            dpi = info.Dpi >= 72 ? info.Dpi : GetSafeSystemDpi();
-            return info.WorkRect;
-        }
-
-        private static RECT GetWorkAreaFromMonitor(IntPtr hMon)
-        {
-            if (hMon != IntPtr.Zero)
-            {
-                MONITORINFO mi = new MONITORINFO();
-                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
-                if (GetMonitorInfo(hMon, ref mi) && mi.rcWork.Width > 0 && mi.rcWork.Height > 0)
-                    return mi.rcWork;
-            }
-            Rectangle fb = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1920, 1040);
-            return new RECT { Left = fb.Left, Top = fb.Top, Right = fb.Right, Bottom = fb.Bottom };
-        }
-    }
-
-    internal sealed class HostOptions
-    {
-#if SELF_TEST
-        public bool SelfTest;
-#endif
-        public int ParentPid;
-        public int Port;
-        public string TargetUrl;
-        public string HudToken;
-        public string PluginDataDir;
-        public string ViewMode = "pill";
-        public bool AlwaysOnTop = true;
-        public bool EdgeAutoHide = true;
-        public string EdgeDock = "none";
-        public string AnchorCorner = "top-right";
-        public int? SavedStackWidth;
-        public int? SavedCustomHeight;
-        public int? InitialPhysicalX;
-        public int? InitialPhysicalY;
-        public int? InitialLogicalX;
-        public int? InitialLogicalY;
-        public int? InitialLogicalW;
-        public int? InitialLogicalH;
-        public bool ForceRegionClip;
-    }
-
-    internal sealed class EdgeStripForm : Form
-    {
-        private readonly Action _onActivatedClick;
-        private bool _topMost;
-        private NativeMethods.RECT _lastRect;
-        private string _lastDock = string.Empty;
-        private string _lastVisual = string.Empty;
-        private uint _lastDpi;
-        private bool _hasRendered;
-
-        public EdgeStripForm(bool topMost, Action onActivatedClick)
-        {
-            _topMost = topMost;
-            _onActivatedClick = onActivatedClick;
-            this.Text = "Flow Pilot Edge Strip";
-            this.FormBorderStyle = FormBorderStyle.None;
-            this.ShowInTaskbar = false;
-            this.StartPosition = FormStartPosition.Manual;
-            this.AutoScaleMode = AutoScaleMode.None;
-            this.Cursor = Cursors.Hand;
-            this.Size = new Size(6, 36);
-        }
-
-        protected override bool ShowWithoutActivation { get { return true; } }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ExStyle |= NativeMethods.WS_EX_LAYERED | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;
-                if (_topMost) cp.ExStyle |= NativeMethods.WS_EX_TOPMOST;
-                return cp;
-            }
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
-            {
-                m.Result = new IntPtr(NativeMethods.MA_NOACTIVATE);
-                return;
-            }
-            if (m.Msg == NativeMethods.WM_DPICHANGED)
-            {
-                m.Result = IntPtr.Zero;
-                return;
-            }
-            base.WndProc(ref m);
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e != null && e.Button == MouseButtons.Left && _onActivatedClick != null)
-            {
-                try { _onActivatedClick(); } catch { }
-            }
-        }
-
-        public bool IsStripVisible
-        {
-            get { return !IsDisposed && IsHandleCreated && NativeMethods.IsWindowVisible(this.Handle); }
-        }
-
-        public bool TryGetScreenRect(out NativeMethods.RECT rect)
-        {
-            if (!IsDisposed && IsHandleCreated && NativeMethods.GetWindowRect(this.Handle, out rect))
-                return true;
-            rect = _lastRect;
-            return _hasRendered && rect.Width > 0 && rect.Height > 0;
-        }
-
-        public void SetTopMost(bool topMost)
-        {
-            _topMost = topMost;
-            if (!IsDisposed && IsHandleCreated)
-            {
-                NativeMethods.SetWindowPos(
-                    this.Handle,
-                    topMost ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_NOTOPMOST,
-                    0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
-            }
-        }
-
-        public bool ForceReassertTopMost()
-        {
-            _topMost = true;
-            if (!IsDisposed && IsHandleCreated && NativeMethods.IsWindowVisible(this.Handle))
-            {
-                bool hadStyle = NativeMethods.HasTopMostExStyle(this.Handle);
-                return NativeMethods.ForceReassertTopMost(this.Handle, hadStyle);
-            }
-            return false;
-        }
-
-        public void BringAboveOwner(bool topMost)
-        {
-            _topMost = topMost;
-            if (!IsDisposed && IsHandleCreated && NativeMethods.IsWindowVisible(this.Handle))
-            {
-                NativeMethods.SetWindowPos(
-                    this.Handle,
-                    topMost ? NativeMethods.HWND_TOPMOST : IntPtr.Zero,
-                    0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
-            }
-        }
-
-        public void HideStrip()
-        {
-            if (!IsDisposed && IsHandleCreated && NativeMethods.IsWindowVisible(this.Handle))
-            {
-                NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_HIDE);
-            }
-        }
-
-        public void ShowOrUpdate(NativeMethods.RECT rect, string dock, string visualState, uint dpi, bool topMost)
-        {
-            if (IsDisposed) return;
-            if (!IsHandleCreated) this.CreateHandle();
-            if (!IsHandleCreated || this.Handle == IntPtr.Zero) return;
-
-            int w = Math.Max(4, rect.Width);
-            int h = Math.Max(24, rect.Height);
-            NativeMethods.RECT normRect = new NativeMethods.RECT { Left = rect.Left, Top = rect.Top, Right = rect.Left + w, Bottom = rect.Top + h };
-            string normDock = string.Equals(dock, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
-            string normVis = HudForm.NormalizeEdgeVisualState(visualState);
-            uint safeDpi = dpi >= 72 ? dpi : 96u;
-            bool needPaint = !_hasRendered
-                || normRect.Width != _lastRect.Width
-                || normRect.Height != _lastRect.Height
-                || !string.Equals(normDock, _lastDock, StringComparison.Ordinal)
-                || !string.Equals(normVis, _lastVisual, StringComparison.Ordinal)
-                || safeDpi != _lastDpi;
-            bool needMove = !_hasRendered
-                || normRect.Left != _lastRect.Left
-                || normRect.Top != _lastRect.Top;
-
-            if (needPaint)
-            {
-                RenderLayeredBitmap(normRect, normDock, normVis, safeDpi);
-                _lastRect = normRect;
-                _lastDock = normDock;
-                _lastVisual = normVis;
-                _lastDpi = safeDpi;
-                _hasRendered = true;
-            }
-            else if (needMove)
-            {
-                NativeMethods.SetWindowPos(
-                    this.Handle,
-                    topMost ? NativeMethods.HWND_TOPMOST : IntPtr.Zero,
-                    normRect.Left, normRect.Top, 0, 0,
-                    NativeMethods.SWP_NOSIZE | (topMost ? 0u : NativeMethods.SWP_NOZORDER) | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
-                _lastRect = normRect;
-            }
-
-            _topMost = topMost;
-            if (!NativeMethods.IsWindowVisible(this.Handle))
-            {
-                NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_SHOWNA);
-            }
-            NativeMethods.SetWindowPos(
-                this.Handle,
-                topMost ? NativeMethods.HWND_TOPMOST : IntPtr.Zero,
-                0, 0, 0, 0,
-                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
-        }
-
-        private static Color ResolveStripFillColor(string visualState)
-        {
-            if (string.Equals(visualState, "alert", StringComparison.Ordinal))
-                return Color.FromArgb(255, 225, 29, 72);
-            if (string.Equals(visualState, "offline", StringComparison.Ordinal))
-                return Color.FromArgb(255, 180, 83, 9);
-            if (string.Equals(visualState, "running", StringComparison.Ordinal))
-                return Color.FromArgb(255, 43, 68, 255);
-            return Color.FromArgb(148, 43, 68, 255);
-        }
-
-        internal static Bitmap CreateStripBitmap(int width, int height, string dock, string visualState, uint dpi)
-        {
-            int w = Math.Max(4, width);
-            int h = Math.Max(24, height);
-            double scale = (dpi >= 72 ? dpi : 96u) / 96.0;
-            float r = (float)Math.Max(2.0, Math.Min(w, Math.Min(h / 2.0, 6.0 * scale)));
-            float d = r * 2.0f;
-            string normDock = string.Equals(dock, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
-
-            Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
-            try
-            {
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.Clear(Color.Transparent);
-
-                    using (GraphicsPath path = new GraphicsPath())
-                    {
-                        if (normDock == "left")
-                        {
-                            path.AddLine(0f, 0f, w - r, 0f);
-                            path.AddArc(w - d, 0f, d, d, 270f, 90f);
-                            path.AddLine(w, r, w, h - r);
-                            path.AddArc(w - d, h - d, d, d, 0f, 90f);
-                            path.AddLine(w - r, h, 0f, h);
-                            path.CloseFigure();
-                        }
-                        else
-                        {
-                            path.AddArc(0f, 0f, d, d, 180f, 90f);
-                            path.AddLine(r, 0f, w, 0f);
-                            path.AddLine(w, 0f, w, h);
-                            path.AddLine(w, h, r, h);
-                            path.AddArc(0f, h - d, d, d, 90f, 90f);
-                            path.CloseFigure();
-                        }
-
-                        using (SolidBrush fill = new SolidBrush(ResolveStripFillColor(visualState)))
-                        {
-                            g.FillPath(fill, path);
-                        }
-
-                        g.SetClip(path);
-                        using (Pen hiPen = new Pen(Color.FromArgb(107, 255, 255, 255), Math.Max(1.0f, (float)scale)))
-                        {
-                            float hiX = (normDock == "left") ? (w - 0.5f) : 0.5f;
-                            g.DrawLine(hiPen, hiX, 0f, hiX, h);
-                        }
-                    }
-                }
-                return bmp;
-            }
-            catch
-            {
-                bmp.Dispose();
-                throw;
-            }
-        }
-
-        private void RenderLayeredBitmap(NativeMethods.RECT rect, string dock, string visualState, uint dpi)
-        {
-            int w = Math.Max(4, rect.Width);
-            int h = Math.Max(24, rect.Height);
-            using (Bitmap bmp = CreateStripBitmap(w, h, dock, visualState, dpi))
-            {
-                IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
-                if (screenDc == IntPtr.Zero) return;
-                IntPtr memDc = IntPtr.Zero;
-                IntPtr hBmp = IntPtr.Zero;
-                IntPtr oldBmp = IntPtr.Zero;
-                try
-                {
-                    memDc = NativeMethods.CreateCompatibleDC(screenDc);
-                    hBmp = bmp.GetHbitmap(Color.FromArgb(0));
-                    oldBmp = NativeMethods.SelectObject(memDc, hBmp);
-
-                    NativeMethods.POINT dstPt = new NativeMethods.POINT { X = rect.Left, Y = rect.Top };
-                    NativeMethods.SIZE size = new NativeMethods.SIZE { cx = w, cy = h };
-                    NativeMethods.POINT srcPt = new NativeMethods.POINT { X = 0, Y = 0 };
-                    NativeMethods.BLENDFUNCTION blend = new NativeMethods.BLENDFUNCTION
-                    {
-                        BlendOp = NativeMethods.AC_SRC_OVER,
-                        BlendFlags = 0,
-                        SourceConstantAlpha = 255,
-                        AlphaFormat = NativeMethods.AC_SRC_ALPHA
-                    };
-                    NativeMethods.UpdateLayeredWindow(
-                        this.Handle, screenDc, ref dstPt, ref size, memDc, ref srcPt, 0, ref blend, NativeMethods.ULW_ALPHA);
-                }
-                finally
-                {
-                    if (oldBmp != IntPtr.Zero && memDc != IntPtr.Zero) NativeMethods.SelectObject(memDc, oldBmp);
-                    if (hBmp != IntPtr.Zero) NativeMethods.DeleteObject(hBmp);
-                    if (memDc != IntPtr.Zero) NativeMethods.DeleteDC(memDc);
-                    NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
-                }
-            }
-        }
-    }
-
-    internal sealed class HudForm : Form
-    {
-        public const string HostVersion = "3.11.3";
+        public const string HostVersion = "4.0.0";
         public const string LightweightBrowserArgs =
             "--disable-features=msSmartScreenProtection,Translate,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess --renderer-process-limit=1 --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check";
 
@@ -1062,10 +42,13 @@ namespace AgyFlowPilot
         private const int MaxNavRetries = 3;
         private static readonly object _logLock = new object();
         private static readonly int _cachedPid = SafeGetCurrentPid();
+        private static readonly int[] TopMostFightBackoffSec = new int[] { 3, 10, 30, 60 };
 
         private readonly HostOptions _opts;
         private readonly bool _useRegionFallback;
         private readonly JavaScriptSerializer _json;
+        private readonly Dictionary<string, TopologyPosition> _positionsByTopology;
+        private readonly DisplayChangeDebouncer _displayDebouncer = new DisplayChangeDebouncer();
 
         private CoreWebView2Environment _env;
         private CoreWebView2Controller _controller;
@@ -1088,6 +71,7 @@ namespace AgyFlowPilot
         private System.Windows.Forms.Timer _edgePollTimer;
         private System.Windows.Forms.Timer _edgeAnimFallbackTimer;
         private System.Windows.Forms.Timer _edgeExpandReadyTimer;
+        private System.Windows.Forms.Timer _displayChangeDebounceTimer;
         private bool _edgeAnimActive;
         private bool _edgeAnimHiding;
         private bool _edgeWaitingExpandReady;
@@ -1098,6 +82,7 @@ namespace AgyFlowPilot
         private bool _pendingResizeIdleOpen;
         private string _viewMode;
         private string _anchorCorner;
+        private string _currentTopologyKey = string.Empty;
         private int _logicalWidth;
         private int _logicalHeight;
         private uint _currentDpi;
@@ -1145,11 +130,12 @@ namespace AgyFlowPilot
         private System.Windows.Forms.Timer _visibilityGuardTimer;
         private System.Windows.Forms.Timer _navRetryTimer;
 
-        public HudForm(HostOptions opts)
+        public HudWindow(HostOptions opts)
         {
             _opts = opts;
             _ownPid = (uint)SafeGetCurrentPid();
             _json = new JavaScriptSerializer();
+            _positionsByTopology = DisplayTopology.CloneMap(opts != null ? opts.PositionsByTopology : null);
             _shutdownEvent = NativeMethods.CreateEventW(IntPtr.Zero, true, false, null);
             _alwaysOnTop = opts.AlwaysOnTop;
             _edgeAutoHide = opts.EdgeAutoHide;
@@ -1252,13 +238,13 @@ namespace AgyFlowPilot
             NativeMethods.RECT actualRect = GetCurrentWindowRectSafe();
             LogHostEvent("startup_bounds", string.Format(
                 CultureInfo.InvariantCulture,
-                "usedSaved={0} saved={1},{2} expected={3},{4},{5}x{6} actual={7},{8},{9}x{10} dpi={11} edgeDock={12}",
+                "usedSaved={0} saved={1},{2} expected={3},{4},{5}x{6} actual={7},{8},{9}x{10} dpi={11} edgeDock={12} topology={13}",
                 _usedSavedInitialPosition,
                 _opts.InitialPhysicalX.HasValue ? _opts.InitialPhysicalX.Value.ToString(CultureInfo.InvariantCulture) : "null",
                 _opts.InitialPhysicalY.HasValue ? _opts.InitialPhysicalY.Value.ToString(CultureInfo.InvariantCulture) : "null",
                 _initialPhysicalBounds.X, _initialPhysicalBounds.Y, _initialPhysicalBounds.Width, _initialPhysicalBounds.Height,
                 actualRect.Left, actualRect.Top, actualRect.Width, actualRect.Height,
-                _currentDpi, _edgeDock ?? "none"));
+                _currentDpi, _edgeDock ?? "none", _currentTopologyKey ?? string.Empty));
         }
 
         private void ReassertInitialPhysicalBounds(bool detachOwner)
@@ -1420,6 +406,41 @@ namespace AgyFlowPilot
             {
                 NativeMethods.MonitorDisplayInfo[] monitors = NativeMethods.GetAllMonitors();
                 NativeMethods.MonitorDisplayInfo cursorOrPrimary = NativeMethods.GetCursorOrPrimaryMonitorInfo();
+                _currentTopologyKey = DisplayTopology.ComputeFingerprint(monitors);
+
+                int? startPhysX = _opts.InitialPhysicalX;
+                int? startPhysY = _opts.InitialPhysicalY;
+                int? startLogX = _opts.InitialLogicalX;
+                int? startLogY = _opts.InitialLogicalY;
+
+                TopologyPosition savedTopo = null;
+                if (!_opts.HasExplicitPositionArg
+                    && !string.IsNullOrEmpty(_currentTopologyKey)
+                    && _positionsByTopology.TryGetValue(_currentTopologyKey, out savedTopo)
+                    && savedTopo != null)
+                {
+                    startPhysX = savedTopo.Left;
+                    startPhysY = savedTopo.Top;
+                    _edgeDock = _edgeAutoHide ? NormalizeEdgeDock(savedTopo.Dock) : "none";
+                    if (!string.IsNullOrEmpty(savedTopo.AnchorCorner))
+                    {
+                        _anchorCorner = NormalizeAnchor(savedTopo.AnchorCorner);
+                    }
+                    if (_viewMode != "icon" && !_opts.InitialLogicalW.HasValue
+                        && savedTopo.Width.HasValue
+                        && savedTopo.Width.Value >= MinStackLogicalWidth
+                        && savedTopo.Width.Value <= 960)
+                    {
+                        _logicalWidth = savedTopo.Width.Value;
+                    }
+                    if (_viewMode == "stack" && !_opts.InitialLogicalH.HasValue && !_opts.SavedCustomHeight.HasValue
+                        && savedTopo.Height.HasValue
+                        && savedTopo.Height.Value >= MinStackLogicalHeight
+                        && savedTopo.Height.Value <= 4096)
+                    {
+                        _logicalHeight = savedTopo.Height.Value;
+                    }
+                }
 
                 int physX, physY, physW, physH;
                 uint targetDpi;
@@ -1427,12 +448,23 @@ namespace AgyFlowPilot
                 string anchor;
                 bool usedSaved;
                 ResolveInitialPhysicalBounds(
-                    _opts.InitialPhysicalX, _opts.InitialPhysicalY,
-                    _opts.InitialLogicalX, _opts.InitialLogicalY,
+                    startPhysX, startPhysY,
+                    startLogX, startLogY,
                     _logicalWidth, _logicalHeight,
                     monitors, cursorOrPrimary,
                     out physX, out physY, out physW, out physH,
                     out targetDpi, out targetWork, out anchor, out usedSaved);
+
+                if (!usedSaved && savedTopo != null && (_opts.InitialPhysicalX.HasValue || _opts.InitialLogicalX.HasValue))
+                {
+                    ResolveInitialPhysicalBounds(
+                        _opts.InitialPhysicalX, _opts.InitialPhysicalY,
+                        _opts.InitialLogicalX, _opts.InitialLogicalY,
+                        _logicalWidth, _logicalHeight,
+                        monitors, cursorOrPrimary,
+                        out physX, out physY, out physW, out physH,
+                        out targetDpi, out targetWork, out anchor, out usedSaved);
+                }
 
                 if (_edgeAutoHide && _edgeDock != "none")
                 {
@@ -1462,6 +494,201 @@ namespace AgyFlowPilot
             finally
             {
                 _suppressDpiSuggestedRect = false;
+            }
+        }
+
+        private void RecordCurrentTopologyPosition(
+            int physX, int physY, uint dpi, NativeMethods.MonitorDisplayInfo[] monitors, bool persistConfig)
+        {
+            NativeMethods.MonitorDisplayInfo[] activeMons = (monitors != null && monitors.Length > 0)
+                ? monitors
+                : NativeMethods.GetAllMonitors();
+            string fp = DisplayTopology.ComputeFingerprint(activeMons);
+            _currentTopologyKey = fp;
+
+            uint safeDpi = dpi >= 72 ? dpi : 96u;
+            double scale = safeDpi / 96.0;
+            int logicalX = (int)Math.Round(physX / scale);
+            int logicalY = (int)Math.Round(physY / scale);
+
+            TopologyPosition pos = new TopologyPosition
+            {
+                Left = physX,
+                Top = physY,
+                Dock = _edgeAutoHide ? NormalizeEdgeDock(_edgeDock) : "none",
+                Width = (_viewMode == "icon") ? (int?)null : _logicalWidth,
+                Height = (_viewMode == "stack") ? (int?)_logicalHeight : (int?)null,
+                AnchorCorner = NormalizeAnchor(_anchorCorner),
+                UpdatedAtMs = DisplayTopology.UtcNowUnixMs()
+            };
+            DisplayTopology.UpsertPosition(_positionsByTopology, fp, pos, DisplayTopology.MaxSavedTopologies);
+
+            if (persistConfig && _opts != null && !string.IsNullOrWhiteSpace(_opts.PluginDataDir))
+            {
+                DisplayTopology.TryPersistHudBoundsAndTopology(
+                    _opts.PluginDataDir,
+                    physX,
+                    physY,
+                    logicalX,
+                    logicalY,
+                    _edgeDock,
+                    _anchorCorner,
+                    _positionsByTopology);
+            }
+        }
+
+        private void ScheduleDisplayTopologyReconcile(string reason)
+        {
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            _displayDebouncer.RecordEvent(reason, DateTime.UtcNow);
+            if (_displayChangeDebounceTimer == null)
+            {
+                _displayChangeDebounceTimer = new System.Windows.Forms.Timer
+                {
+                    Interval = DisplayTopology.DisplayChangeDebounceMs
+                };
+                _displayChangeDebounceTimer.Tick += OnDisplayChangeDebounceTick;
+            }
+            _displayChangeDebounceTimer.Stop();
+            _displayChangeDebounceTimer.Interval = DisplayTopology.DisplayChangeDebounceMs;
+            _displayChangeDebounceTimer.Start();
+        }
+
+        private void OnDisplayChangeDebounceTick(object sender, EventArgs e)
+        {
+            if (_displayChangeDebounceTimer != null)
+            {
+                try { _displayChangeDebounceTimer.Stop(); } catch { }
+            }
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            if (_inInteractiveMove || _inInteractiveResize || _inExternalSizeMove)
+            {
+                ScheduleDisplayTopologyReconcile(_displayDebouncer.LastReason);
+                return;
+            }
+            string reason = _displayDebouncer.LastReason;
+            _displayDebouncer.Consume();
+            ReconcileDisplayTopology(string.IsNullOrEmpty(reason) ? "display_change" : reason);
+        }
+
+        private void ReconcileDisplayTopology(string reason)
+        {
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            try
+            {
+                NativeMethods.MonitorDisplayInfo[] monitors = NativeMethods.GetAllMonitors();
+                NativeMethods.MonitorDisplayInfo cursorOrPrimary = NativeMethods.GetCursorOrPrimaryMonitorInfo();
+                string newFp = DisplayTopology.ComputeFingerprint(monitors);
+                _currentTopologyKey = newFp;
+
+                TopologyPosition savedPos = null;
+                if (!string.IsNullOrEmpty(newFp) && _positionsByTopology.TryGetValue(newFp, out savedPos) && savedPos != null)
+                {
+                    int rx, ry, rw, rh;
+                    uint rDpi;
+                    NativeMethods.RECT rWork;
+                    string rAnchor;
+                    bool usedSaved;
+                    ResolveInitialPhysicalBounds(
+                        savedPos.Left, savedPos.Top,
+                        null, null,
+                        _logicalWidth, _logicalHeight,
+                        monitors, cursorOrPrimary,
+                        out rx, out ry, out rw, out rh,
+                        out rDpi, out rWork, out rAnchor, out usedSaved);
+
+                    if (usedSaved)
+                    {
+                        string prevDock = _edgeDock;
+                        string restoredDock = _edgeAutoHide ? NormalizeEdgeDock(savedPos.Dock) : "none";
+                        if (restoredDock != "none")
+                        {
+                            int monIdx = FindMonitorIndexForRect(monitors, new NativeMethods.RECT { Left = rx, Top = ry, Right = rx + rw, Bottom = ry + rh }, false);
+                            NativeMethods.MonitorDisplayInfo monInfo = (monIdx >= 0 && monIdx < monitors.Length) ? monitors[monIdx] : cursorOrPrimary;
+                            if (HasAdjacentMonitorOnSide(monInfo, monitors, ry, ry + rh, restoredDock == "left"))
+                            {
+                                restoredDock = "none";
+                            }
+                            else
+                            {
+                                rx = (restoredDock == "left") ? rWork.Left : (rWork.Right - rw);
+                                rAnchor = (restoredDock == "left") ? "top-left" : "top-right";
+                            }
+                        }
+
+                        StopEdgeAnimation();
+                        _edgeDock = restoredDock;
+                        _anchorCorner = !string.IsNullOrEmpty(savedPos.AnchorCorner) && restoredDock == "none"
+                            ? NormalizeAnchor(savedPos.AnchorCorner)
+                            : rAnchor;
+                        _currentDpi = rDpi;
+                        _preDrawerNudgeTopY = null;
+                        SyncEdgePollTimer();
+
+                        bool stayHiddenAtEdge = (_edgeHidden && _edgeDock != "none");
+                        if (!stayHiddenAtEdge)
+                        {
+                            _edgeHidden = false;
+                            _hudSurfaceHiddenByEdge = false;
+                            HideEdgeStrip();
+                            if (this.WindowState == FormWindowState.Minimized || NativeMethods.IsIconic(this.Handle))
+                                NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_SHOWNOACTIVATE);
+                            if (!this.Visible)
+                            {
+                                try { this.Show(); } catch { }
+                            }
+                        }
+
+                        ApplyWindowRectImmediate(
+                            new NativeMethods.RECT { Left = rx, Top = ry, Right = rx + rw, Bottom = ry + rh },
+                            rWork,
+                            rDpi,
+                            !stayHiddenAtEdge);
+
+                        _currentDpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
+                        CoreWebView2Controller ctrl = _controller;
+                        if (ctrl != null)
+                        {
+                            try { if (!ctrl.IsVisible) ctrl.IsVisible = true; } catch { }
+                        }
+
+                        if (stayHiddenAtEdge)
+                        {
+                            NativeMethods.RECT stripRect = ComputeEdgeStripRect(_edgeDock, ry, rWork, _currentDpi);
+                            EnsureEdgeStripForm().ShowOrUpdate(stripRect, _edgeDock, _edgeVisualState, _currentDpi, _alwaysOnTop);
+                            HideHudSurfaceForEdge();
+                        }
+                        else
+                        {
+                            ShowHudSurfaceFromEdge();
+                            EmitWorkAreaIfChanged(true);
+                        }
+
+                        if (!string.Equals(prevDock, _edgeDock, StringComparison.Ordinal))
+                        {
+                            EmitEdgeStateEvent();
+                        }
+                        EmitDisplayTopologyEvent(true);
+                        EnsureTopMostIfLost(false);
+
+                        LogHostEvent("display_topology_restored", string.Format(
+                            CultureInfo.InvariantCulture,
+                            "reason={0} topology={1} rect={2},{3},{4}x{5} dpi={6} dock={7}",
+                            reason, newFp, rx, ry, rw, rh, _currentDpi, _edgeDock ?? "none"));
+                        return;
+                    }
+                }
+
+                EnsureVisibleInWorkAreaAndTopMost(reason);
+                EnsureTopMostIfLost(false);
+                EmitDisplayTopologyEvent(false);
+            }
+            catch (Exception ex)
+            {
+                LogHostEvent("display_topology_error", string.Format(
+                    CultureInfo.InvariantCulture,
+                    "reason={0} error={1}: {2}",
+                    reason ?? "unspecified", ex.GetType().Name, ex.Message));
             }
         }
 
@@ -1553,7 +780,7 @@ namespace AgyFlowPilot
                     BuildInitHudPrefsObjectJson());
                 await wv.AddScriptToExecuteOnDocumentCreatedAsync(initScript);
 
-                if (!Program.IsAllowedLoopbackHttpUrl(_opts.TargetUrl))
+                if (!HostOptions.IsAllowedLoopbackHttpUrl(_opts.TargetUrl))
                 {
                     LogHostEvent("rejected_target_url", "non_loopback_or_invalid");
                     RequestGracefulExit("rejected_target_url");
@@ -1580,7 +807,7 @@ namespace AgyFlowPilot
             if (e == null) return;
             string uri = e.Uri ?? string.Empty;
             if (string.Equals(uri, "about:blank", StringComparison.OrdinalIgnoreCase)) return;
-            if (!Program.IsAllowedLoopbackHttpUrl(uri))
+            if (!HostOptions.IsAllowedLoopbackHttpUrl(uri))
             {
                 e.Cancel = true;
                 LogHostEvent("blocked_navigation", "non_loopback_or_invalid");
@@ -1616,6 +843,7 @@ namespace AgyFlowPilot
             StopNavigationRetryTimer();
             EmitWorkAreaIfChanged(true);
             EmitEdgeStateEvent(_edgeHidden ? "hidden" : "expanded", 0, _edgeAnimSeq);
+            EmitDisplayTopologyEvent(false);
         }
 
         private void ScheduleNavigationRetry()
@@ -1660,7 +888,6 @@ namespace AgyFlowPilot
                 RequestGracefulExit("webview_browser_process_exited");
                 return;
             }
-            // Non-fatal child process failures self-recover in WebView2; do not force-reload the whole HUD.
             if (e != null && (
                 e.ProcessFailedKind == CoreWebView2ProcessFailedKind.GpuProcessExited
                 || e.ProcessFailedKind == CoreWebView2ProcessFailedKind.FrameRenderProcessExited
@@ -1766,6 +993,21 @@ namespace AgyFlowPilot
                     }
                     break;
 
+                case "setmode":
+                case "setviewmode":
+                    if (payload != null)
+                    {
+                        string vm = GetStringField(payload, "viewMode", "mode", "value");
+                        if (!string.IsNullOrEmpty(vm))
+                        {
+                            string nextMode = NormalizeViewMode(vm);
+                            double wVal = GetDoubleField(payload, nextMode == "icon" ? IconLogicalSize : _logicalWidth, "width", "w");
+                            double hVal = GetDoubleField(payload, nextMode == "icon" ? IconLogicalSize : (nextMode == "pill" ? DefaultPillLogicalHeight : _logicalHeight), "height", "h");
+                            ApplyLogicalResize(wVal, hVal, _anchorCorner, nextMode, true, _lastIdleOpen);
+                        }
+                    }
+                    break;
+
                 case "settopmost":
                 case "alwaysontop":
                 case "topmost":
@@ -1776,12 +1018,64 @@ namespace AgyFlowPilot
                     ApplyTopMostNative(_alwaysOnTop);
                     break;
 
+                case "setopacity":
+                    if (payload != null)
+                    {
+                        double op = GetDoubleField(payload, 1.0, "opacity", "value");
+                        if (op < 0.2) op = 0.2;
+                        if (op > 1.0) op = 1.0;
+                        try { this.Opacity = op; } catch { }
+                    }
+                    break;
+
                 case "setedgeautohide":
                 case "edgeautohide":
                     if (payload != null)
                     {
                         bool nextEdge = GetBoolField(payload, _edgeAutoHide, "edgeAutoHide", "enabled", "value");
                         ApplyEdgeAutoHideSetting(nextEdge);
+                    }
+                    break;
+
+                case "setedgedock":
+                case "edgedock":
+                    if (payload != null)
+                    {
+                        string nextDock = _edgeAutoHide ? NormalizeEdgeDock(GetStringField(payload, "edgeDock", "dock", "value")) : "none";
+                        if (!string.Equals(_edgeDock, nextDock, StringComparison.Ordinal))
+                        {
+                            _edgeDock = nextDock;
+                            if (_edgeDock == "none")
+                            {
+                                _edgeHidden = false;
+                                HideEdgeStrip();
+                                ShowHudSurfaceFromEdge();
+                            }
+                            SyncEdgePollTimer();
+                            EmitEdgeStateEvent();
+                        }
+                    }
+                    break;
+
+                case "edgeexpand":
+                case "edge_expand":
+                    SetEdgeHidden(false, true, "cmd_expand");
+                    break;
+
+                case "edgecollapse":
+                case "edge_collapse":
+                    SetEdgeHidden(true, true, "cmd_collapse");
+                    break;
+
+                case "setedgevisual":
+                case "edgevisual":
+                    if (payload != null)
+                    {
+                        string nextVisual = GetStringField(payload, "visualState", "state", "value");
+                        if (!string.IsNullOrEmpty(nextVisual))
+                        {
+                            ApplyEdgeVisualStateOnly(nextVisual);
+                        }
                     }
                     break;
 
@@ -1831,6 +1125,38 @@ namespace AgyFlowPilot
                     }
                     break;
 
+                case "activatehost":
+                case "activate_host":
+                case "focusantigravity":
+                case "focushost":
+                    {
+                        bool activated = HostActivator.ActivateAntigravityWindow(_opts != null ? _opts.ParentPid : 0);
+                        LogHostEvent("cmd_activate_host", "ok=" + (activated ? "true" : "false"));
+                        PostJsonToWeb(activated
+                            ? "{\"event\":\"hostActivated\",\"ok\":true}"
+                            : "{\"event\":\"hostActivated\",\"ok\":false}");
+                    }
+                    break;
+
+                case "requestbounds":
+                case "getbounds":
+                    EmitWorkAreaIfChanged(true);
+                    EmitDisplayTopologyEvent(false);
+                    break;
+
+                case "moveby":
+                    if (payload != null)
+                    {
+                        int dx = (int)Math.Round(GetDoubleField(payload, 0, "dx", "x"));
+                        int dy = (int)Math.Round(GetDoubleField(payload, 0, "dy", "y"));
+                        if (dx != 0 || dy != 0) PerformMoveBy(dx, dy);
+                    }
+                    break;
+
+                case "ping":
+                    PostJsonToWeb("{\"event\":\"pong\",\"version\":\"" + HostVersion + "\"}");
+                    break;
+
                 case "flashlocate":
                 case "flash":
                     LogHostEvent("cmd_received", "cmd=" + normalizedCmd);
@@ -1863,6 +1189,24 @@ namespace AgyFlowPilot
                     }
                     break;
             }
+        }
+
+        private void PerformMoveBy(int dx, int dy)
+        {
+            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
+            NativeMethods.RECT cur = GetCurrentWindowRectSafe();
+            NativeMethods.RECT work = GetSafeWindowWorkArea();
+            int nx = cur.Left + dx;
+            int ny = cur.Top + dy;
+            int nw = cur.Width;
+            int nh = cur.Height;
+            ClampRectToWorkArea(ref nx, ref ny, ref nw, ref nh, work);
+            uint dpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
+            _currentDpi = dpi;
+            ApplyWindowRectImmediate(new NativeMethods.RECT { Left = nx, Top = ny, Right = nx + nw, Bottom = ny + nh }, work, dpi, !_hudSurfaceHiddenByEdge);
+            _anchorCorner = InferNearestAnchor(nx, ny, nw, nh, work, dpi);
+            RecordCurrentTopologyPosition(nx, ny, dpi, NativeMethods.GetAllMonitors(), true);
+            EmitMovedEvent(nx, ny, dpi, work, _anchorCorner);
         }
 
         internal static int MapResizeEdgeToHitTest(string edge, out string normalizedEdge)
@@ -2014,6 +1358,7 @@ namespace AgyFlowPilot
                 _anchorCorner = (_edgeDock == "left")
                     ? "top-left"
                     : ((_edgeDock == "right") ? "top-right" : InferNearestAnchor(physX, physY, physW, physH, work, _currentDpi));
+                RecordCurrentTopologyPosition(physX, physY, _currentDpi, monitors, true);
                 EmitMovedEvent(physX, physY, _currentDpi, work, _anchorCorner);
                 if (edgeDockChanged) EmitEdgeStateEvent();
             }
@@ -2176,6 +1521,7 @@ namespace AgyFlowPilot
             _anchorCorner = InferNearestAnchor(physX, physY, physW, physH, work, _currentDpi);
             _postUserResizeGuardUntilUtc = DateTime.UtcNow.AddMilliseconds(150);
 
+            RecordCurrentTopologyPosition(physX, physY, _currentDpi, NativeMethods.GetAllMonitors(), true);
             EmitUserResizedEvent(
                 logicalX, logicalY, logicalW, logicalH,
                 _anchorCorner, edge ?? string.Empty,
@@ -2458,6 +1804,7 @@ namespace AgyFlowPilot
             }
 
             SyncControllerBounds(physW, physH);
+            RecordCurrentTopologyPosition(physX, physY, targetDpi, NativeMethods.GetAllMonitors(), true);
             EmitEdgeStateEvent();
             EmitMovedEvent(physX, physY, targetDpi, targetWork, _anchorCorner);
         }
@@ -2503,6 +1850,7 @@ namespace AgyFlowPilot
             d["availBelowCssPx"] = ComputeAvailBelowCssPx(physY, work, scale);
             d["edgeDock"] = _edgeDock ?? "none";
             d["edgeHidden"] = _edgeHidden;
+            d["topologyKey"] = _currentTopologyKey ?? string.Empty;
             return d;
         }
 
@@ -2520,6 +1868,8 @@ namespace AgyFlowPilot
             d["edgeAutoHide"] = _edgeAutoHide;
             d["edgeDock"] = _edgeDock ?? "none";
             d["anchorCorner"] = _anchorCorner ?? "top-right";
+            d["topologyKey"] = _currentTopologyKey ?? string.Empty;
+            d["positionsByTopology"] = DisplayTopology.SerializePositionsByTopology(_positionsByTopology);
             if (_opts.SavedStackWidth.HasValue) d["width"] = _opts.SavedStackWidth.Value;
             if (_opts.SavedCustomHeight.HasValue) d["customHeight"] = _opts.SavedCustomHeight.Value;
             if (_opts.InitialLogicalX.HasValue) d["x"] = _opts.InitialLogicalX.Value;
@@ -2574,6 +1924,18 @@ namespace AgyFlowPilot
             dict["anchorCorner"] = anchor ?? "top-right";
             dict["edgeDock"] = _edgeDock ?? "none";
             dict["edgeHidden"] = _edgeHidden;
+            dict["topologyKey"] = _currentTopologyKey ?? string.Empty;
+            dict["positionsByTopology"] = DisplayTopology.SerializePositionsByTopology(_positionsByTopology);
+            PostJsonToWeb(_json.Serialize(dict));
+        }
+
+        private void EmitDisplayTopologyEvent(bool restored)
+        {
+            Dictionary<string, object> dict = new Dictionary<string, object>();
+            dict["event"] = "displayTopology";
+            dict["topologyKey"] = _currentTopologyKey ?? string.Empty;
+            dict["restored"] = restored;
+            dict["positionsByTopology"] = DisplayTopology.SerializePositionsByTopology(_positionsByTopology);
             PostJsonToWeb(_json.Serialize(dict));
         }
 
@@ -2614,6 +1976,8 @@ namespace AgyFlowPilot
             dict["edge"] = edge ?? string.Empty;
             dict["widthChanged"] = widthChanged;
             dict["heightChanged"] = heightChanged;
+            dict["topologyKey"] = _currentTopologyKey ?? string.Empty;
+            dict["positionsByTopology"] = DisplayTopology.SerializePositionsByTopology(_positionsByTopology);
             PostJsonToWeb(_json.Serialize(dict));
         }
 
@@ -2751,8 +2115,6 @@ namespace AgyFlowPilot
             return false;
         }
 
-        private static readonly int[] TopMostFightBackoffSec = new int[] { 3, 10, 30, 60 };
-
         private void RecordTopMostFightBackoff(IntPtr hwnd, DateTime now)
         {
             if (hwnd == IntPtr.Zero) return;
@@ -2778,7 +2140,6 @@ namespace AgyFlowPilot
                 && _edgeStripForm != null && !_edgeStripForm.IsDisposed && _edgeStripForm.IsStripVisible;
             if (_hudSurfaceHiddenByEdge && !stripActive) return;
 
-            // Yield gracefully during fullscreen video/games/presentations
             if (NativeMethods.IsUserInFullscreenOrPresentation()) return;
 
             IntPtr targetHwnd = stripActive ? _edgeStripForm.Handle : this.Handle;
@@ -3462,8 +2823,7 @@ namespace AgyFlowPilot
                     _dragMonitors = NativeMethods.GetAllMonitors();
                 if (!IsDisposed && IsHandleCreated && _closingFlag == 0)
                 {
-                    EnsureVisibleInWorkAreaAndTopMost("display_change");
-                    EnsureTopMostIfLost(false);
+                    ScheduleDisplayTopologyReconcile("display_change");
                 }
             }
             else if (m.Msg == NativeMethods.WM_POWERBROADCAST)
@@ -3472,8 +2832,7 @@ namespace AgyFlowPilot
                 if ((pbt == NativeMethods.PBT_APMRESUMEAUTOMATIC || pbt == NativeMethods.PBT_APMRESUMESUSPEND)
                     && !IsDisposed && IsHandleCreated && _closingFlag == 0)
                 {
-                    EnsureVisibleInWorkAreaAndTopMost("power_resume_" + pbt.ToString(CultureInfo.InvariantCulture));
-                    EnsureTopMostIfLost(false);
+                    ScheduleDisplayTopologyReconcile("power_resume_" + pbt.ToString(CultureInfo.InvariantCulture));
                 }
             }
             else if (m.Msg == NativeMethods.WM_DWMCOMPOSITIONCHANGED)
@@ -3637,6 +2996,12 @@ namespace AgyFlowPilot
         private void DisposeTimers()
         {
             UninstallForegroundEventHook();
+            if (_displayChangeDebounceTimer != null)
+            {
+                try { _displayChangeDebounceTimer.Stop(); } catch { }
+                try { _displayChangeDebounceTimer.Dispose(); } catch { }
+                _displayChangeDebounceTimer = null;
+            }
             if (_foregroundRecheckTimer != null)
             {
                 try { _foregroundRecheckTimer.Stop(); } catch { }
@@ -3760,10 +3125,7 @@ namespace AgyFlowPilot
 
         internal static string NormalizeEdgeVisualState(string raw)
         {
-            if (string.IsNullOrWhiteSpace(raw)) return "idle";
-            string s = raw.Trim().ToLowerInvariant();
-            if (s == "alert" || s == "offline" || s == "running" || s == "idle") return s;
-            return "idle";
+            return EdgeStripForm.NormalizeVisualState(raw);
         }
 
         internal static int ComputeEdgeSlideDurationMs(int windowPhysWidth, uint dpi, bool hiding)
@@ -3802,6 +3164,23 @@ namespace AgyFlowPilot
             }
         }
 
+        private void ApplyEdgeVisualStateOnly(string visualState)
+        {
+            string nextVis = NormalizeEdgeVisualState(visualState);
+            if (!string.Equals(_edgeVisualState, nextVis, StringComparison.Ordinal))
+            {
+                _edgeVisualState = nextVis;
+                if (_edgeStripForm != null && _edgeStripForm.IsStripVisible && _edgeDock != "none")
+                {
+                    NativeMethods.RECT stripRect;
+                    if (_edgeStripForm.TryGetScreenRect(out stripRect))
+                    {
+                        _edgeStripForm.ShowOrUpdate(stripRect, _edgeDock, _edgeVisualState, _currentDpi, _alwaysOnTop);
+                    }
+                }
+            }
+        }
+
         private void ApplyEdgeHoldState(bool hasAlert, bool holdOpen, string visualState)
         {
             bool alertRising = hasAlert && !_edgeAlertHold;
@@ -3813,19 +3192,7 @@ namespace AgyFlowPilot
             }
             if (!string.IsNullOrEmpty(visualState))
             {
-                string nextVis = NormalizeEdgeVisualState(visualState);
-                if (!string.Equals(_edgeVisualState, nextVis, StringComparison.Ordinal))
-                {
-                    _edgeVisualState = nextVis;
-                    if (_edgeStripForm != null && _edgeStripForm.IsStripVisible && _edgeDock != "none")
-                    {
-                        NativeMethods.RECT stripRect;
-                        if (_edgeStripForm.TryGetScreenRect(out stripRect))
-                        {
-                            _edgeStripForm.ShowOrUpdate(stripRect, _edgeDock, _edgeVisualState, _currentDpi, _alwaysOnTop);
-                        }
-                    }
-                }
+                ApplyEdgeVisualStateOnly(visualState);
             }
             if (alertRising && _edgeDock != "none")
             {
@@ -4236,9 +3603,6 @@ namespace AgyFlowPilot
                     return;
                 }
 
-                // Pure VSync-locked Chromium GPU compositor glide: keep HWND static at full size
-                // while #capsuleUnit slides off-bezel at native monitor refresh rate, then swap cleanly
-                // to the pixel-identical layered EdgeStripForm and SW_HIDE the intact HUD surface.
                 int durMs = ComputeEdgeSlideDurationMs(curRect.Width, dpi, true);
                 int activeSeq = ++_edgeAnimSeq;
                 _edgeAnimActive = true;
@@ -4253,12 +3617,10 @@ namespace AgyFlowPilot
                 return;
             }
 
-            // Expand (hide == false)
             _edgeHidden = false;
 
             if (wasMidHide && canGpuAnim && !_hudSurfaceHiddenByEdge)
             {
-                // Mid-hide reversal: HUD surface is still visible and mid-slide — reverse GPU transform in-place!
                 int durMs = ComputeEdgeSlideDurationMs(curRect.Width, dpi, false);
                 int activeSeq = ++_edgeAnimSeq;
                 _edgeAnimActive = true;
@@ -4295,9 +3657,6 @@ namespace AgyFlowPilot
                 return;
             }
 
-            // Tear-free GPU expand: ask JS for exact up-to-date dimensions while HUD surface is still SW_HIDE,
-            // silently apply any resize invisibly, SW_SHOWNA transparent surface beneath EdgeStripForm,
-            // then glide #capsuleUnit out from behind the bezel at native monitor refresh rate.
             int expandSeq = ++_edgeAnimSeq;
             _edgeAnimActive = true;
             _edgeAnimHiding = false;
@@ -4893,1024 +4252,5 @@ namespace AgyFlowPilot
             }
             return fallback;
         }
-    }
-
-    internal static class Program
-    {
-        public const string MutexName = @"Local\AgyFlowPilot_DesktopHud_SingleInstance_v2";
-        private static IntPtr _mutexHandle = IntPtr.Zero;
-
-        [STAThread]
-        public static int Main(string[] args)
-        {
-            Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "00000000");
-            NativeMethods.EnablePerMonitorDpiV2();
-
-            HostOptions opts = ParseOptions(args);
-#if SELF_TEST
-            if (opts.SelfTest) return RunSelfTest(opts);
-#endif
-            if (!string.IsNullOrEmpty(opts.TargetUrl))
-            {
-                if (!IsAllowedLoopbackHttpUrl(opts.TargetUrl))
-                {
-                    HudForm.LogHostEventStatic(opts.PluginDataDir, "rejected_target_url", "non_loopback_or_invalid");
-                    return 2;
-                }
-                opts.TargetUrl = opts.TargetUrl.Trim();
-            }
-            else
-            {
-                if (opts.Port <= 0 || opts.Port > 65535) return 2;
-                opts.TargetUrl = string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/ui.html?mode=hud", opts.Port);
-            }
-
-            if (!AcquireSingleInstanceMutex())
-            {
-                HudForm.LogHostEventStatic(opts.PluginDataDir, "mutex_busy",
-                    string.Format(CultureInfo.InvariantCulture, "port={0} ppid={1}", opts.Port, opts.ParentPid));
-                return 0;
-            }
-
-            try
-            {
-
-                HudForm.LogHostEventStatic(opts.PluginDataDir, "startup",
-                    string.Format(CultureInfo.InvariantCulture,
-                        "version={0} port={1} ppid={2} mode={3} topmost={4} anchor={5}",
-                        HudForm.HostVersion, opts.Port, opts.ParentPid, opts.ViewMode, opts.AlwaysOnTop, opts.AnchorCorner));
-
-                try { Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException); } catch { }
-                Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs ev)
-                {
-                    Exception ex = ev != null ? ev.Exception : null;
-                    string detail = ex != null
-                        ? string.Format(CultureInfo.InvariantCulture, "ui_thread {0}: {1}", ex.GetType().Name, ex.Message)
-                        : "ui_thread unknown";
-                    HudForm.LogHostEventStatic(opts.PluginDataDir, "unhandled_exception", detail);
-                };
-                AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs ev)
-                {
-                    Exception ex = ev != null ? ev.ExceptionObject as Exception : null;
-                    bool term = ev != null && ev.IsTerminating;
-                    string detail = ex != null
-                        ? string.Format(CultureInfo.InvariantCulture, "appdomain terminating={0} {1}: {2}", term, ex.GetType().Name, ex.Message)
-                        : string.Format(CultureInfo.InvariantCulture, "appdomain terminating={0} {1}", term, Convert.ToString(ev != null ? ev.ExceptionObject : null, CultureInfo.InvariantCulture));
-                    HudForm.LogHostEventStatic(opts.PluginDataDir, "unhandled_exception", detail);
-                };
-
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                using (HudForm form = new HudForm(opts))
-                {
-                    Application.Run(form);
-                }
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                HudForm.LogHostEventStatic(opts.PluginDataDir, "unhandled_exception",
-                    string.Format(CultureInfo.InvariantCulture, "main {0}: {1}", ex.GetType().Name, ex.Message));
-                return 1;
-            }
-            finally
-            {
-                ReleaseSingleInstanceMutex();
-            }
-        }
-
-        private static bool AcquireSingleInstanceMutex()
-        {
-            IntPtr hMutex = NativeMethods.CreateMutexW(IntPtr.Zero, false, MutexName);
-            if (hMutex == IntPtr.Zero) return false;
-
-            uint waitRc = NativeMethods.WaitForSingleObject(hMutex, 1200);
-            if (waitRc == NativeMethods.WAIT_OBJECT_0 || waitRc == NativeMethods.WAIT_ABANDONED)
-            {
-                _mutexHandle = hMutex;
-                return true;
-            }
-            NativeMethods.CloseHandle(hMutex);
-            return false;
-        }
-
-        private static void ReleaseSingleInstanceMutex()
-        {
-            IntPtr h = Interlocked.Exchange(ref _mutexHandle, IntPtr.Zero);
-            if (h != IntPtr.Zero)
-            {
-                NativeMethods.ReleaseMutex(h);
-                NativeMethods.CloseHandle(h);
-            }
-        }
-
-        private static HostOptions ParseOptions(string[] args)
-        {
-            HostOptions opts = new HostOptions();
-            opts.HudToken = (Environment.GetEnvironmentVariable("FLOW_PILOT_HUD_TOKEN") ?? string.Empty).Trim();
-
-            string pluginData = (Environment.GetEnvironmentVariable("PLUGIN_DATA") ?? string.Empty).Trim();
-            if (string.IsNullOrEmpty(pluginData))
-            {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                pluginData = Path.Combine(home, ".gemini", "antigravity", "plugin_data", "agy-flow-pilot");
-            }
-            opts.PluginDataDir = pluginData;
-            LoadSavedHudConfig(opts);
-
-            if (args == null) return opts;
-            for (int i = 0; i < args.Length; i++)
-            {
-                string raw = args[i] ?? string.Empty;
-                string key = raw, inlineVal = null;
-                int eq = raw.IndexOf('=');
-                if (eq > 0) { key = raw.Substring(0, eq); inlineVal = raw.Substring(eq + 1); }
-
-                switch (key.Trim().ToLowerInvariant())
-                {
-#if SELF_TEST
-                    case "--self-test": opts.SelfTest = true; break;
-#endif
-                    case "--force-region-clip": opts.ForceRegionClip = true; break;
-                    case "--parent-pid": case "--ppid": opts.ParentPid = ParseIntArg(args, ref i, inlineVal, opts.ParentPid); break;
-                    case "--port": opts.Port = ParseIntArg(args, ref i, inlineVal, opts.Port); break;
-                    case "--url": opts.TargetUrl = NextStringArg(args, ref i, inlineVal); break;
-                    case "--x":
-                        opts.InitialLogicalX = ParseNullableIntArg(args, ref i, inlineVal, opts.InitialLogicalX);
-                        opts.InitialPhysicalX = null;
-                        opts.InitialPhysicalY = null;
-                        break;
-                    case "--y":
-                        opts.InitialLogicalY = ParseNullableIntArg(args, ref i, inlineVal, opts.InitialLogicalY);
-                        opts.InitialPhysicalX = null;
-                        opts.InitialPhysicalY = null;
-                        break;
-                    case "--phys-x": opts.InitialPhysicalX = ParseNullableIntArg(args, ref i, inlineVal, opts.InitialPhysicalX); break;
-                    case "--phys-y": opts.InitialPhysicalY = ParseNullableIntArg(args, ref i, inlineVal, opts.InitialPhysicalY); break;
-                    case "--width": case "--w": opts.InitialLogicalW = ParseNullableIntArg(args, ref i, inlineVal, opts.InitialLogicalW); break;
-                    case "--height": case "--h": opts.InitialLogicalH = ParseNullableIntArg(args, ref i, inlineVal, opts.InitialLogicalH); break;
-                    case "--view-mode": case "--mode":
-                        string vm = NextStringArg(args, ref i, inlineVal);
-                        if (!string.IsNullOrEmpty(vm)) opts.ViewMode = HudForm.NormalizeViewMode(vm);
-                        break;
-                    case "--anchor": case "--anchor-corner":
-                        string ac = NextStringArg(args, ref i, inlineVal);
-                        if (!string.IsNullOrEmpty(ac)) opts.AnchorCorner = HudForm.NormalizeAnchor(ac);
-                        break;
-                    case "--topmost": case "--always-on-top":
-                        string tm = NextStringArg(args, ref i, inlineVal);
-                        if (!string.IsNullOrEmpty(tm))
-                        {
-                            string tml = tm.Trim().ToLowerInvariant();
-                            opts.AlwaysOnTop = !(tml == "false" || tml == "0" || tml == "no" || tml == "off");
-                        }
-                        break;
-                }
-            }
-            return opts;
-        }
-
-        private static void LoadSavedHudConfig(HostOptions opts)
-        {
-            try
-            {
-                string cfgPath = Path.Combine(opts.PluginDataDir, "config.json");
-                if (File.Exists(cfgPath))
-                    ApplyHudConfigFromJson(opts, File.ReadAllText(cfgPath, Encoding.UTF8));
-            }
-            catch { }
-        }
-
-        internal static void ApplyHudConfigFromJson(HostOptions opts, string raw)
-        {
-            if (opts == null || string.IsNullOrWhiteSpace(raw)) return;
-            try
-            {
-                Dictionary<string, object> root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
-                object hudObj;
-                if (root == null || !root.TryGetValue("hud", out hudObj) || hudObj == null) return;
-                Dictionary<string, object> hud = hudObj as Dictionary<string, object>;
-                if (hud == null) return;
-
-                object valObj;
-                if (hud.TryGetValue("viewMode", out valObj) && valObj != null)
-                    opts.ViewMode = HudForm.NormalizeViewMode(Convert.ToString(valObj, CultureInfo.InvariantCulture));
-                if (hud.TryGetValue("alwaysOnTop", out valObj) && valObj is bool)
-                    opts.AlwaysOnTop = (bool)valObj;
-                if (hud.TryGetValue("edgeAutoHide", out valObj) && valObj is bool)
-                    opts.EdgeAutoHide = (bool)valObj;
-                if (hud.TryGetValue("edgeDock", out valObj) && valObj != null)
-                    opts.EdgeDock = opts.EdgeAutoHide ? HudForm.NormalizeEdgeDock(Convert.ToString(valObj, CultureInfo.InvariantCulture)) : "none";
-                if (hud.TryGetValue("anchorCorner", out valObj) && valObj != null)
-                    opts.AnchorCorner = HudForm.NormalizeAnchor(Convert.ToString(valObj, CultureInfo.InvariantCulture));
-
-                int? sw = TryReadCoord(hud, "width");
-                if (sw.HasValue && sw.Value >= HudForm.MinStackLogicalWidth && sw.Value <= 960)
-                    opts.SavedStackWidth = sw.Value;
-
-                int? sh = TryReadCoord(hud, "customHeight");
-                if (sh.HasValue && sh.Value >= HudForm.MinStackLogicalHeight && sh.Value <= 4096)
-                    opts.SavedCustomHeight = sh.Value;
-
-                int? sx = TryReadCoord(hud, "x"), sy = TryReadCoord(hud, "y");
-                if (sx.HasValue && sy.HasValue
-                    && HudForm.IsValidLogicalCoord(sx.Value)
-                    && HudForm.IsValidLogicalCoord(sy.Value))
-                {
-                    opts.InitialLogicalX = sx;
-                    opts.InitialLogicalY = sy;
-                }
-
-                int? px = TryReadCoord(hud, "physX"), py = TryReadCoord(hud, "physY");
-                if (px.HasValue && py.HasValue
-                    && HudForm.IsValidPhysicalCoord(px.Value)
-                    && HudForm.IsValidPhysicalCoord(py.Value))
-                {
-                    opts.InitialPhysicalX = px;
-                    opts.InitialPhysicalY = py;
-                }
-            }
-            catch { }
-        }
-
-        private static int? TryReadCoord(Dictionary<string, object> dict, string key)
-        {
-            object val;
-            if (!dict.TryGetValue(key, out val) || val == null) return null;
-            try
-            {
-                double d = Convert.ToDouble(val, CultureInfo.InvariantCulture);
-                if (!double.IsNaN(d) && !double.IsInfinity(d)) return (int)Math.Round(d);
-            }
-            catch { }
-            return null;
-        }
-
-        private static string NextStringArg(string[] args, ref int idx, string inlineVal)
-        {
-            if (inlineVal != null) return inlineVal;
-            return (idx + 1 < args.Length) ? args[++idx] : string.Empty;
-        }
-
-        private static int ParseIntArg(string[] args, ref int idx, string inlineVal, int fallback)
-        {
-            int v;
-            return int.TryParse(NextStringArg(args, ref idx, inlineVal), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : fallback;
-        }
-
-        private static int? ParseNullableIntArg(string[] args, ref int idx, string inlineVal, int? fallback)
-        {
-            int v;
-            return int.TryParse(NextStringArg(args, ref idx, inlineVal), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? (int?)v : fallback;
-        }
-
-        internal static bool IsAllowedLoopbackHttpUrl(string rawUrl)
-        {
-            if (string.IsNullOrWhiteSpace(rawUrl)) return false;
-            Uri uri;
-            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out uri) || uri == null) return false;
-            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) return false;
-            if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
-            if (uri.Port <= 0 || uri.Port > 65535) return false;
-            string host = (uri.Host ?? string.Empty).Trim().ToLowerInvariant();
-            if (host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1")
-                return true;
-            if (uri.HostNameType == UriHostNameType.IPv6)
-            {
-                System.Net.IPAddress ip;
-                if (System.Net.IPAddress.TryParse(uri.DnsSafeHost, out ip)
-                    && ip != null
-                    && System.Net.IPAddress.IPv6Loopback.Equals(ip))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-#if SELF_TEST
-        private static bool VerifyEdgeHitTestMappings(out Dictionary<string, int> mapOut)
-        {
-            mapOut = new Dictionary<string, int>();
-            string[] edges = new string[] { "w", "e", "n", "nw", "ne", "s", "sw", "se" };
-            int[] expected = new int[] { 10, 11, 12, 13, 14, 15, 16, 17 };
-            for (int i = 0; i < edges.Length; i++)
-            {
-                string norm;
-                int actual = HudForm.MapResizeEdgeToHitTest(edges[i], out norm);
-                mapOut[edges[i]] = actual;
-                if (actual != expected[i] || norm != edges[i]) return false;
-            }
-            string invalidNorm;
-            return HudForm.MapResizeEdgeToHitTest("invalid", out invalidNorm) == 0
-                && HudForm.MapResizeEdgeToHitTest(string.Empty, out invalidNorm) == 0;
-        }
-
-        private static bool VerifyLockTopAndAnchorLogic()
-        {
-            NativeMethods.RECT work = new NativeMethods.RECT { Left = 0, Top = 0, Right = 3440, Bottom = 1390 };
-            int safeBottom = work.Bottom - HudForm.BottomWorkMarginPhys;
-            if (HudForm.InferNearestAnchor(2900, 1250, 485, 120, work, 120) != "top-right") return false;
-            if (HudForm.InferNearestAnchor(40, 1250, 485, 120, work, 120) != "top-left") return false;
-            if (HudForm.NormalizeAnchor("bottom-right") != "top-right" || HudForm.NormalizeAnchor("bottom-left") != "top-left") return false;
-
-            double scale = 1.25;
-            int minPhysH = (int)Math.Round(HudForm.MinStackLogicalHeight * scale);
-            NativeMethods.RECT normalOld = new NativeMethods.RECT { Left = 2900, Top = 850, Right = 3385, Bottom = 1200 };
-            int? nudgeState = null;
-            int outY, reqH = 700;
-            HudForm.ComputeLockedTopVerticalBounds(normalOld, work, scale, true, true, minPhysH, ref nudgeState, out outY, ref reqH);
-            if (outY != 850 || reqH != (safeBottom - 850) || nudgeState.HasValue) return false;
-
-            NativeMethods.RECT dockedOld = new NativeMethods.RECT { Left = 2900, Top = 990, Right = 3385, Bottom = safeBottom };
-            int? dockedNudge = null;
-            int dockedOutY, dockedReqH = 520;
-            HudForm.ComputeLockedTopVerticalBounds(dockedOld, work, scale, true, true, minPhysH, ref dockedNudge, out dockedOutY, ref dockedReqH);
-            if (!dockedNudge.HasValue || dockedNudge.Value != 990 || dockedOutY != 900 || dockedReqH != (safeBottom - 900)) return false;
-
-            NativeMethods.RECT afterNudgeOld = new NativeMethods.RECT { Left = 2900, Top = dockedOutY, Right = 3385, Bottom = safeBottom };
-            int repeatY, repeatH = 560;
-            HudForm.ComputeLockedTopVerticalBounds(afterNudgeOld, work, scale, true, true, minPhysH, ref dockedNudge, out repeatY, ref repeatH);
-            if (repeatY != 900 || repeatH != (safeBottom - 900)) return false;
-
-            int restoredY, restoredH = safeBottom - 990;
-            HudForm.ComputeLockedTopVerticalBounds(afterNudgeOld, work, scale, true, false, minPhysH, ref dockedNudge, out restoredY, ref restoredH);
-            if (!(restoredY == 990 && restoredH == (safeBottom - 990) && !dockedNudge.HasValue)) return false;
-
-            NativeMethods.RECT moveOob = new NativeMethods.RECT { Left = -40, Top = 1320, Right = 348, Bottom = 1480 };
-            HudForm.ClampMovingRect(ref moveOob, work);
-            return moveOob.Left == 0 && moveOob.Width == 388 && moveOob.Bottom == safeBottom && moveOob.Height == 160;
-        }
-
-        private static bool VerifyConfigPreloadLogic()
-        {
-            HostOptions validStackOpts = new HostOptions();
-            ApplyHudConfigFromJson(validStackOpts, "{\"hud\":{\"viewMode\":\"stack\",\"alwaysOnTop\":false,\"anchorCorner\":\"bottom-right\",\"width\":336,\"customHeight\":320,\"x\":2397,\"y\":99}}");
-            if (validStackOpts.ViewMode != "stack" || validStackOpts.AlwaysOnTop
-                || validStackOpts.AnchorCorner != "top-right" || validStackOpts.SavedStackWidth != 336
-                || validStackOpts.SavedCustomHeight != 320 || validStackOpts.InitialLogicalX != 2397 || validStackOpts.InitialLogicalY != 99)
-                return false;
-
-            HostOptions minBoundOpts = new HostOptions();
-            ApplyHudConfigFromJson(minBoundOpts, "{\"hud\":{\"viewMode\":\"pill\",\"anchorCorner\":\"bottom-left\",\"width\":320,\"customHeight\":68}}");
-            if (minBoundOpts.ViewMode != "pill" || !minBoundOpts.AlwaysOnTop
-                || minBoundOpts.AnchorCorner != "top-left" || minBoundOpts.SavedStackWidth != 320 || minBoundOpts.SavedCustomHeight != 68)
-                return false;
-
-            HostOptions maxBoundOpts = new HostOptions();
-            ApplyHudConfigFromJson(maxBoundOpts, "{\"hud\":{\"width\":960,\"customHeight\":4096}}");
-            if (maxBoundOpts.SavedStackWidth != 960 || maxBoundOpts.SavedCustomHeight != 4096)
-                return false;
-
-            HostOptions oobLowOpts = new HostOptions();
-            ApplyHudConfigFromJson(oobLowOpts, "{\"hud\":{\"width\":319,\"customHeight\":67}}");
-            if (oobLowOpts.SavedStackWidth.HasValue || oobLowOpts.SavedCustomHeight.HasValue)
-                return false;
-
-            HostOptions oobHighOpts = new HostOptions();
-            ApplyHudConfigFromJson(oobHighOpts, "{\"hud\":{\"width\":961,\"customHeight\":4097}}");
-            return !oobHighOpts.SavedStackWidth.HasValue && !oobHighOpts.SavedCustomHeight.HasValue;
-        }
-
-        private static bool VerifyWorkAreaAndDpiCeilingLogic()
-        {
-            NativeMethods.RECT work = new NativeMethods.RECT { Left = 0, Top = 0, Right = 3440, Bottom = 1390 };
-            double scale = 1.25;
-            int topPhys = 124;
-            int availCss = HudForm.ComputeAvailBelowCssPx(topPhys, work, scale);
-            if (availCss != 1006) return false;
-
-            int safeBottom = work.Bottom - HudForm.BottomWorkMarginPhys;
-            for (int cssH = HudForm.MinStackLogicalHeight; cssH <= availCss; cssH++)
-            {
-                int physH = (int)Math.Ceiling(cssH * scale - 1e-6);
-                if (physH / scale < cssH - 1e-9 || topPhys + physH > safeBottom) return false;
-            }
-            return true;
-        }
-
-        private static bool VerifyCloseGuardLogic()
-        {
-            if (!HudForm.ShouldBlockSysCommand(NativeMethods.SC_MINIMIZE, false)) return false;
-            if (!HudForm.ShouldBlockSysCommand(NativeMethods.SC_MINIMIZE, true)) return false;
-            if (!HudForm.ShouldBlockSysCommand(NativeMethods.SC_MAXIMIZE, false)) return false;
-            if (!HudForm.ShouldBlockSysCommand(NativeMethods.SC_MAXIMIZE, true)) return false;
-            if (!HudForm.ShouldBlockSysCommand(NativeMethods.SC_CLOSE, false)) return false;
-            if (!HudForm.ShouldBlockSysCommand(NativeMethods.SC_CLOSE | 0x000F, false)) return false;
-            if (HudForm.ShouldBlockSysCommand(NativeMethods.SC_CLOSE, true)) return false;
-            if (HudForm.ShouldBlockSysCommand(0xF010, false)) return false;
-
-            if (!HudForm.ShouldCancelFormClosing(false, CloseReason.UserClosing)) return false;
-            if (!HudForm.ShouldCancelFormClosing(false, CloseReason.None)) return false;
-            if (!HudForm.ShouldCancelFormClosing(false, CloseReason.ApplicationExitCall)) return false;
-            if (HudForm.ShouldCancelFormClosing(false, CloseReason.WindowsShutDown)) return false;
-            if (HudForm.ShouldCancelFormClosing(false, CloseReason.TaskManagerClosing)) return false;
-            if (HudForm.ShouldCancelFormClosing(true, CloseReason.UserClosing)) return false;
-            if (HudForm.ShouldCancelFormClosing(true, CloseReason.None)) return false;
-            return true;
-        }
-
-        private static bool VerifyWorkAreaRecoveryLogic()
-        {
-            NativeMethods.RECT primaryWork = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1040 };
-            int safeBottom = primaryWork.Bottom - HudForm.BottomWorkMarginPhys;
-
-            // 1) Minimized sentinel rect (-32000, -32000) -> fallback to primary top-right
-            NativeMethods.RECT minimizedRect = new NativeMethods.RECT { Left = -32000, Top = -32000, Right = -31840, Bottom = -31972 };
-            int rx, ry, rw, rh;
-            bool fallback;
-            HudForm.ComputeRecoveredPhysicalRect(minimizedRect, true, primaryWork, primaryWork, 96, 388, 36,
-                out rx, out ry, out rw, out rh, out fallback);
-            if (!fallback || rw != 388 || rh != 36 || rx != (1920 - 388 - 16) || ry != 16)
-                return false;
-
-            // 2) Collapsed 0x0 rect -> fallback to primary top-right
-            NativeMethods.RECT zeroRect = new NativeMethods.RECT { Left = 100, Top = 100, Right = 100, Bottom = 100 };
-            HudForm.ComputeRecoveredPhysicalRect(zeroRect, true, primaryWork, primaryWork, 96, 388, 228,
-                out rx, out ry, out rw, out rh, out fallback);
-            if (!fallback || rw != 388 || rh != 228 || rx < primaryWork.Left || rx + rw > primaryWork.Right || ry < primaryWork.Top || ry + rh > safeBottom)
-                return false;
-
-            // 3) Disconnected secondary monitor rect -> clamped onto remaining primary work area
-            NativeMethods.RECT disconnectedRect = new NativeMethods.RECT { Left = 3200, Top = 100, Right = 3588, Bottom = 328 };
-            HudForm.ComputeRecoveredPhysicalRect(disconnectedRect, true, primaryWork, primaryWork, 96, 388, 228,
-                out rx, out ry, out rw, out rh, out fallback);
-            if (fallback || rx != (1920 - 388) || ry != 100 || rw != 388 || rh != 228)
-                return false;
-
-            // 4) Off-bottom rect -> clamped above safeBottom
-            NativeMethods.RECT offBottomRect = new NativeMethods.RECT { Left = 1200, Top = 1100, Right = 1588, Bottom = 1328 };
-            HudForm.ComputeRecoveredPhysicalRect(offBottomRect, true, primaryWork, primaryWork, 96, 388, 228,
-                out rx, out ry, out rw, out rh, out fallback);
-            if (fallback || rx != 1200 || ry + rh > safeBottom || ry < primaryWork.Top)
-                return false;
-
-            // 5) Config preload ignores poisoned sentinel coords (-32000) while preserving valid negative left-monitor coords (-1200)
-            HostOptions poisonedOpts = new HostOptions();
-            ApplyHudConfigFromJson(poisonedOpts, "{\"hud\":{\"x\":-32000,\"y\":-32000}}");
-            if (poisonedOpts.InitialLogicalX.HasValue || poisonedOpts.InitialLogicalY.HasValue)
-                return false;
-
-            HostOptions leftMonOpts = new HostOptions();
-            ApplyHudConfigFromJson(leftMonOpts, "{\"hud\":{\"x\":-1200,\"y\":80}}");
-            if (leftMonOpts.InitialLogicalX != -1200 || leftMonOpts.InitialLogicalY != 80)
-                return false;
-
-            return true;
-        }
-
-        private static bool VerifyTopMostOcclusionGuardLogic()
-        {
-            NativeMethods.RECT hud = new NativeMethods.RECT { Left = 1500, Top = 80, Right = 1888, Bottom = 320 };
-            NativeMethods.RECT overlapping = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 };
-            NativeMethods.RECT smallOverlap = new NativeMethods.RECT { Left = 1480, Top = 60, Right = 1860, Bottom = 360 };
-            NativeMethods.RECT disjoint = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1400, Bottom = 1080 };
-
-            bool solidOverlap = NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, 0L, "Chrome_WidgetWin_1", hud, overlapping);
-            bool thirdPartyTopMostAsserted = NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "WeChatMainWndForPC", hud, smallOverlap, 0L, false, true, false);
-            bool watermarkIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_LAYERED | NativeMethods.WS_EX_TRANSPARENT,
-                "WatermarkOverlay", hud, overlapping);
-            bool contextMenuIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "#32768", hud, smallOverlap);
-            bool startMenuIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "Windows.UI.Core.CoreWindow", hud, overlapping);
-            bool taskbarIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "Shell_TrayWnd", hud, overlapping);
-            bool altTabIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "MultitaskingViewFrame", hud, overlapping);
-            bool snippingIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "ScreenClippingHost", hud, overlapping);
-            bool chromePopupIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "Chrome_WidgetWin_1", hud, smallOverlap,
-                NativeMethods.WS_POPUP, true, false, false);
-            bool fullscreenOverlayIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, NativeMethods.WS_EX_TOPMOST, "FullScreenVideoWnd", hud, overlapping,
-                0L, false, true, true);
-            bool ownProcessIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 1234u, 1234u, NativeMethods.WS_EX_TOPMOST, "WindowsForms10.Window", hud, overlapping);
-            bool disjointIgnored = !NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, 0L, "Chrome_WidgetWin_1", hud, disjoint);
-            bool workerWDetected = NativeMethods.ShouldTreatHigherWindowAsOccluder(
-                true, false, 9999u, 1234u, 0L, "WorkerW", hud, overlapping);
-
-            return solidOverlap && thirdPartyTopMostAsserted && watermarkIgnored && contextMenuIgnored
-                && startMenuIgnored && taskbarIgnored && altTabIgnored && snippingIgnored
-                && chromePopupIgnored && fullscreenOverlayIgnored && ownProcessIgnored
-                && disjointIgnored && workerWDetected;
-        }
-
-        private static bool VerifyLoopbackUrlGuardLogic()
-        {
-            string[] valid = new string[]
-            {
-                "http://127.0.0.1:21612/ui.html?mode=hud",
-                "http://localhost:8080/ui.html?mode=hud",
-                "http://[::1]:8080/ui.html?mode=hud",
-                "http://127.0.0.1/",
-            };
-            foreach (string u in valid)
-            {
-                if (!IsAllowedLoopbackHttpUrl(u)) return false;
-            }
-            string[] invalid = new string[]
-            {
-                "",
-                "   ",
-                "https://127.0.0.1:21612/ui.html",
-                "https://localhost:8080/",
-                "http://example.com/ui.html",
-                "http://198.51.100.10:8080/ui.html",
-                "http://127.0.0.1.evil.com/ui.html",
-                "http://127.0.0.1@evil.com/ui.html",
-                "http://[::ffff:127.0.0.1]:8080/",
-                "file:///C:/Windows/win.ini",
-                "javascript:alert(1)",
-            };
-            foreach (string u in invalid)
-            {
-                if (IsAllowedLoopbackHttpUrl(u)) return false;
-            }
-            return true;
-        }
-
-        private static bool VerifyMultiMonitorDragAndDpiLogic()
-        {
-            // 1) Mixed-DPI right-secondary topology: Primary 2160x1440 @ 150% + Secondary 1920x1080 @ 100% at X=2160..4080
-            NativeMethods.MonitorDisplayInfo pri150 = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 2160, Bottom = 1440 },
-                WorkRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 2160, Bottom = 1380 },
-                Dpi = 144,
-                IsPrimary = true
-            };
-            NativeMethods.MonitorDisplayInfo secRight100 = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = 2160, Top = 0, Right = 4080, Bottom = 1080 },
-                WorkRect = new NativeMethods.RECT { Left = 2160, Top = 0, Right = 4080, Bottom = 1040 },
-                Dpi = 96,
-                IsPrimary = false
-            };
-            NativeMethods.MonitorDisplayInfo[] rightDual = new NativeMethods.MonitorDisplayInfo[] { pri150, secRight100 };
-
-            // Dragging right across x=2160 seam: zero invisible wall
-            NativeMethods.RECT crossRight = new NativeMethods.RECT { Left = 1950, Top = 100, Right = 2532, Bottom = 154 };
-            HudForm.ClampMovingRectMultiMonitor(ref crossRight, rightDual, true, new NativeMethods.POINT { X = 2150, Y = 120 });
-            if (crossRight.Left != 1950 || crossRight.Right != 2532 || crossRight.Top != 100) return false;
-
-            // Dragging further onto secondary past outer right edge 4080: clamped cleanly to 4080
-            NativeMethods.RECT pastFarRight = new NativeMethods.RECT { Left = 3900, Top = 100, Right = 4288, Bottom = 136 };
-            HudForm.ClampMovingRectMultiMonitor(ref pastFarRight, rightDual, true, new NativeMethods.POINT { X = 4070, Y = 120 });
-            if (pastFarRight.Right != 4080 || pastFarRight.Left != (4080 - 388)) return false;
-
-            // Dragging back left across x=2160 seam from secondary to primary: zero wall
-            NativeMethods.RECT crossBackLeft = new NativeMethods.RECT { Left = 1980, Top = 100, Right = 2368, Bottom = 136 };
-            HudForm.ClampMovingRectMultiMonitor(ref crossBackLeft, rightDual, true, new NativeMethods.POINT { X = 2180, Y = 120 });
-            if (crossBackLeft.Left != 1980 || crossBackLeft.Right != 2368) return false;
-
-            // Dragging in bottom overhang of Primary (y=1200, below Secondary's 1080): does not poke into dead space
-            NativeMethods.RECT overhangDrag = new NativeMethods.RECT { Left = 1900, Top = 1200, Right = 2482, Bottom = 1254 };
-            HudForm.ClampMovingRectMultiMonitor(ref overhangDrag, rightDual, true, new NativeMethods.POINT { X = 2140, Y = 1220 });
-            if (overhangDrag.Right != 2160 || overhangDrag.Left != (2160 - 582)) return false;
-
-            // Tall stack straddling seam at y=850 (Bottom=1250 > secRight100 safeBottom 1034): no sudden vertical lurch while straddling
-            NativeMethods.RECT tallStraddle = new NativeMethods.RECT { Left = 2000, Top = 850, Right = 2388, Bottom = 1250 };
-            HudForm.ClampMovingRectMultiMonitor(ref tallStraddle, rightDual, true, new NativeMethods.POINT { X = 2190, Y = 865 });
-            if (tallStraddle.Top != 850 || tallStraddle.Bottom != 1250) return false;
-
-            // Once wholly inside secondary, tall stack lifts above secondary taskbar safeBottom (1034)
-            NativeMethods.RECT tallInSec = new NativeMethods.RECT { Left = 2200, Top = 850, Right = 2588, Bottom = 1250 };
-            HudForm.ClampMovingRectMultiMonitor(ref tallInSec, rightDual, true, new NativeMethods.POINT { X = 2300, Y = 865 });
-            if (tallInSec.Bottom != (1040 - HudForm.BottomWorkMarginPhys) || tallInSec.Height != 400) return false;
-
-            // Drop target selection: straddling window follows cursor onto secondary monitor (no snap-back to primary)
-            NativeMethods.RECT straddleDrop = new NativeMethods.RECT { Left = 1750, Top = 100, Right = 2332, Bottom = 154 };
-            if (HudForm.ResolveDropTargetMonitorIndex(straddleDrop, rightDual, true, new NativeMethods.POINT { X = 2220, Y = 120 }) != 1) return false;
-            if (HudForm.ResolveDropTargetMonitorIndex(straddleDrop, rightDual, true, new NativeMethods.POINT { X = 2120, Y = 120 }) != 0) return false;
-
-            // 2) Negative-X left-secondary topology: Secondary (-1920..0 @ 100%) + Primary (0..2160 @ 150%)
-            NativeMethods.MonitorDisplayInfo secLeft100 = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1080 },
-                WorkRect = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1040 },
-                Dpi = 96,
-                IsPrimary = false
-            };
-            NativeMethods.MonitorDisplayInfo[] leftDual = new NativeMethods.MonitorDisplayInfo[] { pri150, secLeft100 };
-
-            NativeMethods.RECT crossNegX = new NativeMethods.RECT { Left = -240, Top = 80, Right = 342, Bottom = 134 };
-            HudForm.ClampMovingRectMultiMonitor(ref crossNegX, leftDual, true, new NativeMethods.POINT { X = -20, Y = 100 });
-            if (crossNegX.Left != -240 || crossNegX.Right != 342) return false;
-
-            NativeMethods.RECT pastNegLeft = new NativeMethods.RECT { Left = -2050, Top = 80, Right = -1662, Bottom = 116 };
-            HudForm.ClampMovingRectMultiMonitor(ref pastNegLeft, leftDual, true, new NativeMethods.POINT { X = -1910, Y = 100 });
-            if (pastNegLeft.Left != -1920 || pastNegLeft.Width != 388) return false;
-
-            // 3) Negative-Y top-secondary topology: Secondary (0..-1080 @ 125%) + Primary (0..1440 @ 150%)
-            NativeMethods.MonitorDisplayInfo secTop125 = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = 0, Top = -1080, Right = 1920, Bottom = 0 },
-                WorkRect = new NativeMethods.RECT { Left = 0, Top = -1080, Right = 1920, Bottom = -40 },
-                Dpi = 120,
-                IsPrimary = false
-            };
-            NativeMethods.MonitorDisplayInfo[] topDual = new NativeMethods.MonitorDisplayInfo[] { pri150, secTop125 };
-
-            NativeMethods.RECT crossNegY = new NativeMethods.RECT { Left = 400, Top = -200, Right = 885, Bottom = -155 };
-            HudForm.ClampMovingRectMultiMonitor(ref crossNegY, topDual, true, new NativeMethods.POINT { X = 600, Y = -180 });
-            if (crossNegY.Top != -200 || crossNegY.Bottom != -155) return false;
-
-            NativeMethods.RECT crossDownFromTop = new NativeMethods.RECT { Left = 400, Top = -20, Right = 885, Bottom = 25 };
-            HudForm.ClampMovingRectMultiMonitor(ref crossDownFromTop, topDual, true, new NativeMethods.POINT { X = 600, Y = -5 });
-            if (crossDownFromTop.Top != -20 || crossDownFromTop.Bottom != 25) return false;
-
-            // 4) Bottom-secondary topology: Primary (0..1080 @ 100%) + Secondary (0..1080..2160 @ 100%)
-            NativeMethods.MonitorDisplayInfo pri100 = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 },
-                WorkRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1040 },
-                Dpi = 96,
-                IsPrimary = true
-            };
-            NativeMethods.MonitorDisplayInfo secBottom100 = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = 0, Top = 1080, Right = 1920, Bottom = 2160 },
-                WorkRect = new NativeMethods.RECT { Left = 0, Top = 1080, Right = 1920, Bottom = 2120 },
-                Dpi = 96,
-                IsPrimary = false
-            };
-            NativeMethods.MonitorDisplayInfo[] bottomDual = new NativeMethods.MonitorDisplayInfo[] { pri100, secBottom100 };
-
-            NativeMethods.RECT crossBottom = new NativeMethods.RECT { Left = 500, Top = 1060, Right = 888, Bottom = 1096 };
-            HudForm.ClampMovingRectMultiMonitor(ref crossBottom, bottomDual, true, new NativeMethods.POINT { X = 650, Y = 1070 });
-            if (crossBottom.Top != 1060 || crossBottom.Bottom != 1096) return false;
-
-            // 5) Reverse mixed-DPI startup restoration (Primary 100% 0..1920 + Secondary 150% 1920..4080)
-            //    Physical coords (2100, 100) must restore on Secondary @ 150% (width=582), never colliding with Primary 1400!
-            NativeMethods.MonitorDisplayInfo secRight150 = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = 1920, Top = 0, Right = 4080, Bottom = 1440 },
-                WorkRect = new NativeMethods.RECT { Left = 1920, Top = 0, Right = 4080, Bottom = 1380 },
-                Dpi = 144,
-                IsPrimary = false
-            };
-            NativeMethods.MonitorDisplayInfo[] revMixed = new NativeMethods.MonitorDisplayInfo[] { pri100, secRight150 };
-            int ix, iy, iw, ih;
-            uint idpi;
-            NativeMethods.RECT iwork;
-            string ianchor;
-            bool usedSaved;
-            HudForm.ResolveInitialPhysicalBounds(
-                2100, 100, 1400, 67, 388, 36, revMixed, pri100,
-                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out usedSaved);
-            if (!usedSaved || ix != 2100 || iy != 100 || iw != 582 || ih != 54 || idpi != 144 || iwork.Left != 1920) return false;
-
-            // 6) Startup restoration on negative-X left monitor & negative-Y top monitor
-            HudForm.ResolveInitialPhysicalBounds(
-                -1200, 80, -1200, 80, 388, 36, leftDual, pri150,
-                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out usedSaved);
-            if (!usedSaved || ix != -1200 || iy != 80 || iw != 388 || ih != 36 || idpi != 96 || iwork.Left != -1920) return false;
-
-            HudForm.ResolveInitialPhysicalBounds(
-                400, -800, 320, -640, 388, 36, topDual, pri150,
-                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out usedSaved);
-            if (!usedSaved || ix != 400 || iy != -800 || iw != 485 || ih != 45 || idpi != 120 || iwork.Top != -1080) return false;
-
-            // 7) Legacy logical config restoration on Primary 150% + Secondary 100% (x=3600 would overshoot 4080 if multiplied by 1.5!)
-            HudForm.ResolveInitialPhysicalBounds(
-                null, null, 3600, 20, 388, 36, rightDual, pri150,
-                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out usedSaved);
-            if (!usedSaved || ix != 3600 || iy != 20 || iw != 388 || ih != 36 || idpi != 96 || iwork.Left != 2160) return false;
-
-            // 8) Disconnected secondary monitor -> falls back cleanly to cursor/primary monitor top-right
-            NativeMethods.MonitorDisplayInfo[] singleOnly = new NativeMethods.MonitorDisplayInfo[] { pri150 };
-            HudForm.ResolveInitialPhysicalBounds(
-                3600, 20, 3600, 20, 388, 36, singleOnly, pri150,
-                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out usedSaved);
-            if (usedSaved || idpi != 144 || iw != 582 || ih != 54 || ix != (2160 - 582 - 24) || iy != 24 || ianchor != "top-right") return false;
-
-            // 9) Config preload parses physX/physY (including deep negative coords) and rejects minimized sentinel -32000
-            HostOptions physOpts = new HostOptions();
-            ApplyHudConfigFromJson(physOpts, "{\"hud\":{\"x\":-1200,\"y\":80,\"physX\":-12000,\"physY\":-800}}");
-            if (physOpts.InitialPhysicalX != -12000 || physOpts.InitialPhysicalY != -800) return false;
-
-            HostOptions sentinelPhys = new HostOptions();
-            ApplyHudConfigFromJson(sentinelPhys, "{\"hud\":{\"physX\":-32000,\"physY\":-32000}}");
-            if (sentinelPhys.InitialPhysicalX.HasValue || sentinelPhys.InitialPhysicalY.HasValue) return false;
-
-            // 10) Expand/collapse on negative-Y secondary monitor stays inside that monitor's work area
-            NativeMethods.RECT negOld = new NativeMethods.RECT { Left = 400, Top = -900, Right = 885, Bottom = -855 };
-            int? negNudge = null;
-            int negOutY, negReqH = 300;
-            HudForm.ComputeLockedTopVerticalBounds(negOld, secTop125.WorkRect, 1.25, true, false, 85, ref negNudge, out negOutY, ref negReqH);
-            if (negOutY != -900 || negReqH != 300 || (negOutY + negReqH) > HudForm.GetSafeWorkBottom(secTop125.WorkRect)) return false;
-
-            // 11) Legacy mixed-DPI startup near seam (x=1800 on Pri 100% 0..1920 whose center 1994 lands on Sec 150% 1920..4080):
-            //     must recompute physW/physH at Sec's 144 DPI (582x54), not leave 388x36 paired with outDpi=144!
-            HudForm.ResolveInitialPhysicalBounds(
-                null, null, 1800, 100, 388, 36, revMixed, pri100,
-                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out usedSaved);
-            if (!usedSaved || idpi != 144 || iw != 582 || ih != 54 || ix != 1920 || iy != 100 || iwork.Left != 1920) return false;
-
-            // 12) Round-trip cross-DPI drag (125% -> 100% -> 125%) with +-2px rounding drift must reconcile back to exact 485x45
-            NativeMethods.RECT rtBefore = new NativeMethods.RECT { Left = 400, Top = -900, Right = 885, Bottom = -855 };
-            NativeMethods.RECT rtAfterDrifted = new NativeMethods.RECT { Left = 420, Top = -880, Right = 903, Bottom = -836 };
-            int sxOut, syOut, swOut, shOut;
-            bool didReconcile;
-            HudForm.ComputeSettledDragRect(
-                rtBefore, rtAfterDrifted, 120, 120, 120, 120, true, 388, 36, secTop125.WorkRect,
-                true, new NativeMethods.POINT { X = 660, Y = -860 },
-                out sxOut, out syOut, out swOut, out shOut, out didReconcile);
-            if (!didReconcile || swOut != 485 || shOut != 45 || sxOut < secTop125.WorkRect.Left || (sxOut + swOut) > secTop125.WorkRect.Right) return false;
-
-            // Also test round-trip drift detection even if sawDpiChangeInDrag were false (via width/height mismatch vs beforeRect)
-            HudForm.ComputeSettledDragRect(
-                rtBefore, rtAfterDrifted, 120, 120, 120, 120, false, 388, 36, secTop125.WorkRect,
-                false, new NativeMethods.POINT(),
-                out sxOut, out syOut, out swOut, out shOut, out didReconcile);
-            if (!didReconcile || swOut != 485 || shOut != 45) return false;
-
-            return true;
-        }
-
-        private static bool VerifyIconModeAndEdgeDockLogic()
-        {
-            if (HudForm.NormalizeViewMode("icon") != "icon") return false;
-            if (HudForm.NormalizeViewMode("pill") != "pill") return false;
-            if (HudForm.NormalizeViewMode("stack") != "stack") return false;
-            if (HudForm.NormalizeEdgeDock("left") != "left") return false;
-            if (HudForm.NormalizeEdgeDock("right") != "right") return false;
-            if (HudForm.NormalizeEdgeDock("top") != "none") return false;
-
-            // 1. Icon (36x36) & Edge-Hidden (6x36) must NOT be falsely treated as minimized/corrupt
-            if (HudForm.IsRectInvalidOrMinimized(1868, 16, 36, 36, "icon", false)) return false;
-            if (HudForm.IsRectInvalidOrMinimized(1914, 16, 6, 36, "icon", true)) return false;
-            if (!HudForm.IsRectInvalidOrMinimized(-32000, -32000, 36, 36, "icon", false)) return false;
-            if (!HudForm.IsRectInvalidOrMinimized(100, 100, 0, 36, "icon", true)) return false;
-
-            // 2. Dual-monitor horizontal setup: Left monitor (-1920..0) + Primary (0..1920)
-            NativeMethods.MonitorDisplayInfo monLeft = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1080 },
-                WorkRect = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1040 },
-                Dpi = 96,
-                IsPrimary = false,
-            };
-            NativeMethods.MonitorDisplayInfo monRight = new NativeMethods.MonitorDisplayInfo
-            {
-                MonitorRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 },
-                WorkRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1040 },
-                Dpi = 96,
-                IsPrimary = true,
-            };
-            NativeMethods.MonitorDisplayInfo[] dual = new NativeMethods.MonitorDisplayInfo[] { monLeft, monRight };
-
-            // Inner seam (x=4 on monRight, adjacent to monLeft) must NOT snap
-            NativeMethods.RECT nearInnerSeam = new NativeMethods.RECT { Left = 4, Top = 100, Right = 40, Bottom = 136 };
-            if (HudForm.DetectOuterEdgeDock(nearInnerSeam, monRight, dual, 96, true) != "none") return false;
-
-            // Outer right edge (x=1880..1916 on monRight, distRight=4 <= 12) MUST snap right
-            NativeMethods.RECT nearOuterRight = new NativeMethods.RECT { Left = 1880, Top = 100, Right = 1916, Bottom = 136 };
-            if (HudForm.DetectOuterEdgeDock(nearOuterRight, monRight, dual, 96, true) != "right") return false;
-
-            // Outer left edge (x=-1915..-1879 on monLeft, distLeft=5 <= 12) MUST snap left
-            NativeMethods.RECT nearOuterLeft = new NativeMethods.RECT { Left = -1915, Top = 100, Right = -1879, Bottom = 136 };
-            if (HudForm.DetectOuterEdgeDock(nearOuterLeft, monLeft, dual, 96, true) != "left") return false;
-
-            // Top edge middle (not near left/right) MUST NOT snap
-            NativeMethods.RECT nearTopCenter = new NativeMethods.RECT { Left = 800, Top = 0, Right = 836, Bottom = 36 };
-            if (HudForm.DetectOuterEdgeDock(nearTopCenter, monRight, dual, 96, true) != "none") return false;
-
-            // Disabled edgeAutoHide MUST NOT snap even at outer edge
-            if (HudForm.DetectOuterEdgeDock(nearOuterRight, monRight, dual, 96, false) != "none") return false;
-
-            // 3. Edge strip & off-bezel tucked X geometry at 100%/150% DPI
-            NativeMethods.RECT stripR = HudForm.ComputeEdgeStripRect("right", 120, monRight.WorkRect, 144);
-            if (stripR.Right != 1920 || stripR.Width != 9 || stripR.Height != 54 || stripR.Top != 120) return false;
-            NativeMethods.RECT stripL = HudForm.ComputeEdgeStripRect("left", 120, monLeft.WorkRect, 96);
-            if (stripL.Left != -1920 || stripL.Width != 6 || stripL.Height != 36 || stripL.Top != 120) return false;
-            if (HudForm.ComputeEdgeTuckedX("right", 388, monRight.WorkRect, 96) != 1914) return false;
-            if (HudForm.ComputeEdgeTuckedX("left", 388, monLeft.WorkRect, 96) != -2302) return false;
-            if (HudForm.ComputeEdgeTuckedX("right", 582, monRight.WorkRect, 144) != 1911) return false;
-            if (HudForm.ComputeEdgeTuckedX("left", 582, monRight.WorkRect, 144) != -573) return false;
-
-            // 4. Icon initial bounds (36x36 at 96 DPI must NOT inflate to 64px)
-            int ix, iy, iw, ih;
-            uint idpi;
-            NativeMethods.RECT iwork;
-            string ianchor;
-            bool iused;
-            HudForm.ResolveInitialPhysicalBounds(null, null, null, null, 36, 36, dual, monRight,
-                out ix, out iy, out iw, out ih, out idpi, out iwork, out ianchor, out iused);
-            if (iw != 36 || ih != 36 || ianchor != "top-right") return false;
-
-            // 5. Horizontal resize converges toward top-left when free-floating (even on right half of screen),
-            //    keeping right-edge alignment only when explicitly docked to the right outer edge.
-            NativeMethods.RECT rightHalfExpanded = new NativeMethods.RECT { Left = 1400, Top = 40, Right = 1788, Bottom = 260 };
-            if (HudForm.ComputeHorizontalResizeLeft(rightHalfExpanded, 36, "none", monRight.WorkRect) != 1400) return false;
-            NativeMethods.RECT rightHalfIcon = new NativeMethods.RECT { Left = 1400, Top = 40, Right = 1436, Bottom = 76 };
-            if (HudForm.ComputeHorizontalResizeLeft(rightHalfIcon, 388, "none", monRight.WorkRect) != 1400) return false;
-            NativeMethods.RECT nearRightIcon = new NativeMethods.RECT { Left = 1860, Top = 40, Right = 1896, Bottom = 76 };
-            if (HudForm.ComputeHorizontalResizeLeft(nearRightIcon, 388, "none", monRight.WorkRect) != 1532) return false;
-            if (HudForm.ComputeHorizontalResizeLeft(rightHalfExpanded, 36, "right", monRight.WorkRect) != 1884) return false;
-            if (HudForm.ComputeHorizontalResizeLeft(rightHalfExpanded, 36, "left", monRight.WorkRect) != 0) return false;
-
-            // 6. Config preload parses edgeAutoHide & edgeDock
-            HostOptions cfgOpts = new HostOptions();
-            ApplyHudConfigFromJson(cfgOpts, "{\"hud\":{\"viewMode\":\"icon\",\"edgeAutoHide\":true,\"edgeDock\":\"right\"}}");
-            if (cfgOpts.ViewMode != "icon" || !cfgOpts.EdgeAutoHide || cfgOpts.EdgeDock != "right") return false;
-            HostOptions cfgOff = new HostOptions();
-            ApplyHudConfigFromJson(cfgOff, "{\"hud\":{\"edgeAutoHide\":false,\"edgeDock\":\"left\"}}");
-            if (cfgOff.EdgeAutoHide || cfgOff.EdgeDock != "none") return false;
-
-            // 7. GPU slide duration scaling, visual state normalization & layered strip bitmap rendering
-            if (HudForm.ComputeEdgeSlideDurationMs(36, 96, true) != 165) return false;
-            if (HudForm.ComputeEdgeSlideDurationMs(54, 144, false) != 175) return false;
-            if (HudForm.ComputeEdgeSlideDurationMs(320, 96, true) != 240) return false;
-            if (HudForm.ComputeEdgeSlideDurationMs(480, 144, false) != 260) return false;
-            if (HudForm.NormalizeEdgeVisualState("running") != "running") return false;
-            if (HudForm.NormalizeEdgeVisualState("ALERT") != "alert") return false;
-            if (HudForm.NormalizeEdgeVisualState("offline") != "offline") return false;
-            if (HudForm.NormalizeEdgeVisualState("bogus") != "idle") return false;
-
-            using (Bitmap bmpR = EdgeStripForm.CreateStripBitmap(6, 36, "right", "running", 96))
-            {
-                // Right-docked strip: top-left corner (0,0) is rounded/transparent; center & flush-right edge are opaque electric blue
-                if (bmpR.Width != 6 || bmpR.Height != 36) return false;
-                if (bmpR.GetPixel(0, 0).A >= 80) return false;
-                Color mid = bmpR.GetPixel(4, 18);
-                if (mid.A != 255 || mid.B < 240 || mid.R > 60) return false;
-            }
-            using (Bitmap bmpL = EdgeStripForm.CreateStripBitmap(9, 54, "left", "alert", 144))
-            {
-                // Left-docked strip @ 150% DPI: top-right corner (8,0) is rounded/transparent; flush-left edge is opaque crimson
-                if (bmpL.Width != 9 || bmpL.Height != 54) return false;
-                if (bmpL.GetPixel(8, 0).A >= 80) return false;
-                Color mid = bmpL.GetPixel(2, 27);
-                if (mid.A != 255 || mid.R < 210 || mid.G > 40) return false;
-            }
-            using (Bitmap bmpIdle = EdgeStripForm.CreateStripBitmap(6, 36, "right", "idle", 96))
-            {
-                Color mid = bmpIdle.GetPixel(4, 18);
-                if (mid.A < 130 || mid.A > 165) return false;
-            }
-
-            return true;
-        }
-
-        private static int RunSelfTest(HostOptions opts)
-        {
-            try
-            {
-                string wvVer = CoreWebView2Environment.GetAvailableBrowserVersionString();
-                uint primaryDpi;
-                NativeMethods.RECT work = NativeMethods.GetPrimaryWorkArea(out primaryDpi);
-                uint cursorDpi;
-                NativeMethods.RECT cursorWork = NativeMethods.GetCursorOrPrimaryWorkArea(out cursorDpi);
-                bool cursorWorkAreaOk = cursorWork.Width > 0 && cursorWork.Height > 0 && cursorDpi >= 72 && cursorDpi <= 576;
-                NativeMethods.MonitorDisplayInfo[] liveMonitors = NativeMethods.GetAllMonitors();
-                bool liveMonitorsOk = liveMonitors != null && liveMonitors.Length >= 1;
-                bool dwm = NativeMethods.IsDwmActive();
-
-                Dictionary<string, int> edgeMap;
-                bool edgeOk = VerifyEdgeHitTestMappings(out edgeMap);
-                bool lockTopOk = VerifyLockTopAndAnchorLogic();
-                bool configPreloadOk = VerifyConfigPreloadLogic();
-                bool workAreaDpiOk = VerifyWorkAreaAndDpiCeilingLogic();
-                bool closeGuardOk = VerifyCloseGuardLogic();
-                bool workAreaRecoveryOk = VerifyWorkAreaRecoveryLogic();
-                bool loopbackUrlGuardOk = VerifyLoopbackUrlGuardLogic();
-                bool multiMonitorDragOk = VerifyMultiMonitorDragAndDpiLogic()
-                    && HudForm.ShouldIgnoreDpiSuggestedRect(false, false, 144u, 96u, false)
-                    && HudForm.ShouldIgnoreDpiSuggestedRect(false, true, 144u, 96u, false)
-                    && !HudForm.ShouldIgnoreDpiSuggestedRect(false, true, 96u, 96u, false)
-                    && !HudForm.ShouldIgnoreDpiSuggestedRect(false, true, 144u, 96u, true);
-                bool iconAndEdgeDockOk = VerifyIconModeAndEdgeDockLogic();
-                bool topMostOcclusionGuardOk = VerifyTopMostOcclusionGuardLogic();
-                int mmiSize = Marshal.SizeOf(typeof(NativeMethods.MINMAXINFO));
-                bool mmiOk = (mmiSize == 40);
-
-                bool lowMemEnumOk = ((int)CoreWebView2MemoryUsageTargetLevel.Low == 1);
-                bool equalWidthOk = string.Equals(HudForm.HostVersion, "3.11.3", StringComparison.Ordinal)
-                    && (HudForm.DefaultPillLogicalWidth == HudForm.DefaultStackLogicalWidth)
-                    && (HudForm.DefaultPillLogicalWidth == 388)
-                    && (HudForm.MinPillLogicalWidth == HudForm.MinStackLogicalWidth)
-                    && (HudForm.MinPillLogicalWidth == 320)
-                    && (HudForm.DefaultPillLogicalHeight == 36)
-                    && (HudForm.MinPillLogicalHeight == 34)
-                    && (HudForm.MinStackLogicalHeight == 68);
-                bool argsOk = HudForm.LightweightBrowserArgs.IndexOf("SpareRendererForSitePerProcess", StringComparison.Ordinal) >= 0
-                    && HudForm.LightweightBrowserArgs.IndexOf("--renderer-process-limit=1", StringComparison.Ordinal) >= 0
-                    && HudForm.LightweightBrowserArgs.IndexOf("disable-" + "gpu", StringComparison.OrdinalIgnoreCase) < 0;
-
-                string testMutexName = MutexName + "_SelfTest_" + System.Diagnostics.Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
-                bool mutexOk = false, secondBlocked = false;
-                IntPtr h1 = NativeMethods.CreateMutexW(IntPtr.Zero, false, testMutexName);
-                if (h1 != IntPtr.Zero)
-                {
-                    try
-                    {
-                        uint waitRc = NativeMethods.WaitForSingleObject(h1, 0);
-                        mutexOk = (waitRc == NativeMethods.WAIT_OBJECT_0 || waitRc == NativeMethods.WAIT_ABANDONED);
-                        if (mutexOk)
-                        {
-                            try
-                            {
-                                IntPtr h2 = NativeMethods.CreateMutexW(IntPtr.Zero, false, testMutexName);
-                                if (h2 != IntPtr.Zero)
-                                {
-                                    try
-                                    {
-                                        bool existsFlag = (Marshal.GetLastWin32Error() == 183);
-                                        uint crossThreadWait = 0;
-                                        Thread contender = new Thread(delegate() { crossThreadWait = NativeMethods.WaitForSingleObject(h2, 0); });
-                                        contender.IsBackground = true;
-                                        contender.Start();
-                                        contender.Join(1000);
-                                        secondBlocked = existsFlag && (crossThreadWait == NativeMethods.WAIT_TIMEOUT);
-                                    }
-                                    finally { NativeMethods.CloseHandle(h2); }
-                                }
-                            }
-                            finally { NativeMethods.ReleaseMutex(h1); }
-                        }
-                    }
-                    finally { NativeMethods.CloseHandle(h1); }
-                }
-
-                bool prodMutexAlreadyHeld = false;
-                IntPtr hProd = NativeMethods.CreateMutexW(IntPtr.Zero, false, MutexName);
-                if (hProd != IntPtr.Zero)
-                {
-                    prodMutexAlreadyHeld = (Marshal.GetLastWin32Error() == 183);
-                    NativeMethods.CloseHandle(hProd);
-                }
-
-                bool allOk = !string.IsNullOrEmpty(wvVer)
-                    && mutexOk && secondBlocked && edgeOk && lockTopOk
-                    && configPreloadOk && workAreaDpiOk && mmiOk && lowMemEnumOk && equalWidthOk && argsOk
-                    && closeGuardOk && workAreaRecoveryOk && cursorWorkAreaOk && loopbackUrlGuardOk
-                    && liveMonitorsOk && multiMonitorDragOk && iconAndEdgeDockOk && topMostOcclusionGuardOk;
-
-                int resolvedStackWidth = (opts.SavedStackWidth.HasValue && opts.SavedStackWidth.Value >= HudForm.MinStackLogicalWidth && opts.SavedStackWidth.Value <= 960)
-                    ? opts.SavedStackWidth.Value
-                    : HudForm.DefaultStackLogicalWidth;
-                double curScale = (primaryDpi >= 72 ? primaryDpi : 96u) / 96.0;
-                int curTopPhys = opts.InitialLogicalY.HasValue
-                    ? (int)Math.Round(opts.InitialLogicalY.Value * curScale)
-                    : (work.Top + (int)Math.Round(16 * curScale));
-
-                Dictionary<string, object> info = new Dictionary<string, object>();
-                info["ok"] = allOk;
-                info["version"] = HudForm.HostVersion;
-                info["webview2Version"] = wvVer;
-                info["memoryUsageTargetLevel"] = lowMemEnumOk ? "Low" : "Unknown";
-                info["lightweightBrowserArgsOk"] = argsOk;
-                info["mutexName"] = MutexName;
-                info["mutexAcquired"] = mutexOk;
-                info["duplicateDetected"] = secondBlocked;
-                info["productionHudCurrentlyActive"] = prodMutexAlreadyHeld;
-                info["edgeHitTestOk"] = edgeOk;
-                info["edgeHitTestMap"] = edgeMap;
-                info["lockTopAnchorOk"] = lockTopOk;
-                info["configPreloadOk"] = configPreloadOk;
-                info["workAreaDpiOk"] = workAreaDpiOk;
-                info["closeGuardOk"] = closeGuardOk;
-                info["workAreaRecoveryOk"] = workAreaRecoveryOk;
-                info["loopbackUrlGuardOk"] = loopbackUrlGuardOk;
-                info["cursorWorkAreaOk"] = cursorWorkAreaOk;
-                info["liveMonitorCount"] = liveMonitors != null ? liveMonitors.Length : 0;
-                info["multiMonitorDragOk"] = multiMonitorDragOk;
-                info["iconAndEdgeDockOk"] = iconAndEdgeDockOk;
-                info["topMostOcclusionGuardOk"] = topMostOcclusionGuardOk;
-                info["equalWidthOk"] = equalWidthOk;
-                info["minMaxInfoSize"] = mmiSize;
-                info["defaultStackWidth"] = HudForm.DefaultStackLogicalWidth;
-                info["defaultPillWidth"] = HudForm.DefaultPillLogicalWidth;
-                info["defaultPillHeight"] = HudForm.DefaultPillLogicalHeight;
-                info["resolvedStackWidth"] = resolvedStackWidth;
-                info["resolvedCustomHeight"] = opts.SavedCustomHeight;
-                info["resolvedAnchor"] = opts.AnchorCorner;
-                info["minStackSize"] = new int[] { HudForm.MinStackLogicalWidth, HudForm.MinStackLogicalHeight };
-                info["minPillSize"] = new int[] { HudForm.MinPillLogicalWidth, HudForm.MinPillLogicalHeight };
-                info["dwmEnabled"] = dwm;
-                info["primaryDpi"] = primaryDpi;
-                info["workArea"] = new int[] { work.Left, work.Top, work.Right, work.Bottom };
-                info["bottomWorkMarginPhys"] = HudForm.BottomWorkMarginPhys;
-                info["availBelowCssPxAtSavedY"] = HudForm.ComputeAvailBelowCssPx(curTopPhys, work, curScale);
-                info["is64BitProcess"] = Environment.Is64BitProcess;
-                info["tokenPresent"] = !string.IsNullOrEmpty(opts.HudToken);
-                Console.WriteLine(new JavaScriptSerializer().Serialize(info));
-                return allOk ? 0 : 1;
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine("SELF_TEST_ERROR: " + ex.Message);
-                return 1;
-            }
-        }
-#endif
     }
 }
