@@ -22,18 +22,19 @@ from .proto_utils import (
     humanize_context_driver,
     is_daemon_step_dict,
     is_intentional_wait_step,
+    is_quota_exhausted_text,
     needs_model_label_refresh,
     normalize_tool_key,
     parse_iso_ts,
     parse_proto_duration_sec,
     short_run_status,
+    strip_token_type_prefix,
     sum_usage_by_gm,
     to_int_safe,
 )
 from .tunables import (
     ACTIVE_PLANNER_STEP_STATUSES,
     ACTIVE_ROOT_STATUSES,
-    DEFAULT_CONTEXT_MAX_TOKENS,
     NORMAL_TERM_KEYWORDS,
     SPEED_PHASE_LABELS,
     TUNABLES,
@@ -85,7 +86,7 @@ class ConversationRuntime:
         self.stream_connected = False
         self.last_stream_frame_at = 0.0
         self.model_id = self.model_name = self.model_display_name = self.model_label = self.routed_model_label = ""
-        self.tokens_used, self.max_tokens = 0, DEFAULT_CONTEXT_MAX_TOKENS
+        self.tokens_used, self.max_tokens = 0, 0
         self.max_tokens_exact = False
         self.last_step_index, self.total_steps = -1, 0
         self.groups = {"systemPrompt": 0, "extensions": 0, "tools": 0, "chatMessages": 0}
@@ -162,7 +163,7 @@ def extract_top_children_from_groups(
             continue
         g_name = str(g.get("name") or "").strip()
         g_type = str(g.get("type") or "").upper()
-        g_label = g_name or g_type.replace("TOKEN_GROUP_TYPE_", "").replace("_", " ").strip().title() or "Other"
+        g_label = g_name or strip_token_type_prefix(g_type).replace("_", " ").strip().title() or "Other"
         if isinstance(raw_children := g.get("children"), list):
             for ch in raw_children:
                 if not isinstance(ch, dict):
@@ -273,8 +274,10 @@ def slim_gm_item(g: dict[str, Any], keep_token_breakdown: bool = False) -> dict[
 
 
 def slim_executor_metadata(exec_meta: dict[str, Any]) -> dict[str, Any]:
-    """Keep only plannerConfig model fields read by _apply_agent_state_update."""
+    """Keep plannerConfig model fields and terminationReason read by _apply_agent_state_update."""
     out: dict[str, Any] = {}
+    if exec_meta.get("terminationReason"):
+        out["terminationReason"] = exec_meta["terminationReason"]
     for cfg_key, keep_model_name in (("requestOverrideConfig", False), ("cascadeConfig", True)):
         cfg = exec_meta.get(cfg_key)
         if not isinstance(cfg, dict):
@@ -512,10 +515,14 @@ def parse_execution_status_retry(upd: dict[str, Any]) -> Optional[dict[str, Any]
         rf = finite_float(raw_retry_at)
         retry_at = float(rf) if (rf is not None and rf > 0.0) else 0.0
     if attempt >= 2 or retry_at > 0.0 or (explicit_retry_key and attempt >= 1):
+        status_code = to_int_safe(mr.get("statusCode"))
+        reason_txt = f"{mr.get('reason') or ''} {mr.get('error') or ''}"
+        is_quota = status_code == 429 or is_quota_exhausted_text(reason_txt)
         return {
             "attempt": max(1, attempt),
             "maxAttempts": max_attempts,
             "retryAt": retry_at,
+            "isQuotaExhausted": is_quota,
         }
     return None
 
@@ -763,7 +770,7 @@ def reconstruct_initial_cache_exemptions(
         if pos == 0 and rt.fork_parent_cid:
             exempt = True
         if pos > 0:
-            ttl_sec = TUNABLES.idle_cache_exempt_sec_for_model(cur_model or prev_model or rt.model_label or rt.model_id)
+            ttl_sec = TUNABLES.IDLE_CACHE_EXEMPT_SEC
             if prev_end_ts > 0.0 and cur_start_ts > 0.0 and (cur_start_ts - prev_end_ts) >= ttl_sec:
                 exempt = True
             if prev_model and cur_model and prev_model.lower() != cur_model.lower():
@@ -882,7 +889,13 @@ def parse_model_cal_dict(raw: Any) -> dict[str, dict[str, float]]:
         ("resp", TUNABLES.CAL_RESP_BOUNDS[0], TUNABLES.CAL_RESP_BOUNDS[1]),
     )
     for k, v in raw["models"].items():
-        if not isinstance(k, str) or not (ku := k.strip().upper()) or ku == "AUTO" or not isinstance(v, dict):
+        if (
+            not isinstance(k, str)
+            or not (ku := k.strip().upper())
+            or ku == "AUTO"
+            or needs_model_label_refresh(ku)
+            or not isinstance(v, dict)
+        ):
             continue
         item: dict[str, float] = {}
         for dim, lo, hi in bounds:
@@ -1351,9 +1364,64 @@ def has_foreground_active_tool_locked(rt: ConversationRuntime) -> bool:
             continue
         if st.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             continue
-        if st.get("status") in ("RUNNING", "WAITING", "WAITING_FOR_USER", "PENDING") and not st.get("isDaemon"):
+        if st.get("status") in ("RUNNING", "WAITING", "PENDING") and not st.get("isDaemon"):
             return True
     return False
+
+
+def find_waiting_approval_step_locked(rt: ConversationRuntime) -> Optional[dict[str, Any]]:
+    bg_step_indices = collect_bg_step_indices_locked(rt)
+    seen_done_planner = False
+    for idx in sorted(rt.steps_by_idx.keys(), reverse=True):
+        st = rt.steps_by_idx[idx]
+        st_status = st.get("status")
+        if (
+            not seen_done_planner
+            and st_status == "WAITING"
+            and st.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+            and idx not in bg_step_indices
+            and idx >= rt.last_user_input_idx
+        ):
+            return st
+        if st.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and st_status == "DONE":
+            seen_done_planner = True
+    return None
+
+
+def extract_waiting_step_from_summary(summary: dict[str, Any]) -> Optional[dict[str, Any]]:
+    ws_list = summary.get("waitingSteps")
+    if not isinstance(ws_list, list) or not ws_list:
+        return None
+    for entry in reversed(ws_list):
+        if not isinstance(entry, dict):
+            continue
+        step_obj = entry.get("step") if isinstance(entry.get("step"), dict) else entry
+        if not isinstance(step_obj, dict):
+            continue
+        step_idx = to_int_safe(entry.get("stepIndex")) if entry.get("stepIndex") is not None else -1
+        stype = str(step_obj.get("type") or "").strip()
+        if stype == "CORTEX_STEP_TYPE_USER_INPUT":
+            continue
+        meta = step_obj.get("metadata") if isinstance(step_obj.get("metadata"), dict) else {}
+        tc = meta.get("toolCall") if isinstance(meta.get("toolCall"), dict) else {}
+        tool_name = str(tc.get("name") or "").strip()
+        if not tool_name:
+            if isinstance(step_obj.get("runWorkflow"), dict):
+                tool_name = "run_workflow"
+            elif stype == "CORTEX_STEP_TYPE_RUN_COMMAND" or isinstance(step_obj.get("runCommand"), dict):
+                tool_name = "run_command"
+            elif stype:
+                tool_name = normalize_tool_key(stype)
+        started_at = parse_iso_ts(str(meta.get("startedAt") or meta.get("createdAt") or ""))
+        return {
+            "idx": step_idx,
+            "type": stype,
+            "status": "WAITING",
+            "toolName": tool_name,
+            "startedAt": started_at,
+            "createdAt": started_at,
+        }
+    return None
 
 
 def find_active_bg_script_locked(
@@ -1698,7 +1766,7 @@ def compute_heartbeat_locked(
             waiting_step is None
             and not is_terminal_stop
             and not seen_done_planner
-            and st_status in ("WAITING", "WAITING_FOR_USER")
+            and st_status == "WAITING"
             and st.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
             and idx not in bg_step_indices
             and idx >= rt.last_user_input_idx
@@ -1743,15 +1811,17 @@ def compute_heartbeat_locked(
                     break
 
     is_waiting_approval = bool(
-        (waiting_step is not None and running_step is None and rt.ts_active_step_idx < 0)
-        or (is_root_waiting_user and not is_terminal_stop and running_step is None and rt.ts_active_step_idx < 0)
+        (waiting_step is not None and not is_terminal_stop)
+        or (is_root_waiting_user and not is_terminal_stop and rt.ts_active_step_idx < 0)
     )
-    target = running_step or (waiting_step if is_waiting_approval else None) or latest_step
+    target = (waiting_step if (is_waiting_approval and waiting_step is not None) else None) or running_step or latest_step
     step_idx = int(target["idx"]) if target else max(0, max_known_idx)
     raw_tool_name = str(target.get("toolName") or "").strip() if target else ""
     step_type = str(target.get("type") or "") if target else ""
+    fg_raw_tool = str(running_step.get("toolName") or "").strip() if running_step is not None else ""
+    fg_step_type = str(running_step.get("type") or "") if running_step is not None else ""
     is_running_tool = bool(
-        running_step is not None and raw_tool_name and step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+        running_step is not None and fg_raw_tool and fg_step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
     )
 
     if is_waiting_approval:
@@ -1791,6 +1861,7 @@ def compute_heartbeat_locked(
                 "maxAttempts": int(rt.native_retry.get("maxAttempts") or 0),
                 "retryAt": round(nr_retry_at, 3) if nr_retry_at > 0.0 else 0.0,
                 "remainingSec": rem_sec,
+                "isQuotaExhausted": bool(rt.native_retry.get("isQuotaExhausted", False)),
             }
 
     effective_running = bool(is_loop_running or is_waiting_approval)
@@ -1832,7 +1903,7 @@ def compute_heartbeat_locked(
                         "CORTEX_STEP_TYPE_CONVERSATION_HISTORY",
                         "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE",
                     ):
-                        if v.get("toolName") or vstat in ("RUNNING", "GENERATING", "WAITING", "WAITING_FOR_USER", "DONE"):
+                        if v.get("toolName") or vstat in ("RUNNING", "GENERATING", "WAITING", "DONE"):
                             has_recovered = True
                             break
             if not has_recovered and rt.db_recent_steps:
@@ -1855,6 +1926,7 @@ def compute_heartbeat_locked(
                     else max(rt.last_user_input_idx, turn_floor_idx)
                 )
                 consec_val = int(raw_consec) if raw_consec is not None else 1
+                err_msg = str(err.get("message") or "")
                 retry_alert = {
                     **err,
                     "active": True,
@@ -1864,8 +1936,9 @@ def compute_heartbeat_locked(
                     "isTimeout": bool(err.get("isTimeout", False)),
                     "isServerRestart": False,
                     "isInterrupted": bool(err.get("isInterrupted", False)),
+                    "isQuotaExhausted": bool(err.get("isQuotaExhausted", False)) or is_quota_exhausted_text(err_msg),
                     "ageSec": max(0.0, round(now - float(err.get("timestamp") or now), 1)),
-                    "message": str(err.get("message") or ""),
+                    "message": err_msg,
                 }
 
     is_stalled = bool(
@@ -1874,14 +1947,14 @@ def compute_heartbeat_locked(
         and is_running_tool
         and stall_sec > 0
         and elapsed >= stall_sec
-        and not is_intentional_wait_step(raw_tool_name, step_type)
+        and not is_intentional_wait_step(fg_raw_tool, fg_step_type)
     )
     fg_run_idx = int(running_step["idx"]) if is_running_tool and running_step is not None else -1
     if is_stalled and fg_run_idx >= 0 and running_step is not None:
         step_log_uri = str(
             running_step.get("logUri") or (rt.steps_by_idx.get(fg_run_idx) or {}).get("logUri") or ""
         ).strip()
-        if normalize_tool_key(raw_tool_name) == "run_command" or normalize_tool_key(step_type) == "run_command" or step_log_uri:
+        if normalize_tool_key(fg_raw_tool) == "run_command" or normalize_tool_key(fg_step_type) == "run_command" or step_log_uri:
             if log_fresh_map is not None and (rt.cid, fg_run_idx) in log_fresh_map:
                 fg_log_fresh = log_fresh_map[(rt.cid, fg_run_idx)]
             else:
@@ -1940,20 +2013,28 @@ def compute_heartbeat_locked(
                 if bg_idx >= 0:
                     step_idx = bg_idx
 
+    is_term_quota = (not is_normal_term) and is_quota_exhausted_text(term_upper)
     if native_retry_out is not None:
         att = native_retry_out["attempt"]
         max_att = native_retry_out["maxAttempts"]
         hb_state = "retrying"
-        hb_label = f"重试中 {att}/{max_att}" if max_att > 0 else f"重试中 #{att}"
+        if native_retry_out.get("isQuotaExhausted"):
+            hb_label = f"配额受限重试 {att}/{max_att}" if max_att > 0 else f"配额受限重试 #{att}"
+        else:
+            hb_label = f"重试中 {att}/{max_att}" if max_att > 0 else f"重试中 #{att}"
     elif retry_alert and not effective_running:
-        if retry_alert.get("isTimeout"):
+        if retry_alert.get("isQuotaExhausted"):
+            hb_state, hb_label = "quota_exhausted", "配额耗尽"
+        elif retry_alert.get("isTimeout"):
             hb_state, hb_label = "interrupted", "超时中断"
         elif retry_alert.get("isInterrupted"):
             hb_state, hb_label = "interrupted", "断流待续"
         else:
             hb_state, hb_label = "error", "执行异常"
+    elif is_term_quota and not effective_running and not is_user_canceled_status:
+        hb_state, hb_label = "quota_exhausted", "配额耗尽"
     elif retry_alert:
-        hb_state, hb_label = "retrying", "重试告警"
+        hb_state, hb_label = "retrying", ("配额受限重试" if retry_alert.get("isQuotaExhausted") else "重试告警")
     elif is_waiting_approval:
         hb_state, hb_label = "waiting_approval", "等待审批"
     elif is_stalled:
@@ -2018,6 +2099,8 @@ def apply_agent_state_update(
             rt.ts_active_step_idx,
             rt.ts_phase,
             rt.has_error_step_hint,
+            rt.latest_termination_reason,
+            sum(1 for st in rt.steps_by_idx.values() if st.get("status") == "WAITING"),
             len(rt.raw_groups),
             int((rt.ts_last_completed or {}).get("stepIndex", -1)),
             int((rt.ts_last_completed or {}).get("outputTokens", 0)),
@@ -2058,6 +2141,8 @@ def apply_agent_state_update(
 
         had_exec_plan_model = False
         if isinstance(exec_meta := upd.get("executorMetadata"), dict):
+            if isinstance(exec_meta.get("terminationReason"), str) and exec_meta["terminationReason"].strip():
+                rt.latest_termination_reason = exec_meta["terminationReason"].strip()
             override_pc = (
                 exec_meta.get("requestOverrideConfig", {}).get("plannerConfig", {})
                 if isinstance(exec_meta.get("requestOverrideConfig"), dict)
@@ -2127,7 +2212,8 @@ def apply_agent_state_update(
                         g_cat, g_lbl = "sys", (g_name or "System Prompt")
                     elif "TOOLS" in g_type or g_name_low in ("tools", "mcp tools"):
                         tools_tok += g_num
-                        g_cat, g_lbl = "tools", (g_name or "Tools")
+                        g_cat = "tools"
+                        g_lbl = g_name or ("MCP Tools" if "MCP" in g_type else "Tools")
                     elif "CHAT" in g_type or g_name_low == "chat messages":
                         chat_tok += g_num
                         g_cat, g_lbl = "chat", (g_name or "Chat Messages")
@@ -2135,7 +2221,7 @@ def apply_agent_state_update(
                         ext_tok += g_num
                         g_cat = "ext"
                         g_lbl = (
-                            g_name or g_type.replace("TOKEN_GROUP_TYPE_", "").replace("_", " ").strip().title() or "Extensions"
+                            g_name or strip_token_type_prefix(g_type).replace("_", " ").strip().title() or "Extensions"
                         )
                     rk = (g_lbl[:32], g_cat)
                     if rk not in raw_agg:
@@ -2241,7 +2327,7 @@ def apply_agent_state_update(
                         exempt_reason = True
                         rt.fork_exempt_applied = True
                     if rt.last_turn_at > 0.0:
-                        ttl_sec = TUNABLES.idle_cache_exempt_sec_for_model(rt.model_label or rt.model_id)
+                        ttl_sec = TUNABLES.IDLE_CACHE_EXEMPT_SEC
                         if engine._ls_start_ts > 0.0 and rt.last_turn_at < engine._ls_start_ts <= now:
                             exempt_reason = True
                         elif (now - rt.last_turn_at) >= ttl_sec:
@@ -2429,7 +2515,7 @@ def apply_agent_state_update(
                     prev_viewable_ts = float(prev_step.get("viewableAt") or 0.0) if isinstance(prev_step, dict) else 0.0
                     viewable_ts = parse_iso_ts(str(meta.get("viewableAt") or "")) or prev_viewable_ts
                     if short_st == "RUNNING":
-                        if prev_status in ("WAITING", "WAITING_FOR_USER"):
+                        if prev_status == "WAITING":
                             running_since = now
                         elif prev_status == "RUNNING" and prev_running_since > 0.0:
                             running_since = prev_running_since
@@ -2462,7 +2548,7 @@ def apply_agent_state_update(
                     }
                     if (
                         stype != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-                        and short_st in ("RUNNING", "WAITING", "WAITING_FOR_USER", "PENDING")
+                        and short_st in ("RUNNING", "WAITING", "PENDING")
                         and not is_daemon_step
                     ):
                         rt.ts_waiting_turn_since = 0.0
@@ -2533,7 +2619,7 @@ def apply_agent_state_update(
                     engine._set_runtime_model_id_locked(rt, last_hist_gen_model)
                 if len(rt.steps_by_idx) > 80:
                     for old_k in sorted(rt.steps_by_idx.keys())[:-80]:
-                        if rt.steps_by_idx[old_k].get("status") not in ("RUNNING", "WAITING", "WAITING_FOR_USER"):
+                        if rt.steps_by_idx[old_k].get("status") not in ("RUNNING", "WAITING"):
                             rt.steps_by_idx.pop(old_k, None)
                 if len(rt.steps_by_idx) > 96:
                     for old_k in sorted(rt.steps_by_idx.keys())[:-96]:
@@ -2664,6 +2750,8 @@ def apply_agent_state_update(
             rt.ts_active_step_idx,
             rt.ts_phase,
             rt.has_error_step_hint,
+            rt.latest_termination_reason,
+            sum(1 for st in rt.steps_by_idx.values() if st.get("status") == "WAITING"),
             len(rt.raw_groups),
             int((rt.ts_last_completed or {}).get("stepIndex", -1)),
             int((rt.ts_last_completed or {}).get("outputTokens", 0)),
@@ -2686,8 +2774,11 @@ def apply_agent_state_update(
             elif is_initial and rt.last_state_persist_at <= 0.0 and not rt.disk_hydrated and rt.tokens_used > 0:
                 should_persist = True
         should_persist_cal = engine._model_cal_dirty
+        should_persist_limits = getattr(engine, "_model_limits_dirty", False)
 
     if should_persist:
         engine._persist_runtime_state(cid)
     if should_persist_cal:
         engine._persist_model_calibrations(force=False)
+    if should_persist_limits:
+        engine._persist_model_context_limits(force=False)

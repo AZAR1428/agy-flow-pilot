@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -15,12 +16,12 @@ from .proto_utils import (
     extract_subagent_name,
     humanize_context_driver,
     is_intentional_wait_step,
+    is_quota_exhausted_text,
     live_tps,
     needs_model_label_refresh,
     normalize_tool_key,
     parse_iso_ts,
     safe_cid,
-    sanitize_fast_io_config,
     short_run_status,
     stat_mtime_and_size,
     stat_mtime_ns,
@@ -31,10 +32,14 @@ from .proto_utils import (
 from .reducer import (
     collect_hb_log_checks_locked,
     compute_token_speed_locked,
+    extract_waiting_step_from_summary,
     find_active_bg_script_locked,
     find_foreground_running_step_locked,
+    find_waiting_approval_step_locked,
 )
 from .tunables import ACTIVE_ROOT_STATUSES, NORMAL_TERM_KEYWORDS, TUNABLES
+
+_OBSERVER_NAME_RE = re.compile(r"^(?:monitor|narrator)(?:-\d+)?$", re.IGNORECASE)
 
 
 def is_subagent_summary(cid: str, summary: dict[str, Any]) -> bool:
@@ -58,7 +63,7 @@ def classify_agent_kind(cid: str, summary: dict[str, Any]) -> str:
     script = meta.get("agentScript") if isinstance(meta.get("agentScript"), dict) else {}
     spec = meta.get("subagentSpec") if isinstance(meta.get("subagentSpec"), dict) else {}
     script_name = str(script.get("name") or "").strip().lower()
-    if script_name == "monitor" or script_name.startswith("monitor-"):
+    if script_name and _OBSERVER_NAME_RE.match(script_name):
         return "swarm_monitor"
     if str(spec.get("typeName") or "").strip().lower() == "worker" or bool(script.get("subagent")):
         return "swarm_worker"
@@ -109,7 +114,13 @@ def is_subagent_abnormal(
     if not is_err:
         if not term_reason or any(ok_kw in term_reason for ok_kw in NORMAL_TERM_KEYWORDS):
             return False
-        if not any(kw in term_reason for kw in ("ERROR", "DEADLINE", "QUOTA", "EXCEEDED", "INTERRUPTED", "PANIC")):
+        if not (
+            any(
+                kw in term_reason
+                for kw in ("ERROR", "DEADLINE", "QUOTA", "EXCEEDED", "INTERRUPTED", "PANIC", "RESOURCE_EXHAUSTED", "429", "RATE_LIMIT")
+            )
+            or is_quota_exhausted_text(term_reason)
+        ):
             return False
     mod_ts = parse_iso_ts(str(summary.get("lastModifiedTime") or summary.get("createdTime") or ""))
     if mod_ts > 0.0:
@@ -151,37 +162,57 @@ def is_offline_remote_cache_summary(summary: Optional[dict[str, Any]]) -> bool:
     )
 
 
-def load_swarm_member_names(
+def load_swarm_members(
     app_data_dir: Path,
     root_cid: str,
-    cache: dict[str, tuple[int, int, dict[str, str]]],
-) -> dict[str, str]:
-    """Best-effort mtime-cached lookup of /swarm roster names from members.json for a root conversation."""
+    cache: dict[str, tuple[int, int, dict[str, dict[str, Any]]]],
+) -> dict[str, dict[str, Any]]:
+    """Best-effort mtime-cached lookup of /swarm roster metadata from .system_generated/swarm/members.json."""
     if not root_cid:
         return {}
     sk = safe_cid(root_cid)
-    brain_root = app_data_dir / "brain" / sk
-    target: Optional[Path] = None
-    sig = (0, 0)
-    for cand in (
-        brain_root / "swarm" / "members.json",
-        brain_root / ".system_generated" / "swarm" / "members.json",
-        brain_root / "members.json",
-    ):
-        m_ns, sz = stat_mtime_and_size(str(cand))
-        if m_ns > 0 and sz > 0:
-            target = cand
-            sig = (m_ns, sz)
-            break
-    if target is None:
+    target = app_data_dir / "brain" / sk / ".system_generated" / "swarm" / "members.json"
+    m_ns, sz = stat_mtime_and_size(str(target))
+    if m_ns <= 0 or sz <= 0:
         cache.pop(sk, None)
         return {}
 
+    sig = (m_ns, sz)
     cached = cache.get(sk)
     if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
         return cached[2]
 
-    mapping: dict[str, str] = {}
+    members: dict[str, dict[str, Any]] = {}
+
+    def _add_entry(v_obj: dict[str, Any], fallback_name: str = "") -> None:
+        cid_v = str(
+            v_obj.get("conversation_id")
+            or v_obj.get("conversationId")
+            or v_obj.get("cascadeId")
+            or v_obj.get("id")
+            or ""
+        ).strip()
+        if not cid_v:
+            return
+        lbl_v = str(
+            v_obj.get("roster_name")
+            or v_obj.get("rosterName")
+            or v_obj.get("name")
+            or fallback_name
+            or ""
+        ).strip()
+        role_v = str(v_obj.get("role") or "").strip().lower()
+        phase_v = str(v_obj.get("phase") or "").strip().upper()
+        wake_v = str(v_obj.get("wake_mode") or v_obj.get("wakeMode") or "").strip().lower()
+        killed_v = bool(v_obj.get("killed", False)) or phase_v == "KILLED"
+        members[cid_v] = {
+            "name": lbl_v,
+            "role": role_v,
+            "phase": phase_v,
+            "wakeMode": wake_v,
+            "killed": killed_v,
+        }
+
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         entries: list[Any] = []
@@ -193,35 +224,37 @@ def load_swarm_member_names(
             elif isinstance(raw.get("members"), dict):
                 for k_name, v_obj in raw["members"].items():
                     if isinstance(v_obj, dict):
-                        cid_v = str(v_obj.get("conversationId") or v_obj.get("cascadeId") or v_obj.get("id") or "").strip()
-                        lbl_v = str(v_obj.get("name") or k_name or "").strip()
-                        if cid_v and lbl_v:
-                            mapping[cid_v] = lbl_v
+                        _add_entry(v_obj, str(k_name))
                     elif isinstance(v_obj, str) and v_obj.strip():
-                        mapping[str(k_name).strip()] = v_obj.strip()
+                        members[str(k_name).strip()] = {
+                            "name": v_obj.strip(),
+                            "role": "",
+                            "phase": "",
+                            "wakeMode": "",
+                            "killed": False,
+                        }
             else:
                 for k_name, v_obj in raw.items():
                     if isinstance(v_obj, dict):
-                        cid_v = str(v_obj.get("conversationId") or v_obj.get("cascadeId") or v_obj.get("id") or "").strip()
-                        lbl_v = str(v_obj.get("name") or k_name or "").strip()
-                        if cid_v and lbl_v:
-                            mapping[cid_v] = lbl_v
+                        _add_entry(v_obj, str(k_name))
                     elif isinstance(v_obj, str) and v_obj.strip() and k_name:
-                        mapping[str(k_name).strip()] = v_obj.strip()
+                        members[str(k_name).strip()] = {
+                            "name": v_obj.strip(),
+                            "role": "",
+                            "phase": "",
+                            "wakeMode": "",
+                            "killed": False,
+                        }
         for item in entries:
-            if not isinstance(item, dict):
-                continue
-            cid_v = str(item.get("conversationId") or item.get("cascadeId") or item.get("id") or "").strip()
-            lbl_v = str(item.get("name") or item.get("rosterName") or item.get("role") or "").strip()
-            if cid_v and lbl_v:
-                mapping[cid_v] = lbl_v
+            if isinstance(item, dict):
+                _add_entry(item)
     except Exception:
-        mapping = {}
+        members = {}
 
     if len(cache) > 64:
         cache.clear()
-    cache[sk] = (sig[0], sig[1], mapping)
-    return mapping
+    cache[sk] = (sig[0], sig[1], members)
+    return members
 
 
 def finalize_tasks_and_summary(tasks_out: list[dict[str, Any]]) -> dict[str, Any]:
@@ -256,6 +289,8 @@ def finalize_tasks_and_summary(tasks_out: list[dict[str, Any]]) -> dict[str, Any
         for t in tasks_out
         if bool((t.get("heartbeat") or {}).get("isWaitingApproval"))
         or str((t.get("heartbeat") or {}).get("state") or "") == "waiting_approval"
+        or int((t.get("swarmSummary") or {}).get("waitingApprovalCount") or 0) > 0
+        or any(bool(sub_i.get("isWaitingApproval")) for sub_i in (t.get("activeSubagents") or []))
     )
     return {
         "runningCount": sum(1 for t in tasks_out if t.get("bucket") == "RUNNING"),
@@ -299,56 +334,59 @@ def build_compact_tasks_payload(payload: dict[str, Any]) -> dict[str, Any]:
         ts = t.get("tokenSpeed") if isinstance(t.get("tokenSpeed"), dict) else {}
         hb = t.get("heartbeat") if isinstance(t.get("heartbeat"), dict) else {}
         sw = t.get("swarmSummary") if isinstance(t.get("swarmSummary"), dict) else {}
-        compact_tasks.append(
-            {
-                "taskKey": t.get("taskKey", ""),
-                "lsInstanceId": t.get("lsInstanceId", ""),
-                "conversationId": t.get("conversationId", ""),
-                "title": t.get("title", ""),
-                "isPinned": bool(t.get("isPinned")),
-                "bucket": bucket,
-                "status": t.get("status", "IDLE"),
-                "runBatchStartedAt": t.get("runBatchStartedAt", 0.0),
-                "justFinishedAt": t.get("justFinishedAt", 0.0),
-                "lastModifiedAt": t.get("lastModifiedAt", 0.0),
-                "modelLabel": t.get("modelLabel", ""),
-                "effectiveLiveTps": t.get("effectiveLiveTps", 0.0),
-                "anyWaitingTtft": bool(t.get("anyWaitingTtft")),
-                "anyGenerating": bool(t.get("anyGenerating")),
-                "context": {
-                    "used": ctx.get("used", 0),
-                    "max": ctx.get("max", 0),
-                    "percent": ctx.get("percent", 0.0),
-                },
-                "tokenSpeed": {
-                    "active": bool(ts.get("active")),
-                    "phase": ts.get("phase", "idle"),
-                    "phaseLabel": ts.get("phaseLabel", ""),
-                    "displayTokensPerSec": ts.get("displayTokensPerSec", 0.0),
-                    "elapsedGenSec": ts.get("elapsedGenSec", 0.0),
-                    "isSilentThinking": bool(ts.get("isSilentThinking")),
-                    "thinkingElapsedSec": float(ts.get("thinkingElapsedSec") or 0.0),
-                },
-                "heartbeat": {
-                    "state": hb.get("state", "idle"),
-                    "stateLabel": hb.get("stateLabel", ""),
-                    "isRunning": bool(hb.get("isRunning")),
-                    "isWaitingApproval": bool(hb.get("isWaitingApproval")),
-                    "isStalled": bool(hb.get("isStalled")),
-                    "retryAlert": bool(hb.get("retryAlert")),
-                    "nativeRetry": hb.get("nativeRetry"),
-                },
-                "swarmSummary": {
-                    "isSwarm": bool(sw.get("isSwarm")),
-                    "totalCount": sw.get("totalCount", 0),
-                    "runningCount": sw.get("runningCount", 0),
-                    "errorCount": sw.get("errorCount", 0),
-                    "liveTokensPerSec": sw.get("liveTokensPerSec", 0.0),
-                    "anyWaitingTtft": bool(sw.get("anyWaitingTtft")),
-                    "anyGenerating": bool(sw.get("anyGenerating")),
-                },
-            }
-        )
+        mq = t.get("modelQuota") if isinstance(t.get("modelQuota"), dict) else None
+        compact_item: dict[str, Any] = {
+            "taskKey": t.get("taskKey", ""),
+            "lsInstanceId": t.get("lsInstanceId", ""),
+            "conversationId": t.get("conversationId", ""),
+            "title": t.get("title", ""),
+            "isPinned": bool(t.get("isPinned")),
+            "bucket": bucket,
+            "status": t.get("status", "IDLE"),
+            "runBatchStartedAt": t.get("runBatchStartedAt", 0.0),
+            "justFinishedAt": t.get("justFinishedAt", 0.0),
+            "lastModifiedAt": t.get("lastModifiedAt", 0.0),
+            "modelLabel": t.get("modelLabel", ""),
+            "effectiveLiveTps": t.get("effectiveLiveTps", 0.0),
+            "anyWaitingTtft": bool(t.get("anyWaitingTtft")),
+            "anyGenerating": bool(t.get("anyGenerating")),
+            "context": {
+                "used": ctx.get("used", 0),
+                "max": ctx.get("max", 0),
+                "percent": ctx.get("percent", 0.0),
+            },
+            "tokenSpeed": {
+                "active": bool(ts.get("active")),
+                "phase": ts.get("phase", "idle"),
+                "phaseLabel": ts.get("phaseLabel", ""),
+                "displayTokensPerSec": ts.get("displayTokensPerSec", 0.0),
+                "elapsedGenSec": ts.get("elapsedGenSec", 0.0),
+                "isSilentThinking": bool(ts.get("isSilentThinking")),
+                "thinkingElapsedSec": float(ts.get("thinkingElapsedSec") or 0.0),
+            },
+            "heartbeat": {
+                "state": hb.get("state", "idle"),
+                "stateLabel": hb.get("stateLabel", ""),
+                "isRunning": bool(hb.get("isRunning")),
+                "isWaitingApproval": bool(hb.get("isWaitingApproval")),
+                "isStalled": bool(hb.get("isStalled")),
+                "retryAlert": bool(hb.get("retryAlert")),
+                "nativeRetry": hb.get("nativeRetry"),
+            },
+            "swarmSummary": {
+                "isSwarm": bool(sw.get("isSwarm")),
+                "totalCount": sw.get("totalCount", 0),
+                "runningCount": sw.get("runningCount", 0),
+                "waitingApprovalCount": int(sw.get("waitingApprovalCount") or 0),
+                "errorCount": sw.get("errorCount", 0),
+                "liveTokensPerSec": sw.get("liveTokensPerSec", 0.0),
+                "anyWaitingTtft": bool(sw.get("anyWaitingTtft")),
+                "anyGenerating": bool(sw.get("anyGenerating")),
+            },
+        }
+        if mq is not None and mq.get("isLow"):
+            compact_item["modelQuota"] = mq
+        compact_tasks.append(compact_item)
     hud_status = payload.get("hudWindow") or {"running": False, "visible": False}
     return {
         "ok": True,
@@ -366,7 +404,6 @@ def build_compact_tasks_payload(payload: dict[str, Any]) -> dict[str, Any]:
             "ownsHud": bool(hud_status.get("ownsHud")),
             "hostKind": hud_status.get("hostKind", "none"),
         },
-        "fastIoConfig": payload.get("fastIoConfig") or {},
         "fastIoStats": payload.get("fastIoStats") or {},
         "tasks": compact_tasks,
     }
@@ -391,6 +428,7 @@ def build_task_subagents_and_swarm(
         "totalChildren": 0,
         "runningCount": 0,
         "waitingCount": 0,
+        "waitingApprovalCount": 0,
         "errorCount": 0,
         "monitorActive": False,
         "liveTokensPerSec": 0.0,
@@ -400,9 +438,24 @@ def build_task_subagents_and_swarm(
     if not root_cid or not child_entries:
         return [], empty_swarm
 
-    swarm_member_names = load_swarm_member_names(engine.app_data_dir, root_cid, engine._swarm_members_cache)
+    swarm_members = load_swarm_members(engine.app_data_dir, root_cid, engine._swarm_members_cache)
     raw_children: list[
-        tuple[str, dict[str, Any], str, str, str, bool, bool, bool, bool, Optional[dict[str, Any]], Optional[dict[str, Any]]]
+        tuple[
+            str,
+            dict[str, Any],
+            str,
+            str,
+            str,
+            bool,
+            bool,
+            bool,
+            bool,
+            Optional[dict[str, Any]],
+            Optional[dict[str, Any]],
+            bool,
+            str,
+            float,
+        ]
     ] = []
     stall_log_checks: list[tuple[str, int, str, float]] = []
     monitor_active = has_swarm_worker = False
@@ -411,12 +464,52 @@ def build_task_subagents_and_swarm(
 
     with engine._lock:
         for sub_cid, summary in child_entries:
-            if bool(summary.get("killed", False)):
+            member_info = swarm_members.get(sub_cid)
+            if bool(summary.get("killed", False)) or (
+                isinstance(member_info, dict) and bool(member_info.get("killed", False))
+            ):
                 continue
             agent_kind = classify_agent_kind(sub_cid, summary)
+            if isinstance(member_info, dict):
+                m_role = str(member_info.get("role") or "").strip().lower()
+                m_name = str(member_info.get("name") or "").strip()
+                if m_role in ("monitor", "narrator") or (m_name and _OBSERVER_NAME_RE.match(m_name)):
+                    agent_kind = "swarm_monitor"
+                elif agent_kind == "subagent":
+                    agent_kind = "swarm_worker"
             s_status = short_run_status(str(summary.get("status") or "CASCADE_RUN_STATUS_IDLE"))
-            term_reason = str(summary.get("latestExecutorTerminationReason") or "").upper()
             sub_rt = engine._runtimes.get(sub_cid)
+            term_reason = str(
+                summary.get("latestExecutorTerminationReason")
+                or (sub_rt.latest_termination_reason if sub_rt is not None else "")
+                or ""
+            ).upper()
+            sum_mod = parse_iso_ts(str(summary.get("lastModifiedTime") or ""))
+            sub_stream_live = bool(sub_rt is not None and sub_rt.stream_connected and sub_rt.stream_initial_seen)
+            sub_wait_step = find_waiting_approval_step_locked(sub_rt) if sub_rt is not None else None
+            if sub_wait_step is None:
+                sum_wait_cand = extract_waiting_step_from_summary(summary)
+                if sum_wait_cand is not None and (
+                    not sub_stream_live or sum_mod > (sub_rt.last_stream_frame_at + 0.5)
+                ):
+                    sub_wait_step = sum_wait_cand
+            sub_status_wait = False
+            if sub_rt is not None and (
+                short_run_status(sub_rt.raw_status) == "WAITING_FOR_USER"
+                or short_run_status(sub_rt.raw_executor_loop_status) == "WAITING_FOR_USER"
+            ):
+                sub_status_wait = True
+            elif s_status == "WAITING_FOR_USER" and (
+                not sub_stream_live or sum_mod > (sub_rt.last_stream_frame_at + 0.5)
+            ):
+                sub_status_wait = True
+            sub_is_waiting_approval = bool(sub_wait_step is not None or sub_status_wait)
+            sub_waiting_tool = str(sub_wait_step.get("toolName") or "").strip() if isinstance(sub_wait_step, dict) else ""
+            sub_waiting_started_at = (
+                float(sub_wait_step.get("startedAt") or sub_wait_step.get("createdAt") or 0.0)
+                if isinstance(sub_wait_step, dict)
+                else 0.0
+            )
             loop_running = engine._is_subagent_live_running_locked(sub_rt, summary, s_status)
             sub_fg = (
                 find_foreground_running_step_locked(sub_rt, include_planner=False)
@@ -433,7 +526,7 @@ def build_task_subagents_and_swarm(
                 if sub_rt is not None
                 else None
             )
-            is_running = bool(loop_running or sub_bg is not None)
+            is_running = bool(loop_running or sub_bg is not None or sub_is_waiting_approval)
             is_abnormal = (
                 False
                 if is_running
@@ -470,7 +563,22 @@ def build_task_subagents_and_swarm(
                             if normalize_tool_key(fg_tool) == "run_command" or normalize_tool_key(fg_type) == "run_command" or fg_log_uri:
                                 stall_log_checks.append((sub_cid, sub_fg_idx, fg_log_uri, 30.0))
                 raw_children.append(
-                    (sub_cid, summary, agent_kind, s_status, term_reason, is_running, loop_running, is_abnormal, False, sub_fg, sub_bg)
+                    (
+                        sub_cid,
+                        summary,
+                        agent_kind,
+                        s_status,
+                        term_reason,
+                        is_running,
+                        loop_running,
+                        is_abnormal,
+                        False,
+                        sub_fg,
+                        sub_bg,
+                        sub_is_waiting_approval,
+                        sub_waiting_tool,
+                        sub_waiting_started_at,
+                    )
                 )
                 continue
 
@@ -491,11 +599,13 @@ def build_task_subagents_and_swarm(
                     if bg_start > 0.0 and (now_eval - bg_start) >= bg_stall_threshold:
                         stall_log_checks.append((sub_cid, int(sub_bg.get("stepIndex", -1)), str(sub_bg.get("logUri") or ""), 60.0))
 
+            in_roster = bool(isinstance(member_info, dict) and not member_info.get("killed", False))
+            # NEVER overwrite actively RUNNING trajectory state using members.json phase/wake_mode
             is_waiting_worker = (
                 not is_running
                 and not is_abnormal
                 and agent_kind == "swarm_worker"
-                and engine._is_waiting_swarm_worker_locked(sub_rt, summary, term_reason)
+                and engine._is_waiting_swarm_worker_locked(sub_rt, summary, term_reason, in_roster=in_roster)
             )
             if agent_kind == "swarm_worker" and (is_running or is_abnormal or is_waiting_worker):
                 has_swarm_worker = True
@@ -506,7 +616,22 @@ def build_task_subagents_and_swarm(
             elif is_waiting_worker:
                 waiting_workers += 1
             raw_children.append(
-                (sub_cid, summary, agent_kind, s_status, term_reason, is_running, loop_running, is_abnormal, is_waiting_worker, sub_fg, sub_bg)
+                (
+                    sub_cid,
+                    summary,
+                    agent_kind,
+                    s_status,
+                    term_reason,
+                    is_running,
+                    loop_running,
+                    is_abnormal,
+                    is_waiting_worker,
+                    sub_fg,
+                    sub_bg,
+                    sub_is_waiting_approval,
+                    sub_waiting_tool,
+                    sub_waiting_started_at,
+                )
             )
 
     log_fresh_map: dict[tuple[str, int], bool] = {}
@@ -520,7 +645,7 @@ def build_task_subagents_and_swarm(
         root_is_running or running_children > 0 or error_children > 0 or (root_last_mod > 0 and (now_eval - root_last_mod) < 3600.0)
     )
     if ensure_streams or running_children > 0:
-        for sub_cid, _s, _ak, _st, _tr, is_running, _lr, _abn, _wait, _fg, _bg in raw_children:
+        for sub_cid, _s, _ak, _st, _tr, is_running, _lr, _abn, _wait, _fg, _bg, _wa, _wt, _ws in raw_children:
             if is_running:
                 engine._ensure_stream(sub_cid, wait_sec=0.06)
 
@@ -531,7 +656,22 @@ def build_task_subagents_and_swarm(
     root_rt = engine._get_or_create_runtime(root_cid)
 
     with engine._lock:
-        for sub_cid, summary, agent_kind, s_status, term_reason, is_running, loop_running, is_abnormal, is_waiting, sub_fg, sub_bg in raw_children:
+        for (
+            sub_cid,
+            summary,
+            agent_kind,
+            s_status,
+            term_reason,
+            is_running,
+            loop_running,
+            is_abnormal,
+            is_waiting,
+            sub_fg,
+            sub_bg,
+            sub_is_waiting_approval,
+            sub_waiting_tool,
+            sub_waiting_started_at,
+        ) in raw_children:
             if not is_running and not is_abnormal and not (include_waiting and is_waiting):
                 continue
 
@@ -539,7 +679,8 @@ def build_task_subagents_and_swarm(
             spec = meta.get("subagentSpec") if isinstance(meta.get("subagentSpec"), dict) else {}
             script = meta.get("agentScript") if isinstance(meta.get("agentScript"), dict) else {}
             ann = summary.get("annotations") if isinstance(summary.get("annotations"), dict) else {}
-            roster_name = swarm_member_names.get(sub_cid, "")
+            m_info = swarm_members.get(sub_cid)
+            roster_name = str(m_info.get("name") or "") if isinstance(m_info, dict) else ""
             name = (
                 roster_name
                 if (roster_name and agent_kind in ("swarm_worker", "swarm_monitor"))
@@ -586,15 +727,26 @@ def build_task_subagents_and_swarm(
                             stall_tool_label = f"{sub_bg.get('toolName') or 'run_command'} (后台)"
                             stall_elapsed = max(0.0, round(now_eval - bg_start, 1))
 
-            eff_abnormal = bool(is_abnormal or sub_is_stalled)
-            err_clean = (
-                (f"{stall_tool_label} 超时挂起" if stall_tool_label else "执行超时挂起")
-                if sub_is_stalled
-                else (term_reason.replace("EXECUTOR_TERMINATION_REASON_", "") if is_abnormal else "")
+            sub_is_quota = bool(
+                is_quota_exhausted_text(term_reason)
+                or (isinstance(sub_rt.native_retry, dict) and sub_rt.native_retry.get("isQuotaExhausted"))
             )
+            eff_abnormal = bool(is_abnormal or sub_is_stalled)
+            if sub_is_stalled:
+                err_clean = f"{stall_tool_label} 超时挂起" if stall_tool_label else "执行超时挂起"
+            elif is_abnormal and sub_is_quota:
+                err_clean = "配额耗尽"
+            elif is_abnormal:
+                err_clean = term_reason.replace("EXECUTOR_TERMINATION_REASON_", "")
+            else:
+                err_clean = ""
             sub_ts = compute_token_speed_locked(sub_rt, now_eval)
+            eff_waiting_approval = bool(sub_is_waiting_approval and not eff_abnormal)
             step_started_at = 0.0
-            if is_running:
+            if eff_waiting_approval:
+                current_tool = f"待审批: {sub_waiting_tool}" if sub_waiting_tool else "等待审批"
+                step_started_at = sub_waiting_started_at
+            elif is_running:
                 if loop_running and sub_ts.get("active") and sub_ts.get("phase") == "waiting_ttft":
                     current_tool = str(sub_ts.get("phaseLabel") or "等待首字")
                     wait_el = float(sub_ts.get("elapsedGenSec") or 0.0)
@@ -667,7 +819,10 @@ def build_task_subagents_and_swarm(
                 "modelLabel": sub_rt.model_label,
                 "state": state_str,
                 "running": bool(is_running and not eff_abnormal),
+                "isWaitingApproval": eff_waiting_approval,
+                "waitingApprovalTool": sub_waiting_tool if eff_waiting_approval else "",
                 "hasError": eff_abnormal,
+                "isQuotaExhausted": bool(sub_is_quota and eff_abnormal),
                 "isStalled": sub_is_stalled,
                 "runningStepIndex": fg_stall_step_idx,
                 "currentTool": current_tool,
@@ -684,8 +839,18 @@ def build_task_subagents_and_swarm(
                 sub_item["bgScript"] = sub_bg_out
             active_list.append(sub_item)
 
-    state_rank = {"error": 0, "running": 1, "waiting": 2}
-    active_list.sort(key=lambda x: (state_rank.get(x["state"], 3), -x["stepCount"], x["name"]))
+    def _sub_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+        if item["state"] == "error":
+            rank = 0
+        elif item.get("isWaitingApproval"):
+            rank = 1
+        elif item["state"] == "running":
+            rank = 2
+        else:
+            rank = 3
+        return (rank, -item["stepCount"], item["name"])
+
+    active_list.sort(key=_sub_sort_key)
     is_swarm = bool(
         monitor_active
         or has_swarm_worker
@@ -697,6 +862,7 @@ def build_task_subagents_and_swarm(
         "totalChildren": len(active_list),
         "runningCount": sum(1 for item in active_list if item["state"] == "running"),
         "waitingCount": sum(1 for item in active_list if item["state"] == "waiting"),
+        "waitingApprovalCount": sum(1 for item in active_list if item.get("isWaitingApproval")),
         "errorCount": sum(1 for item in active_list if item["state"] == "error"),
         "monitorActive": monitor_active,
         "liveTokensPerSec": round(swarm_live_tps, 1),
@@ -842,12 +1008,57 @@ def build_local_tasks_payload(
                 last_turn_cache_exempt=rt.last_turn_cache_exempt,
             )
             hb = engine._compute_heartbeat_locked(rt, now, stall_sec, log_fresh_map=hb_log_fresh)
+            if (
+                not hb.get("isWaitingApproval")
+                and not hb.get("retryAlert")
+                and not hb.get("nativeRetry")
+                and not hb.get("isStalled")
+            ):
+                root_sum_wait = extract_waiting_step_from_summary(s)
+                if root_sum_wait is not None and (
+                    not (rt.stream_connected and rt.stream_initial_seen) or root_mod > (rt.last_stream_frame_at + 0.5)
+                ):
+                    w_tool = str(root_sum_wait.get("toolName") or "").strip()
+                    hb["isWaitingApproval"] = True
+                    hb["state"] = "waiting_approval"
+                    hb["stateLabel"] = f"待审批: {w_tool}" if w_tool else "等待审批"
+                    if w_tool:
+                        hb["toolName"] = w_tool
+                    hb["isRunning"] = True
+
+            waiting_sub_approvals = [sub_i for sub_i in subs if sub_i.get("isWaitingApproval")]
+            waiting_sub_cnt = len(waiting_sub_approvals)
+            if waiting_sub_cnt > 0:
+                hb["subagentWaitingApprovalCount"] = waiting_sub_cnt
+                was_root_waiting = bool(hb.get("isWaitingApproval"))
+                hb["isWaitingApproval"] = True
+                if (
+                    not was_root_waiting
+                    and not hb.get("retryAlert")
+                    and not hb.get("nativeRetry")
+                    and not hb.get("isStalled")
+                    and hb.get("state") != "quota_exhausted"
+                ):
+                    first_w = waiting_sub_approvals[0]
+                    w_name = str(first_w.get("name") or "子代理").strip()
+                    w_tool = str(first_w.get("waitingApprovalTool") or "").strip()
+                    hb["state"] = "waiting_approval"
+                    if waiting_sub_cnt == 1:
+                        hb["stateLabel"] = (
+                            f"子代理待审批: {w_name} ({w_tool})" if w_tool else f"子代理待审批: {w_name}"
+                        )
+                    else:
+                        hb["stateLabel"] = f"{waiting_sub_cnt} 个子代理待审批 ({w_name} 等)"
+                    if w_tool and not hb.get("toolName"):
+                        hb["toolName"] = w_tool
+                    hb["waitingApprovalSubagent"] = w_name
 
             running_sub_cnt = int(swarm_sum.get("runningCount") or 0)
             error_sub_cnt = int(swarm_sum.get("errorCount") or 0)
             bg_script = hb.get("bgScript") if isinstance(hb.get("bgScript"), dict) else None
             if (
                 not hb["isRunning"]
+                and not hb.get("isWaitingApproval")
                 and running_sub_cnt > 0
                 and not hb.get("retryAlert")
                 and not hb.get("nativeRetry")
@@ -861,6 +1072,7 @@ def build_local_tasks_payload(
                 )
             elif (
                 not hb["isRunning"]
+                and not hb.get("isWaitingApproval")
                 and bg_script is not None
                 and not hb.get("retryAlert")
                 and not hb.get("nativeRetry")
@@ -876,7 +1088,14 @@ def build_local_tasks_payload(
             root_live_now = engine._is_root_live_active_locked(rt, s, root_short_stat)
             effective_status = (
                 "RUNNING"
-                if (hb["isRunning"] or running_sub_cnt > 0 or bg_script is not None or root_live_now)
+                if (
+                    hb["isRunning"]
+                    or bool(hb.get("isWaitingApproval"))
+                    or running_sub_cnt > 0
+                    or waiting_sub_cnt > 0
+                    or bg_script is not None
+                    or root_live_now
+                )
                 else (
                     "IDLE"
                     if (rt.stream_connected and rt.stream_initial_seen and root_short_stat in ACTIVE_ROOT_STATUSES)
@@ -888,7 +1107,7 @@ def build_local_tasks_payload(
             ra_obj = hb.get("retryAlert")
             has_hb_alert = (
                 bool(isinstance(ra_obj, dict) and not ra_obj.get("isServerRestart"))
-                or hb.get("state") in ("interrupted", "retrying", "error")
+                or hb.get("state") in ("interrupted", "retrying", "error", "quota_exhausted")
                 or bool(hb.get("isStalled"))
             )
             is_recent = (
@@ -942,6 +1161,10 @@ def build_local_tasks_payload(
                 if isinstance(c, dict)
             ]
 
+            model_quota = engine._resolve_model_quota_locked(
+                rt.model_id, rt.model_name, rt.model_label, rt.routed_model_label
+            )
+
             tasks_out.append(
                 {
                     "taskKey": f"{engine.ls_instance_id}:{cid}",
@@ -959,6 +1182,7 @@ def build_local_tasks_payload(
                     "lastModifiedAt": round(rt.last_modified_at or sort_ts, 3),
                     "modelLabel": rt.model_label,
                     "routedModelLabel": rt.routed_model_label,
+                    "modelQuota": model_quota,
                     "status": effective_status,
                     "rootStatus": root_short_stat,
                     "streamConnected": rt.stream_connected,
@@ -1012,7 +1236,6 @@ def build_local_tasks_payload(
                                 if isinstance(v, dict)
                             },
                         },
-                        "fastIo": sanitize_fast_io_config(),
                     }
                     cfg_snap = unhidden_snap
         if unhidden_snap is not None:
@@ -1022,7 +1245,6 @@ def build_local_tasks_payload(
 
     summary_block = finalize_tasks_and_summary(tasks_out)
     summary_block["hiddenCount"] = hidden_active_count
-    fast_io_cfg = sanitize_fast_io_config()
     fast_io_stats = engine.get_fast_io_stats()
     schema_health = engine._schema_canary.snapshot(jetbox_active=engine._jetbox_connected)
     recent_expiries = [
@@ -1053,6 +1275,11 @@ def build_local_tasks_payload(
                 t["branchName"],
                 t["modelLabel"],
                 t["routedModelLabel"],
+                (
+                    (bool(t["modelQuota"].get("isLow")), int(t["modelQuota"].get("remainingPct") or 0))
+                    if isinstance(t.get("modelQuota"), dict)
+                    else None
+                ),
                 t["isPinned"],
                 t["context"]["used"],
                 t["context"]["max"],
@@ -1084,11 +1311,13 @@ def build_local_tasks_payload(
                 t["swarmSummary"]["totalCount"],
                 t["swarmSummary"]["runningCount"],
                 t["swarmSummary"]["waitingCount"],
+                int(t["swarmSummary"].get("waitingApprovalCount") or 0),
                 t["swarmSummary"]["errorCount"],
                 tuple(
                     (
                         sub_i.get("conversationId"),
                         sub_i.get("state"),
+                        bool(sub_i.get("isWaitingApproval")),
                         bool(sub_i.get("isStalled")),
                         sub_i.get("currentTool"),
                         bool((sub_i.get("tokenSpeed") or {}).get("active")),
@@ -1137,7 +1366,6 @@ def build_local_tasks_payload(
         "schemaHealth": schema_health,
         "summary": summary_block,
         "config": cfg_snap,
-        "fastIoConfig": fast_io_cfg,
         "fastIoStats": fast_io_stats,
         "tasks": tasks_out,
     }

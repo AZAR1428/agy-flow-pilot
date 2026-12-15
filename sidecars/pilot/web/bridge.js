@@ -1,4 +1,4 @@
-/* Flow Pilot v4.0.0 — Zero-Size Sleep, /api/cmd Focus Bridge & Native HUD Host Bridge */
+/* Flow Pilot v4.1.0 — Zero-Size Sleep, /api/cmd Focus Bridge & Native HUD Host Bridge */
 
 import {
   HUD_CUSTOM_MAX_H,
@@ -100,7 +100,7 @@ export async function focusTarget(conversationId, targetType = "conversation", o
       body: JSON.stringify(body),
     });
     if (res && typeof res.deliveredListeners === "number" && res.deliveredListeners === 0 && typeof showToast === "function") {
-      showToast("已唤起主窗口，请打开一次侧边栏以启用直达");
+      showToast("已唤起主窗口，请在主窗口 Plugins 或右侧面板打开一次 Flow Pilot 以启用直达");
     }
     return true;
   } catch (_) {
@@ -116,7 +116,7 @@ export async function focusTarget(conversationId, targetType = "conversation", o
  * Stays alive even when the webview is 0x0 prewarmed so Desktop HUD clicks
  * can focus conversations or swarm boards immediately without polling.
  */
-export function createEmbeddedCommandBridge({ onConversationChange }) {
+export function createEmbeddedCommandBridge() {
   let cmdSource = null;
   let reconnectTimer = null;
   let backoffMs = SSE_BACKOFF_MIN_MS;
@@ -197,20 +197,6 @@ export function createEmbeddedCommandBridge({ onConversationChange }) {
       try { cmdSource.close(); } catch (_) {}
       cmdSource = null;
     }
-  }
-
-  // Listen only for host conversation-change notifications (keyboard forwarder removed in v4.0.0)
-  if (typeof window !== "undefined") {
-    window.addEventListener("message", (event) => {
-      const data = event && event.data;
-      if (!data || typeof data !== "object") return;
-      if (data.type === "conversation-change") {
-        const nextCid = (data.payload && data.payload.conversationId) ?? data.conversationId ?? "";
-        if (typeof nextCid === "string" && typeof onConversationChange === "function") {
-          onConversationChange(nextCid.trim());
-        }
-      }
-    });
   }
 
   connect();

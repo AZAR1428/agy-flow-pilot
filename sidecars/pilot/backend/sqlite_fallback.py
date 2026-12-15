@@ -14,6 +14,7 @@ from .proto_utils import (
     _DURATION_SEC_RE,
     _UUID_LIKE_RE,
     extract_proto_strings,
+    is_quota_exhausted_text,
     parse_step_metadata_blob,
 )
 from .tunables import (
@@ -30,7 +31,11 @@ _ERR_MESSAGE_KEYWORDS: tuple[str, ...] = (
     "stream was interrupted",
     "deadline exceeded",
     "api error",
+    "resource_exhausted",
+    "429",
     "quota",
+    "rate limit",
+    "exhausted your capacity",
     "request failed",
     "eof",
     "terminated",
@@ -88,6 +93,9 @@ def diagnose_sqlite_anomaly_db(
                 is_interrupted = (not is_server_restart) and any(
                     dk in low_msg for dk in GENUINE_STREAM_DROP_KEYWORDS
                 )
+                is_quota = (not is_server_restart) and (
+                    is_quota_exhausted_text(best_msg) or any(is_quota_exhausted_text(s) for s in err_texts)
+                )
                 latest_err = {
                     "stepIndex": int(e_idx),
                     "status": int(e_status),
@@ -95,6 +103,7 @@ def diagnose_sqlite_anomaly_db(
                     "isTimeout": "idle timeout" in low_msg or "deadline exceeded" in low_msg,
                     "isServerRestart": is_server_restart,
                     "isInterrupted": is_interrupted,
+                    "isQuotaExhausted": is_quota,
                     "attempt": int(attempt_m.group(1)) if attempt_m else 0,
                     "consecutiveErrors": int(consecutive_errors),
                     "originTurnIdx": int(err_floor_idx),

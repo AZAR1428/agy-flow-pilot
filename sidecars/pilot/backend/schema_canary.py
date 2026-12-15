@@ -57,6 +57,35 @@ SUMMARY_CORE_FIELDS = (
     "summary",
     "trajectoryMetadata",
     "annotations",
+    "waitingSteps",
+)
+
+KNOWN_AGENT_UPDATE_FIELDS = frozenset(
+    {
+        "conversationId",
+        "status",
+        "executorLoopStatus",
+        "executableStatus",
+        "executionStatus",
+        "executorMetadata",
+        "fullyIdle",
+        "contextWindowUsage",
+        "compactionInfo",
+        "backgroundTasksUpdate",
+        "mainTrajectoryUpdate",
+        "waitingSteps",
+    }
+)
+
+KNOWN_MAIN_TRAJECTORY_UPDATE_FIELDS = frozenset(
+    {
+        "stepsUpdate",
+        "generatorMetadatasUpdate",
+        "generatorMetadataUpdate",
+        "generatorMetadata",
+        "accumulatedSectionsUpdate",
+        "turnsUpdate",
+    }
 )
 
 
@@ -87,7 +116,7 @@ class SchemaCanary:
         if not isinstance(upd, dict):
             self._record("agent_update_non_dict")
             return
-        for field in ("status", "executorLoopStatus"):
+        for field in ("status", "executorLoopStatus", "executableStatus"):
             raw = upd.get(field)
             if isinstance(raw, str) and raw.strip():
                 short = short_run_status(raw)
@@ -100,6 +129,9 @@ class SchemaCanary:
             if not isinstance(mtu, dict):
                 self._record("unexpected_mainTrajectoryUpdate_type")
                 return
+            for opt_dict_field in ("accumulatedSectionsUpdate", "turnsUpdate"):
+                if opt_dict_field in mtu and mtu[opt_dict_field] is not None and not isinstance(mtu[opt_dict_field], dict):
+                    self._record(f"unexpected_{opt_dict_field}_type")
             su = mtu.get("stepsUpdate")
             if isinstance(su, dict) and isinstance(steps := su.get("steps"), list):
                 # Inspect only the tail window so large snapshots stay O(1)
@@ -128,19 +160,7 @@ class SchemaCanary:
         if not isinstance(frame, dict):
             self._record("jetbox_frame_non_dict")
             return
-        if frame and not any(
-            k in frame
-            for k in (
-                "updates",
-                "deletes",
-                "trajectorySummaries",
-                "updatedSummaries",
-                "deletedConversationIds",
-                "heartbeat",
-                "ping",
-                "error",
-            )
-        ):
+        if frame and not any(k in frame for k in ("updates", "deletes", "error")):
             self._record("jetbox_unexpected_frame_keys")
 
     def snapshot(self, jetbox_active: bool = False) -> dict[str, Any]:

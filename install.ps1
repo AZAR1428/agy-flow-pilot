@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $srcDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $destDir = Join-Path $env:USERPROFILE '.gemini\config\plugins\agy-flow-pilot'
 
@@ -14,6 +14,7 @@ function Find-RealPython {
     foreach ($glob in @(
         "$env:APPDATA\uv\python\cpython-3*\python.exe",
         "$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe",
+        "$env:LOCALAPPDATA\Antigravity\python\*\python.exe",
         "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe",
         "$env:USERPROFILE\scoop\apps\python*\current\python.exe",
         "$env:USERPROFILE\miniconda3\python.exe",
@@ -33,7 +34,7 @@ function Find-RealPython {
             if ($ok -and $ok.Trim() -eq '1') { return $c }
         } catch {}
     }
-    throw "未检测到可用的 Python 3.10+ 解释器（已自动跳过 WindowsApps 空占位），请先安装 Python 3.10+ 或 uv Python。"
+    throw "No usable Python 3.10+ interpreter found (WindowsApps shims skipped). Please install Python 3.10+ or uv Python."
 }
 
 function Stop-FlowPilotRuntime {
@@ -49,13 +50,31 @@ function Stop-FlowPilotRuntime {
     }
     $nodesDirs = New-Object System.Collections.Generic.List[string]
     $nodesDirs.Add((Join-Path $env:USERPROFILE '.gemini\antigravity\plugin_data\agy-flow-pilot\nodes'))
+    if ($env:PLUGIN_DATA) {
+        $nodesDirs.Add((Join-Path $env:PLUGIN_DATA 'nodes'))
+    }
     foreach ($envDataDir in @(
         $env:ANTIGRAVITY_APP_DATA_DIR,
-        $env:ANTIGRAVITY_SIDECAR_APP_DATA_DIR,
-        $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR
+        $env:ANTIGRAVITY_SIDECAR_APP_DATA_DIR
     )) {
         if ($envDataDir) {
             $nodesDirs.Add((Join-Path $envDataDir 'plugin_data\agy-flow-pilot\nodes'))
+        }
+    }
+    if ($env:ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+        $curDir = $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR
+        for ($i = 0; $i -lt 8 -and $curDir; $i++) {
+            $leaf = Split-Path -Leaf $curDir
+            $parentDir = Split-Path -Parent $curDir
+            if ($leaf -ieq 'sidecar_data' -and $parentDir) {
+                if ((Test-Path -LiteralPath (Join-Path $parentDir 'brain') -PathType Container) -or
+                    (Test-Path -LiteralPath (Join-Path $parentDir 'conversations') -PathType Container)) {
+                    $nodesDirs.Add((Join-Path $parentDir 'plugin_data\agy-flow-pilot\nodes'))
+                }
+                break
+            }
+            if (-not $parentDir -or $parentDir -eq $curDir) { break }
+            $curDir = $parentDir
         }
     }
     foreach ($nodesDir in ($nodesDirs | Select-Object -Unique)) {
@@ -106,9 +125,9 @@ function Copy-AllowlistedTree {
     )
     $srcSub = Join-Path $SourceRoot $RelativeDir
     if (-not (Test-Path -LiteralPath $srcSub)) {
-        throw "缺少必需的运行时目录: $RelativeDir"
+        throw "Missing required runtime directory: $RelativeDir"
     }
-    $excludedDirNames = @('__pycache__', '.git', 'bin', 'obj', 'edge_hud_udf', 'nodes', 'hook_state')
+    $excludedDirNames = @('__pycache__', '.git', 'bin', 'obj', 'nodes')
     $excludedFilePatterns = @('*.pyc', '*.pyo', '*.pyd', '*.tmp', '*.bak', '*.log', '*.pdb', 'Thumbs.db', '.DS_Store')
     $skipSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($sf in $SkipRelativeFiles) {
@@ -163,6 +182,7 @@ if ($isSeparateInstall) {
     $allowFiles = @(
         'VERSION',
         'plugin.json',
+        'README.md',
         'LICENSE',
         'THIRD_PARTY_NOTICES.md',
         'scripts\fast_io_mcp.py'
@@ -170,7 +190,7 @@ if ($isSeparateInstall) {
     foreach ($relFile in $allowFiles) {
         $srcFile = Join-Path $srcDir $relFile
         if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {
-            throw "缺少必需的运行时文件: $relFile"
+            throw "Missing required runtime file: $relFile"
         }
         [void]$expectedRelFiles.Add(($relFile -replace '/', '\'))
         $dstFile = Join-Path $destDir $relFile
@@ -183,21 +203,18 @@ if ($isSeparateInstall) {
     [void]$expectedRelFiles.Add('mcp_config.json')
     [void]$expectedRelFiles.Add('sidecars\pilot\sidecar.json')
 
-    $allowDirs = @('assets', 'rules', 'skills', 'sidecars')
+    $allowDirs = @('assets', 'docs', 'rules', 'skills', 'sidecars')
     foreach ($relDir in $allowDirs) {
         Copy-AllowlistedTree -SourceRoot $srcDir -DestRoot $destDir -RelativeDir $relDir `
             -ExpectedFiles $expectedRelFiles -SkipRelativeFiles @('sidecars\pilot\sidecar.json')
     }
 }
 
-$globalHooksPath = Join-Path $env:USERPROFILE '.gemini\config\hooks.json'
-
 @'
 import json, os, pathlib, sys
 src = pathlib.Path(sys.argv[1])
 dest = pathlib.Path(sys.argv[2])
 py = os.path.realpath(sys.argv[3])
-global_hooks_p = pathlib.Path(sys.argv[4])
 
 
 def write_json_atomic(target: pathlib.Path, obj: dict) -> None:
@@ -207,38 +224,10 @@ def write_json_atomic(target: pathlib.Path, obj: dict) -> None:
     os.replace(str(tmp), str(target))
 
 
-for stale in (
-    dest / 'hooks.json',
-    dest / 'scripts' / 'hook_entry.py',
-    dest / 'scripts' / 'fast_pretool_gate.py',
-):
-    if stale.exists() or stale.is_symlink():
-        try:
-            stale.unlink()
-        except OSError:
-            pass
-
-if global_hooks_p.is_file():
-    try:
-        raw_gh = global_hooks_p.read_text('utf-8-sig').strip()
-        loaded_gh = json.loads(raw_gh) if raw_gh else {}
-    except Exception:
-        loaded_gh = None
-    if isinstance(loaded_gh, dict) and 'flow-pilot-swarm-wait-guard' in loaded_gh:
-        loaded_gh.pop('flow-pilot-swarm-wait-guard', None)
-        if loaded_gh:
-            write_json_atomic(global_hooks_p, loaded_gh)
-        else:
-            try:
-                global_hooks_p.unlink()
-            except FileNotFoundError:
-                pass
-
 mcp_src = src / 'mcp_config.json'
 mcp_dst = dest / 'mcp_config.json'
-mcp_read = mcp_dst if mcp_dst.is_file() else mcp_src
 try:
-    m = json.loads(mcp_read.read_text('utf-8-sig')) if mcp_read.is_file() else {}
+    m = json.loads(mcp_src.read_text('utf-8-sig')) if mcp_src.is_file() else {}
 except Exception:
     m = {}
 if not isinstance(m, dict):
@@ -246,7 +235,6 @@ if not isinstance(m, dict):
 servers = m.get('mcpServers')
 if not isinstance(servers, dict):
     servers = {}
-servers.pop('agy-flow-pilot-fast-io', None)
 servers['fast_io'] = {
     'command': py,
     'args': ['-S', '-B', '-u', '${PLUGIN_ROOT}/scripts/fast_io_mcp.py'],
@@ -272,8 +260,8 @@ for chk_p, chk_cmd in (
 ):
     if not chk_cmd or os.path.basename(chk_cmd).lower() in ('python', 'python3') or not os.path.isfile(chk_cmd):
         raise SystemExit(f"Invalid bound Python in {chk_p}: {chk_cmd!r}")
-'@ | & $pyExe -S -B - $srcDir $destDir $pyExe $globalHooksPath
-if ($LASTEXITCODE -ne 0) { throw "Flow Pilot 配置写入失败 (exit $LASTEXITCODE)" }
+'@ | & $pyExe -S -B - $srcDir $destDir $pyExe
+if ($LASTEXITCODE -ne 0) { throw "Failed to write Flow Pilot config (exit $LASTEXITCODE)" }
 
 if ($isSeparateInstall -and $expectedRelFiles.Count -gt 0) {
     # Prune stale files left behind by older plugin versions outside the allowlisted runtime manifest
@@ -295,5 +283,5 @@ try {
     if ($mObj -and $mObj.version) { $installedVer = [string]$mObj.version }
 } catch {}
 
-Write-Host "[Flow Pilot v$installedVer] 安装完成: $destDir" -ForegroundColor Green
-Write-Host "[Flow Pilot v$installedVer] 已绑定 Python: $pyExe" -ForegroundColor Cyan
+Write-Host "[Flow Pilot v$installedVer] Installed: $destDir" -ForegroundColor Green
+Write-Host "[Flow Pilot v$installedVer] Bound Python: $pyExe" -ForegroundColor Cyan

@@ -1,4 +1,4 @@
-/* Flow Pilot v4.0.0 — Pure Formatters, Constants & Telemetry Normalization */
+/* Flow Pilot v4.1.0 — Pure Formatters, Constants & Telemetry Normalization */
 
 export const HUD_DEFAULT_WIDTH = 388;
 export const HUD_MIN_WIDTH = 320;
@@ -84,6 +84,23 @@ export const fmtTtft = (ms) => {
   const v = num(ms, 0);
   return v <= 0 ? "--" : (v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${Math.round(v)}ms`);
 };
+
+export function fmtResetShort(isoStr) {
+  const raw = String(isoStr || "").trim();
+  if (!raw) return "";
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.round((ms - Date.now()) / 1000);
+  if (diffSec > 0 && diffSec < 86400) {
+    const h = Math.floor(diffSec / 3600);
+    const m = Math.max(1, Math.ceil((diffSec % 3600) / 60));
+    return h > 0 ? `${h}h${m}m后` : `${m}m后`;
+  }
+  const dt = new Date(ms);
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
 
 export const shortCid = (cid) => (cid && cid.length > 8 ? cid.slice(0, 8) : cid || "");
 
@@ -271,6 +288,7 @@ function normNativeRetry(raw) {
     maxAttempts,
     retryAt,
     remainingSec,
+    isQuotaExhausted: Boolean(raw.isQuotaExhausted),
   };
 }
 
@@ -294,12 +312,12 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
   const ctx = d.context || d.contextWindowUsage || {};
   const grp = ctx.groups || {};
   const used = num(ctx.used, 0);
-  const max = num(ctx.max, 512000) || 512000;
+  const max = num(ctx.max, 0);
   const ctxHasData = ctx.hasData !== undefined
     ? Boolean(ctx.hasData)
     : (used > 0 || num(grp.systemPrompt, 0) + num(grp.extensions, 0) + num(grp.tools, 0) + num(grp.chatMessages, 0) > 0);
   const rawPct = ctx.percent !== undefined ? num(ctx.percent, 0) : (max > 0 ? (used / max) * 100 : 0);
-  const pct = (used > max && max > 0) ? Math.max(rawPct, (used / max) * 100) : Math.max(0, rawPct);
+  const pct = max > 0 ? ((used > max) ? Math.max(rawPct, (used / max) * 100) : Math.max(0, rawPct)) : 0;
 
   const hb = d.heartbeat || {};
   const ra = hb.retryAlert;
@@ -314,6 +332,7 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
         isTimeout: Boolean(raObj && raObj.isTimeout),
         isInterrupted: Boolean(raObj && raObj.isInterrupted),
         isServerRestart: Boolean(raObj && raObj.isServerRestart),
+        isQuotaExhausted: Boolean(raObj && raObj.isQuotaExhausted),
         ageSec: optNum(raObj && raObj.ageSec),
         message: alertMsg,
       }
@@ -326,15 +345,17 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
       s.agentKind !== "swarm_monitor" ||
       s.hasError ||
       s.running ||
+      s.isWaitingApproval ||
       String(s.state || "").toLowerCase() === "running" ||
       s.isStalled
     ))
     .map((s) => {
       const sState = String(s.state || (s.running ? "running" : "waiting")).toLowerCase();
       const sErr = Boolean(s.hasError || sState === "error");
-      const sRunning = s.running !== false && sState === "running" && !sErr;
+      const sWaitApproval = Boolean(s.isWaitingApproval && !sErr);
+      const sRunning = (s.running !== false && sState === "running" && !sErr) || sWaitApproval;
       const subUsed = num(s.context && s.context.used, 0);
-      const subMax = num(s.context && s.context.max, 512000) || 512000;
+      const subMax = num(s.context && s.context.max, 0);
       const subHasData = (s.context && s.context.hasData !== undefined) ? Boolean(s.context.hasData) : (subUsed > 0);
       const subRawPct = s.context && s.context.percent !== undefined
         ? num(s.context.percent, 0)
@@ -360,10 +381,13 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
         modelLabel: String(s.modelLabel || "Auto"),
         state: sErr ? "error" : (sRunning ? "running" : "waiting"),
         running: sRunning,
+        isWaitingApproval: sWaitApproval,
+        waitingApprovalTool: String(s.waitingApprovalTool || "").trim(),
         hasError: sErr,
+        isQuotaExhausted: Boolean(s.isQuotaExhausted),
         isStalled: Boolean(s.isStalled),
         runningStepIndex: typeof s.runningStepIndex === "number" ? Math.round(s.runningStepIndex) : -1,
-        currentTool: String(s.currentTool || (sRunning ? "执行中" : "")).replace(/^CORTEX_STEP_TYPE_/i, ""),
+        currentTool: String(s.currentTool || (sWaitApproval ? "等待审批" : (sRunning ? "执行中" : ""))).replace(/^CORTEX_STEP_TYPE_/i, ""),
         stepCount: Math.round(num(s.stepCount, 0)),
         elapsedSec: num(s.elapsedSec, 0),
         errorReason: String(s.errorReason || ""),
@@ -372,7 +396,7 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
           used: subUsed,
           max: subMax,
           hasData: subHasData,
-          percent: (subUsed > subMax && subMax > 0) ? Math.max(subRawPct, (subUsed / subMax) * 100) : Math.max(0, subRawPct),
+          percent: subMax > 0 ? ((subUsed > subMax) ? Math.max(subRawPct, (subUsed / subMax) * 100) : Math.max(0, subRawPct)) : 0,
         },
         tokenSpeed: normSpeed(s.tokenSpeed),
         tokenUsage: normSubTokenUsage(s.tokenUsage),
@@ -383,10 +407,12 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
   let calcSubRun = 0;
   let calcSubWait = 0;
   let calcSubErr = 0;
+  let calcSubWaitApproval = 0;
   let subLiveSum = 0;
   let calcSubWaitingTtft = false;
   let calcSubAnyGenerating = false;
   for (const s of subs) {
+    if (s.isWaitingApproval) calcSubWaitApproval++;
     if (s.running) calcSubRun++;
     else if (s.hasError) calcSubErr++;
     else calcSubWait++;
@@ -401,6 +427,7 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
   const hasDetailedSubs = subs.length > 0;
   const rawSwarmRun = rawSwarm.runningCount !== undefined ? Math.max(0, Math.round(num(rawSwarm.runningCount, 0))) : 0;
   const rawSwarmErr = rawSwarm.errorCount !== undefined ? Math.max(0, Math.round(num(rawSwarm.errorCount, 0))) : 0;
+  const rawSwarmWaitApproval = rawSwarm.waitingApprovalCount !== undefined ? Math.max(0, Math.round(num(rawSwarm.waitingApprovalCount, 0))) : 0;
   const rawSwarmTot = rawSwarm.totalCount !== undefined ? Math.max(0, Math.round(num(rawSwarm.totalCount, 0))) : 0;
   const rawSwarmWait = rawSwarm.waitingCount !== undefined
     ? Math.max(0, Math.round(num(rawSwarm.waitingCount, 0)))
@@ -412,6 +439,7 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
       : Boolean(subs.some((s) => s.agentKind === "swarm_worker") || subs.length >= 3),
     runningCount: hasDetailedSubs ? calcSubRun : rawSwarmRun,
     waitingCount: hasDetailedSubs ? calcSubWait : rawSwarmWait,
+    waitingApprovalCount: hasDetailedSubs ? calcSubWaitApproval : rawSwarmWaitApproval,
     errorCount: hasDetailedSubs ? calcSubErr : rawSwarmErr,
     totalCount: hasDetailedSubs ? subs.length : rawSwarmTot,
     liveTokensPerSec: rawSwarm.liveTokensPerSec !== undefined ? num(rawSwarm.liveTokensPerSec, calcSubLiveTps) : calcSubLiveTps,
@@ -436,13 +464,15 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
 
   const tokenSpeed = normSpeed(d.tokenSpeed);
   const hbStateLower = String(hb.state || "idle").toLowerCase();
-  const isWaitingApproval = Boolean(hb.isWaitingApproval || hbStateLower === "waiting_approval");
+  const isWaitingApproval = Boolean(
+    hb.isWaitingApproval || hbStateLower === "waiting_approval" || swarmSummary.waitingApprovalCount > 0
+  );
   const isServerRestartAlert = Boolean(raObj && raObj.isServerRestart);
   const hasHbAlert = !isServerRestartAlert && (
     Boolean(alertMsg) ||
-    Boolean(retryAlert && (retryAlert.isTimeout || retryAlert.isInterrupted || retryAlert.attempt > 0 || retryAlert.consecutiveErrors > 0)) ||
-    ["interrupted", "retrying", "error"].includes(hbStateLower) ||
-    hb.stateLabel === "断流待续" || hb.stateLabel === "重试告警" || hb.stateLabel === "超时中断" || hb.stateLabel === "异常中断"
+    Boolean(retryAlert && (retryAlert.isTimeout || retryAlert.isInterrupted || retryAlert.isQuotaExhausted || retryAlert.attempt > 0 || retryAlert.consecutiveErrors > 0)) ||
+    ["interrupted", "retrying", "error", "quota_exhausted"].includes(hbStateLower) ||
+    hb.stateLabel === "断流待续" || hb.stateLabel === "重试告警" || hb.stateLabel === "超时中断" || hb.stateLabel === "异常中断" || hb.stateLabel === "配额耗尽"
   );
 
   let bucket = String(d.bucket || d.tier || "").toUpperCase();
@@ -482,6 +512,17 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
       tokens: Math.round(num(c.tokens, 0)),
     }));
 
+  const rawMq = d.modelQuota && typeof d.modelQuota === "object" ? d.modelQuota : null;
+  const mqFrac = rawMq && rawMq.remainingFraction !== undefined ? clamp(num(rawMq.remainingFraction, 1), 0, 1) : null;
+  const modelQuota = mqFrac !== null
+    ? {
+        remainingFraction: mqFrac,
+        remainingPct: Math.round(num(rawMq.remainingPct, mqFrac * 100)),
+        resetTime: String(rawMq.resetTime || "").trim(),
+        isLow: Boolean(rawMq.isLow || mqFrac <= 0.2),
+      }
+    : null;
+
   return {
     taskKey,
     lsInstanceId: lsId,
@@ -491,6 +532,7 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
     branchName: String(d.branchName || ""),
     modelLabel: String(d.modelLabel || "Auto").trim() || "Auto",
     routedModelLabel: String(d.routedModelLabel || "").trim(),
+    modelQuota,
     bucket,
     isPinned: Boolean(d.isPinned || (pinnedSet && pinnedSet.has(cid))),
     runBatchStartedAt: num(d.runBatchStartedAt, 0),
@@ -521,6 +563,8 @@ export function normalizeTask(raw, nowSec, pinnedSet) {
       stateLabel: String(hb.stateLabel || ""),
       isRunning: Boolean(hb.isRunning),
       isWaitingApproval,
+      subagentWaitingApprovalCount: Math.round(num(hb.subagentWaitingApprovalCount, 0)),
+      waitingApprovalSubagent: String(hb.waitingApprovalSubagent || "").trim(),
       isStalled: Boolean(hb.isStalled),
       hasAlert: hasHbAlert,
       retryAlert,

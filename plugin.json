@@ -1,8 +1,8 @@
 {
   "name": "agy-flow-pilot",
   "displayName": "Flow Pilot (HUD Telemetry & Fast I/O Suite)",
-  "version": "4.0.0",
-  "description": "Flow Pilot 实时遥测侧边栏、按需原生桌面悬浮窗与贴边细条，以及 ripgrep 加速的零溢盘 Fast I/O 引擎：基于 JSON Patch SSE 推送多任务/蜂群/子代理实时 tok/s 测速、静默思考与过度思考识别、审批等待提醒、上下文占比与缓存状态，提供只读监控、一键聚焦与强制停树控制，以及 3 工具（grep/glob_tree/outline，支持分页与符号下钻）<=8.8KB Eager Fast I/O MCP 与离线 CLI 技能（支持 Google Antigravity sidecar://agy-flow-pilot/pilot/ 一键唤起面板）。",
+  "version": "4.1.0",
+  "description": "Flow Pilot 实时遥测面板、按需原生桌面悬浮窗与贴边细条，以及 ripgrep 加速的零溢盘 Fast I/O 引擎：基于 JSON Patch SSE 推送多任务/蜂群/子代理实时 tok/s 测速、静默思考与过度思考识别、并行与子代理审批等待提醒、低配额提示、上下文占比与缓存状态，提供只读监控、一键聚焦与强制停树控制，以及 3 工具（grep/glob_tree/outline，支持分页与符号下钻）<=8.8KB Eager Fast I/O MCP 与离线 CLI 技能（支持 Google Antigravity sidecar://agy-flow-pilot/pilot/ 一键唤起面板）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Flow Pilot 面板查看当前任务与蜂群各节点的实时 tok/s 速率、审批等待、思考占比与缓存命中状态",

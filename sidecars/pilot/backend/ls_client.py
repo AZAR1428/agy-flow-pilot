@@ -339,9 +339,7 @@ class JetboxSummaryStream:
                     payload_buf = None
                     if not isinstance(msg, dict):
                         continue
-                    if "error" in msg and not any(
-                        k in msg for k in ("updates", "deletes", "trajectorySummaries", "updatedSummaries")
-                    ):
+                    if "error" in msg and not any(k in msg for k in ("updates", "deletes")):
                         err_obj = msg.get("error")
                         if isinstance(err_obj, dict) and str(err_obj.get("code") or "").lower() in ("unimplemented", "not_found"):
                             unimplemented = True
@@ -349,28 +347,8 @@ class JetboxSummaryStream:
 
                     got_data_frame = True
                     fail_idx = 0
-                    raw_updates = (
-                        msg.get("updates")
-                        if isinstance(msg.get("updates"), dict)
-                        else (
-                            msg.get("updatedSummaries")
-                            if isinstance(msg.get("updatedSummaries"), dict)
-                            else (
-                                msg.get("trajectorySummaries")
-                                if isinstance(msg.get("trajectorySummaries"), dict)
-                                else {}
-                            )
-                        )
-                    )
-                    raw_deletes = (
-                        msg.get("deletes")
-                        if isinstance(msg.get("deletes"), list)
-                        else (
-                            msg.get("deletedConversationIds")
-                            if isinstance(msg.get("deletedConversationIds"), list)
-                            else []
-                        )
-                    )
+                    raw_updates = msg.get("updates") if isinstance(msg.get("updates"), dict) else {}
+                    raw_deletes = msg.get("deletes") if isinstance(msg.get("deletes"), list) else []
                     deletes = [str(x).strip() for x in raw_deletes if isinstance(x, str) and x.strip()]
                     self._on_frame(raw_updates, deletes, msg)
             except Exception:

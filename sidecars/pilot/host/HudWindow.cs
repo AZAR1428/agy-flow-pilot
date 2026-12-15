@@ -16,7 +16,7 @@ namespace AgyFlowPilot
 {
     internal sealed class HudWindow : Form
     {
-        public const string HostVersion = "4.0.0";
+        public const string HostVersion = "4.1.0";
         public const string LightweightBrowserArgs =
             "--disable-features=msSmartScreenProtection,Translate,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess --renderer-process-limit=1 --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check";
 
@@ -959,16 +959,10 @@ namespace AgyFlowPilot
             switch (normalizedCmd)
             {
                 case "dragmove":
-                case "drag":
-                case "dragstart":
-                case "startdrag":
                     this.BeginInvoke(new Action(PerformNativeDrag));
                     break;
 
                 case "startresize":
-                case "start_resize":
-                case "resizestart":
-                case "nativeresize":
                     if (payload != null && _viewMode != "icon" && !_edgeHidden)
                     {
                         string normEdge;
@@ -979,8 +973,6 @@ namespace AgyFlowPilot
                     break;
 
                 case "resize":
-                case "setsize":
-                case "requestresize":
                     if (payload != null)
                     {
                         ApplyLogicalResize(
@@ -993,24 +985,7 @@ namespace AgyFlowPilot
                     }
                     break;
 
-                case "setmode":
-                case "setviewmode":
-                    if (payload != null)
-                    {
-                        string vm = GetStringField(payload, "viewMode", "mode", "value");
-                        if (!string.IsNullOrEmpty(vm))
-                        {
-                            string nextMode = NormalizeViewMode(vm);
-                            double wVal = GetDoubleField(payload, nextMode == "icon" ? IconLogicalSize : _logicalWidth, "width", "w");
-                            double hVal = GetDoubleField(payload, nextMode == "icon" ? IconLogicalSize : (nextMode == "pill" ? DefaultPillLogicalHeight : _logicalHeight), "height", "h");
-                            ApplyLogicalResize(wVal, hVal, _anchorCorner, nextMode, true, _lastIdleOpen);
-                        }
-                    }
-                    break;
-
                 case "settopmost":
-                case "alwaysontop":
-                case "topmost":
                     if (payload != null)
                         _alwaysOnTop = GetBoolField(payload, _alwaysOnTop, "alwaysOnTop", "topMost", "pinned", "enabled", "value");
                     else
@@ -1018,18 +993,7 @@ namespace AgyFlowPilot
                     ApplyTopMostNative(_alwaysOnTop);
                     break;
 
-                case "setopacity":
-                    if (payload != null)
-                    {
-                        double op = GetDoubleField(payload, 1.0, "opacity", "value");
-                        if (op < 0.2) op = 0.2;
-                        if (op > 1.0) op = 1.0;
-                        try { this.Opacity = op; } catch { }
-                    }
-                    break;
-
                 case "setedgeautohide":
-                case "edgeautohide":
                     if (payload != null)
                     {
                         bool nextEdge = GetBoolField(payload, _edgeAutoHide, "edgeAutoHide", "enabled", "value");
@@ -1037,38 +1001,7 @@ namespace AgyFlowPilot
                     }
                     break;
 
-                case "setedgedock":
-                case "edgedock":
-                    if (payload != null)
-                    {
-                        string nextDock = _edgeAutoHide ? NormalizeEdgeDock(GetStringField(payload, "edgeDock", "dock", "value")) : "none";
-                        if (!string.Equals(_edgeDock, nextDock, StringComparison.Ordinal))
-                        {
-                            _edgeDock = nextDock;
-                            if (_edgeDock == "none")
-                            {
-                                _edgeHidden = false;
-                                HideEdgeStrip();
-                                ShowHudSurfaceFromEdge();
-                            }
-                            SyncEdgePollTimer();
-                            EmitEdgeStateEvent();
-                        }
-                    }
-                    break;
-
-                case "edgeexpand":
-                case "edge_expand":
-                    SetEdgeHidden(false, true, "cmd_expand");
-                    break;
-
-                case "edgecollapse":
-                case "edge_collapse":
-                    SetEdgeHidden(true, true, "cmd_collapse");
-                    break;
-
                 case "setedgevisual":
-                case "edgevisual":
                     if (payload != null)
                     {
                         string nextVisual = GetStringField(payload, "visualState", "state", "value");
@@ -1080,7 +1013,6 @@ namespace AgyFlowPilot
                     break;
 
                 case "setedgehold":
-                case "edgehold":
                     if (payload != null)
                     {
                         bool nextAlert = GetBoolField(payload, _edgeAlertHold, "hasAlert", "alert");
@@ -1091,9 +1023,6 @@ namespace AgyFlowPilot
                     break;
 
                 case "edgeexpandready":
-                case "edge_expand_ready":
-                case "edgeready":
-                case "edge_ready":
                     if (payload != null)
                     {
                         int seq = (int)Math.Round(GetDoubleField(payload, 0, "seq"));
@@ -1107,7 +1036,6 @@ namespace AgyFlowPilot
                     break;
 
                 case "edgeexpandstarted":
-                case "edge_expand_started":
                     if (payload != null)
                     {
                         int seq = (int)Math.Round(GetDoubleField(payload, 0, "seq"));
@@ -1116,7 +1044,6 @@ namespace AgyFlowPilot
                     break;
 
                 case "edgeanimdone":
-                case "edge_anim_done":
                     if (payload != null)
                     {
                         int seq = (int)Math.Round(GetDoubleField(payload, 0, "seq"));
@@ -1126,9 +1053,6 @@ namespace AgyFlowPilot
                     break;
 
                 case "activatehost":
-                case "activate_host":
-                case "focusantigravity":
-                case "focushost":
                     {
                         bool activated = HostActivator.ActivateAntigravityWindow(_opts != null ? _opts.ParentPid : 0);
                         LogHostEvent("cmd_activate_host", "ok=" + (activated ? "true" : "false"));
@@ -1138,48 +1062,21 @@ namespace AgyFlowPilot
                     }
                     break;
 
-                case "requestbounds":
-                case "getbounds":
-                    EmitWorkAreaIfChanged(true);
-                    EmitDisplayTopologyEvent(false);
-                    break;
-
-                case "moveby":
-                    if (payload != null)
-                    {
-                        int dx = (int)Math.Round(GetDoubleField(payload, 0, "dx", "x"));
-                        int dy = (int)Math.Round(GetDoubleField(payload, 0, "dy", "y"));
-                        if (dx != 0 || dy != 0) PerformMoveBy(dx, dy);
-                    }
-                    break;
-
-                case "ping":
-                    PostJsonToWeb("{\"event\":\"pong\",\"version\":\"" + HostVersion + "\"}");
-                    break;
-
                 case "flashlocate":
-                case "flash":
                     LogHostEvent("cmd_received", "cmd=" + normalizedCmd);
                     PerformFlashLocate();
                     break;
 
                 case "resetposition":
-                case "reset_position":
                     LogHostEvent("cmd_received", "cmd=" + normalizedCmd);
                     PerformResetPosition();
                     break;
 
                 case "resetautoheight":
-                case "reset_auto_height":
                     PostJsonToWeb("{\"event\":\"resetAutoHeight\"}");
                     break;
 
                 case "close":
-                case "hide":
-                case "hidehud":
-                case "dock":
-                case "shutdown":
-                case "exit":
                     {
                         string cmdSrc = payload != null ? GetStringField(payload, "source") : null;
                         LogHostEvent("cmd_received", string.IsNullOrEmpty(cmdSrc)
@@ -1189,24 +1086,6 @@ namespace AgyFlowPilot
                     }
                     break;
             }
-        }
-
-        private void PerformMoveBy(int dx, int dy)
-        {
-            if (IsDisposed || !IsHandleCreated || _closingFlag != 0) return;
-            NativeMethods.RECT cur = GetCurrentWindowRectSafe();
-            NativeMethods.RECT work = GetSafeWindowWorkArea();
-            int nx = cur.Left + dx;
-            int ny = cur.Top + dy;
-            int nw = cur.Width;
-            int nh = cur.Height;
-            ClampRectToWorkArea(ref nx, ref ny, ref nw, ref nh, work);
-            uint dpi = NativeMethods.GetSafeDpiForWindow(this.Handle);
-            _currentDpi = dpi;
-            ApplyWindowRectImmediate(new NativeMethods.RECT { Left = nx, Top = ny, Right = nx + nw, Bottom = ny + nh }, work, dpi, !_hudSurfaceHiddenByEdge);
-            _anchorCorner = InferNearestAnchor(nx, ny, nw, nh, work, dpi);
-            RecordCurrentTopologyPosition(nx, ny, dpi, NativeMethods.GetAllMonitors(), true);
-            EmitMovedEvent(nx, ny, dpi, work, _anchorCorner);
         }
 
         internal static int MapResizeEdgeToHitTest(string edge, out string normalizedEdge)

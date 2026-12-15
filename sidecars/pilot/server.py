@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultra-lightweight HTTP Sidecar Gateway, JSON Patch SSE & Command Bus for Flow Pilot v4.0.0."""
+"""Ultra-lightweight HTTP Sidecar Gateway, JSON Patch SSE & Command Bus for Flow Pilot v4.1.0."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from backend.tunables import TUNABLES  # noqa: E402
 from backend.views import build_compact_tasks_payload  # noqa: E402
 from engine import FlowPilotEngine  # noqa: E402
 
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.1.0"
 _FALLBACK_HTML = (
     b"<!doctype html><html><head><meta charset='utf-8'><title>Flow Pilot</title></head>"
     b"<body><p>Flow Pilot UI initializing...</p></body></html>"
@@ -46,11 +46,6 @@ _STATIC_WEB_MIME: dict[str, str] = {
     ".svg": "image/svg+xml",
     ".json": "application/json; charset=utf-8",
 }
-
-# Backwards-compatible aliases
-_PeerNodeCoordinator = PeerNodeCoordinator
-_DesktopHudManager = DesktopHudManager
-_build_compact_tasks_payload = build_compact_tasks_payload
 
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -729,7 +724,11 @@ def main() -> None:
     engine.start()
     peer_coord.start()
     hud_mgr.start()
-    print(f"[agy-flow-pilot] sidecar v{runtime_version} listening on 127.0.0.1:{bound_port}", flush=True)
+    print(
+        f"[agy-flow-pilot] sidecar v{runtime_version} listening on 127.0.0.1:{bound_port} "
+        f"app_data_dir={engine.app_data_dir} plugin_data_dir={engine.plugin_data_dir}",
+        flush=True,
+    )
 
     stop_watchdog = threading.Event()
     shutdown_lock = threading.Lock()

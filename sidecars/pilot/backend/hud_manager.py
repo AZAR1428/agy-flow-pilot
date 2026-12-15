@@ -476,7 +476,6 @@ class DesktopHudManager:
             "ok": True,
             "action": action,
             "config": cfg_res["config"],
-            "fastIoConfig": cfg_res["config"].get("fastIo", {}),
             "hudWindow": self.get_status(),
         }
 

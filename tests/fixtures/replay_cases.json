@@ -1,5 +1,5 @@
 {
-  "description": "Sanitized synthetic stream and telemetry replay fixtures for Flow Pilot v4.0.0 deterministic verification.",
+  "description": "Sanitized synthetic stream and telemetry replay fixtures for Flow Pilot v4.1.0 deterministic verification.",
   "cases": {
     "cold_start_backoff": {
       "failure_attempts": 10,
@@ -298,6 +298,93 @@
           "retryAt": "2026-12-10T12:00:25Z"
         }
       }
+    },
+    "parallel_tool_waiting_approval": {
+      "conversationId": "conv-parallel-wait-01",
+      "status": "CASCADE_RUN_STATUS_RUNNING",
+      "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+      "mainTrajectoryUpdate": {
+        "stepsUpdate": {
+          "totalLength": 3,
+          "indices": [0, 1, 2],
+          "steps": [
+            {
+              "type": "CORTEX_STEP_TYPE_USER_INPUT",
+              "status": "CORTEX_STEP_STATUS_DONE",
+              "metadata": {"createdAt": "2026-12-10T13:00:00Z"}
+            },
+            {
+              "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+              "status": "CORTEX_STEP_STATUS_RUNNING",
+              "metadata": {
+                "createdAt": "2026-12-10T13:00:02Z",
+                "startedAt": "2026-12-10T13:00:02Z",
+                "toolCall": {"name": "read_file"}
+              }
+            },
+            {
+              "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+              "status": "CORTEX_STEP_STATUS_WAITING",
+              "metadata": {
+                "createdAt": "2026-12-10T13:00:03Z",
+                "startedAt": "2026-12-10T13:00:03Z",
+                "toolCall": {"name": "run_command"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "token_type_context_frame": {
+      "conversationId": "conv-token-type-01",
+      "status": "CASCADE_RUN_STATUS_IDLE",
+      "executableStatus": "RUNNING",
+      "executorMetadata": {
+        "terminationReason": "EXECUTOR_TERMINATION_REASON_RESOURCE_EXHAUSTED",
+        "cascadeConfig": {
+          "plannerConfig": {
+            "modelName": "Model Omega"
+          }
+        }
+      },
+      "contextWindowUsage": {
+        "estimatedTokensUsed": 120000,
+        "maxContextTokens": 1048576,
+        "tokenGroups": [
+          {"type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 12000},
+          {"type": "TOKEN_TYPE_PLUGINS", "numTokens": 8000},
+          {"type": "TOKEN_TYPE_SUBAGENTS", "numTokens": 6000},
+          {"type": "TOKEN_TYPE_MCP_TOOLS", "numTokens": 14000},
+          {"type": "TOKEN_TYPE_FLOWS", "numTokens": 5000},
+          {"type": "TOKEN_TYPE_CHAT_MESSAGES", "numTokens": 75000}
+        ]
+      },
+      "mainTrajectoryUpdate": {
+        "accumulatedSectionsUpdate": {},
+        "turnsUpdate": {}
+      }
+    },
+    "model_config_with_low_quota": {
+      "clientModelConfigs": [
+        {
+          "label": "Model LowQuota",
+          "modelId": "model-low-quota",
+          "modelOrAlias": {"model": "model-low-quota"},
+          "quotaInfo": {
+            "remainingFraction": 0.15,
+            "resetTime": "2026-12-10T18:00:00Z"
+          }
+        },
+        {
+          "label": "Model Healthy",
+          "modelId": "model-healthy",
+          "modelOrAlias": {"model": "model-healthy"},
+          "quotaInfo": {
+            "remainingFraction": 0.85,
+            "resetTime": "2026-12-10T18:00:00Z"
+          }
+        }
+      ]
     }
   }
 }

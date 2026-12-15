@@ -19,7 +19,8 @@
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Flow Pilot"
+        "title": "Flow Pilot",
+        "hide_floating_composer": true
       },
       {
         "path": "/",

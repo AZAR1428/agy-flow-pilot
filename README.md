@@ -20,8 +20,8 @@ Flow Pilot 只聚焦这两件事，并且保持克制——**纯本机 `127.0.0.
 ## 主要功能
 
 ### 1. 实时状态栏、最小纯图标与贴边隐藏桌面窗
-- **平时不占额外进程**：默认以 IDE 内嵌侧边栏运行；需要把状态条拉到副屏置顶盯盘时，再一键弹出原生 Windows WebView2 胶囊窗（关闭即回收宿主与 WebView2 进程树）。
-- **核心运行态一眼看清**：基于 JSON Patch 增量 SSE 实时推送每个主会话、子代理与 Swarm 节点的 `tok/s` 生成速度、首字与长时静默思考耗时、思考占比与过度思考提示、等待审批状态（琥珀色高亮）、缓存命中率和超时提醒；有活跃子代理时仅常驻展开运行中与异常节点，其余不活跃子代理折叠为单行。
+- **平时不占额外进程**：默认在主窗口 Plugins 或右侧面板内嵌运行；需要把状态条拉到副屏置顶盯盘时，再一键弹出原生 Windows WebView2 胶囊窗（关闭即回收宿主与 WebView2 进程树）。
+- **核心运行态一眼看清**：基于 JSON Patch 增量 SSE 实时推送每个主会话、子代理与 Swarm 节点的 `tok/s` 生成速度、首字与长时静默思考耗时、思考占比与过度思考提示、并行与子代理等待审批状态（琥珀色高亮并冒泡汇总至顶栏）、配额耗尽与低配额提醒（余量 `≤ 20%` 时显示克制小徽章）、缓存命中率和超时提醒；有活跃或待审批子代理时常驻展开，其余不活跃子代理折叠为单行。
 - **`36×36` 最小纯图标与贴边隐藏**：全部空闲时桌面窗自动缩成 `36×36` 蓝色波形图标（新任务、审批等待或告警自动弹回），运行中点击左上角图标也可手动收起；拖到左 / 右屏幕外边缘松手自动吸附并缩成 `6×36px` 状态色细条（支持运行、审批等待、告警、离线配色），多屏内接缝不误触，悬停滑出、拖离解除。
 - **上下文结构拆解**：复用本地流帧数据，不发额外请求即可拆分系统、规则、工具返回、对话历史各自占比，并将通用工具项转为可读中文标签；连续缓存未命中时卡片提前亮标提示。
 - **把控制权留给人**：纯只读监控加显式手动控流，卡片提供一键聚焦宿主机对话、唤醒、中断步骤与强制停止整棵级联任务树（`ForceStopCascadeTree`）操作。
@@ -54,16 +54,16 @@ cd agy-flow-pilot
 ```
 
 安装脚本会执行以下操作：
-- 按白名单把运行时必需文件拷贝到 `%USERPROFILE%\.gemini\config\plugins\agy-flow-pilot\`（开发脚本、测试代码与 `docs/` 展示图不会带入运行目录）。
-- 热更新前自动停止旧版进程，清理遗留 `__pycache__` 与历史残留文件，自动探测本机真实 Python 3.10+ 路径并写入运行配置（`mcp_config.json` 保持 `${PLUGIN_ROOT}/scripts/fast_io_mcp.py` 相对插件根路径）。
-- **绝不修改 `~/.gemini/config/config.json`**。
+- 按白名单把运行时必需文件、`README.md` 与 `docs/` 展示图拷贝到 `%USERPROFILE%\.gemini\config\plugins\agy-flow-pilot\`（供主窗口插件总览卡片展示，开发脚本与测试代码不会带入运行目录）。
+- 热更新前自动停止旧版进程，清理遗留 `__pycache__` 与历史残留文件，自动探测本机真实 Python 3.10+ 路径（含 `uv` 与客户端内置 Python）并写入运行配置（`mcp_config.json` 保持 `${PLUGIN_ROOT}/scripts/fast_io_mcp.py` 相对插件根路径）。
+- **绝不修改 `~/.gemini/config/config.json` 或 `~/.gemini/config/hooks.json`**。
 
-### 可选：为只读 Fast I/O 添加静态权限白名单
+### 可选：为只读 Fast I/O 添加静态权限放行
 
-`fast_io` 三个工具均已声明 `readOnlyHint: true`，在默认 `Auto` 模式下会自动放行无需人工确认；若你在 `Request Review` 模式下也希望免弹窗放行，可手动在 `~/.gemini/config/config.json`（或权限设置面板）的 Allow 列表里加上：
+`fast_io` 三个工具均已声明 `readOnlyHint: true`。当前客户端默认权限模式为 `Request Review`；如果你希望在 `Request Review` 下对这三个只读工具免弹窗放行，请在客户端的 **Settings → Permissions**（或输入框底部权限模式切换器）中放行以下规则，无需手改本地配置文件：
 
-```json
-"mcp(agy-flow-pilot_fast_io/*)"
+```text
+mcp(agy-flow-pilot_fast_io/*)
 ```
 
 ---
@@ -72,15 +72,15 @@ cd agy-flow-pilot
 
 ```text
 agy-flow-pilot/
-├── VERSION                    # 唯一版本号真源 (4.0.0)
-├── plugin.json                # 插件清单与元信息 (v4.0.0)
+├── VERSION                    # 唯一版本号真源 (4.1.0)
+├── plugin.json                # 插件清单与元信息 (v4.1.0)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
 ├── THIRD_PARTY_NOTICES.md     # 微软 WebView2 SDK 许可声明
 ├── assets/
 │   └── logo.svg               # 插件图标
-├── docs/                      # README 展示图（安装时不会拷贝到运行目录）
+├── docs/                      # README 与插件总览展示图（随 README.md 一并安装）
 ├── rules/
 │   └── AGENTS.md              # Fast I/O 路由、真实 Python 与进度播报规则 (~0.5 KB)
 ├── skills/
@@ -95,10 +95,10 @@ agy-flow-pilot/
 │   └── fixtures/              # 脱敏合成回放夹具
 └── sidecars/
     └── pilot/
-        ├── sidecar.json       # 侧边栏与辅助面板入口及 -S -B -u 启动参数
+        ├── sidecar.json       # 辅助面板与侧边栏入口配置（启用 hide_floating_composer）
         ├── engine.py          # 本地流订阅、连接复用、遥测汇总与控流调度
         ├── server.py          # 本地安全网关、SSE /api/events 与 /api/cmd 通道
-        ├── ui.html            # 前端壳页（侧边栏与桌面独立窗双模式）
+        ├── ui.html            # 前端壳页（主窗口面板与桌面独立窗双模式）
         ├── backend/           # 模块化后端（协议解析、JSON Patch、Schema 监测等）
         ├── web/               # 模块化前端 ES 模块与样式表
         └── host/              # 原生 WebView2 宿主多文件 C# 工程 (.csproj) 与运行组件
@@ -108,6 +108,10 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v4.1.0**：运行目录解析、双重审批与协议对齐修复，精简死管道并新增轻量低配额提示——
+  - **运行目录与审批修复**：新增 `_resolve_app_data_dir()` 从 `ANTIGRAVITY_EXECUTABLE_DATA_DIR` 向上回溯定位真实应用数据目录并在启动日志打印路径；解除主会话并行工具与审批态互斥限制，补齐子代理 / Swarm Worker `waitingSteps` 审批冒泡与护栏，不再漏报并行或子代理待批；扩充 `install.ps1` 与 `skills/fast-io/SKILL.md` 的 Python 探测链（支持 `uv` 与客户端内置 Python）。
+  - **协议对齐与低配额提醒**：修正 `members.json` 下划线字段读取与未终止待命成员显示（保留活跃运行态不被覆写），识别 `RESOURCE_EXHAUSTED` / 429 配额耗尽；修复 5 元组子代理用量解包错位与无显式索引后台任务回退；兼容 `TOKEN_TYPE_*` 分组与新版文件工具名，持久化流式实测模型上下文上限，未就绪占位改为 `--`，阻止未解析模型占位键写入校准表；零额外 RPC 复用模型配置中的 `quotaInfo.remainingFraction`，仅在剩余 `≤ 20%` 时显示克制低配额角标；辅助面板启用 `hide_floating_composer`。
+  - **Fast I/O 与精简瘦身**：`fast_io_mcp.py` 扩展探测编辑器内置 / WinGet / Scoop `rg.exe`、补齐空闲自动刷盘与双斜杠 `file://` URI 解码；净删全链路废弃 `fastIoConfig`、`install.ps1` 遗留全局 `hooks.json` 迁移逻辑、`annotations/` 目录轮询、猜测别名、失效 `conversation-change` 监听与 `HudWindow.cs` 约 30 个闲置命令别名，同步安装 `README.md` 与 `docs/` 展示图。
 - **v4.0.0**：全栈模块化重构与遥测/检索双升级——
   - **后端、协议与可测试性**：将 `sidecars/pilot` 拆分为 `backend/` 模块并引入单一版本号文件 `VERSION`；SSE `/api/events` 升级为 RFC 6902 JSON Patch 增量推送，新增轻量 `/api/cmd` 与 `/api/focus` 一键聚焦宿主会话通道，以及 `force_stop_tree` 强制停树控制；新增等待审批态识别、长时静默思考与过度思考占比统计、原生重试倒计时、Schema 漂移监测与 `tests/replay_fixture.py` 确定性回放测试。
   - **前端与原生宿主**：前端拆分为 `ui.html` + `sidecars/pilot/web/` 独立 ES 模块与样式表；原生宿主 `FlowPilotHost` 拆分为多文件 C# `.csproj` 工程，新增多屏拓扑坐标记忆、`activateHost` 焦点激活与审批等待琥珀色贴边视觉状态，移除废弃配置项。

@@ -5,7 +5,7 @@ description: Subagent and /swarm worker CLI reference for Flow Pilot Fast I/O (`
 
 # Fast I/O Local CLI (`--cli`)
 
-Subagents and `/swarm` workers do not inherit plugin MCP servers. When you need multi-query code search, large-file symbol outlines (with pagination or symbol body drilldown), or `.gitignore`-aware directory trees without triggering ~10 KB tool-output disk spill, invoke the plugin script directly in `--cli` mode using a real Python 3.10+ interpreter.
+`/swarm` workers and subagents without inherited or enabled plugin MCP tools do not have `fast_io_*` mounted. When you need multi-query code search, large-file symbol outlines (with pagination or symbol body drilldown), or `.gitignore`-aware directory trees without triggering ~10 KB tool-output disk spill, invoke the plugin script directly in `--cli` mode using a real Python 3.10+ interpreter.
 
 - Script path: `$env:USERPROFILE\.gemini\config\plugins\agy-flow-pilot\scripts\fast_io_mcp.py`
 - Output cap: always `<= 8.8 KB` UTF-8, read-only, never blocked by config flags.
@@ -16,6 +16,7 @@ Skip WindowsApps stub `python.exe`/`python3.exe` shims:
 
 ```powershell
 $py = (Get-Command py.exe -EA SilentlyContinue | ForEach-Object { & $_.Source -3 -c "import sys; print(sys.executable)" 2>$null } | Select-Object -First 1)
+if (-not $py) { $py = @(Get-ChildItem "$env:APPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\Antigravity\python\*\python.exe" -EA SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName)[0] }
 if (-not $py) { $py = (Get-Command python.exe -All -EA SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1 -ExpandProperty Source) }
 $fio = Join-Path $env:USERPROFILE '.gemini\config\plugins\agy-flow-pilot\scripts\fast_io_mcp.py'
 ```

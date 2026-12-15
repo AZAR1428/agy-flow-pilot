@@ -1,4 +1,4 @@
-/* Flow Pilot v4.0.0 — Task Cards, Subagent Rows (Direct Focus) & Idle History List */
+/* Flow Pilot v4.1.0 — Task Cards, Subagent Rows (Direct Focus) & Idle History List */
 
 import {
   clamp,
@@ -9,6 +9,7 @@ import {
   fmtK,
   fmtNativeRetryText,
   fmtRate,
+  fmtResetShort,
   fmtShortToolName,
   fmtTok,
   isActiveFgRootTool,
@@ -102,7 +103,7 @@ export function applyCardRow2Speed(node, task) {
   // 3. Waiting approval (amber)
   if (hb.isWaitingApproval || hbState === "waiting_approval") {
     node.classList.add("waiting-approval");
-    setTextIfChanged(node, "⏸ 等待审批 ▾");
+    setTextIfChanged(node, hb.subagentWaitingApprovalCount > 0 ? "⏸ 子代理待审批 ▾" : "⏸ 等待审批 ▾");
     return;
   }
 
@@ -163,6 +164,12 @@ function applySubBeeSpeedBadge(node, sub) {
   const ts = sub.tokenSpeed;
   const histRate = ts.avgTokensPerSec > 0 ? ts.avgTokensPerSec : ts.displayTokensPerSec;
   node.className = "speed-badge";
+  if (sub.isWaitingApproval && !sub.hasError) {
+    node.style.display = "inline-flex";
+    node.classList.add("waiting-approval");
+    setTextIfChanged(node, "⏸ 待审批");
+    return;
+  }
   if (sub.running && ts.active) {
     node.style.display = "inline-flex";
     if (ts.phase === "thinking") {
@@ -233,9 +240,11 @@ export function createCardsController({
     ctxPct.style.display = "inline";
     ctxTok.style.display = "inline";
     const hasCtx = Boolean(t.ctxHasData || t.used > 0);
-    ctxReadout.className = "ctx-readout" + (hasCtx ? (t.pct >= 90 ? " crit" : t.pct >= 75 ? " warn" : "") : "");
-    setTextIfChanged(ctxPct, hasCtx ? `${t.pct.toFixed(1)}%` : "--");
-    setTextIfChanged(ctxTok, hasCtx ? `${fmtK(t.used)} / ${fmtK(t.max)}` : `-- / ${fmtK(t.max)}`);
+    const hasMax = t.max > 0;
+    ctxReadout.className = "ctx-readout" + (hasCtx && hasMax ? (t.pct >= 90 ? " crit" : t.pct >= 75 ? " warn" : "") : "");
+    setTextIfChanged(ctxPct, hasCtx && hasMax ? `${t.pct.toFixed(1)}%` : "--");
+    const maxStr = hasMax ? fmtK(t.max) : "--";
+    setTextIfChanged(ctxTok, hasCtx ? `${fmtK(t.used)} / ${maxStr}` : `-- / ${maxStr}`);
     applyCardRow2Speed(speedBadge, t);
 
     const speedTimerKey = `speed:${rec.taskKey}`;
@@ -469,7 +478,7 @@ export function createCardsController({
     subSection.classList.add("visible");
 
     const ss = t.swarmSummary;
-    const hasActiveSub = ss.runningCount > 0;
+    const hasActiveSub = ss.runningCount > 0 || ss.waitingApprovalCount > 0;
     if (!rec.swarmUserToggled) {
       rec.swarmExpanded = hasActiveSub;
     }
@@ -483,6 +492,7 @@ export function createCardsController({
     swarmBadge.title = ss.isSwarm ? "点击打开蜂群看板" : "";
 
     let metaLabel = ` · ${ss.runningCount}/${subs.length} 运行`;
+    if (ss.waitingApprovalCount > 0) metaLabel += ` · ⏸${ss.waitingApprovalCount} 待审批`;
     if (ss.errorCount > 0) metaLabel += ` · ⚠️${ss.errorCount} 异常`;
     if (t.tokenUsage.subNetTokens > 0) metaLabel += ` · ${fmtTok(t.tokenUsage.subNetTokens)}`;
     setTextIfChanged(swarmMeta, metaLabel);
@@ -496,10 +506,10 @@ export function createCardsController({
     let visibleSubs = [];
 
     if (!rec.swarmExpanded) {
-      visibleSubs = subs.filter((s) => s.hasError);
+      visibleSubs = subs.filter((s) => s.hasError || s.isWaitingApproval);
     } else if (hasActiveSub) {
       for (const s of subs) {
-        if (s.running || s.hasError) activeSubs.push(s);
+        if (s.running || s.hasError || s.isWaitingApproval) activeSubs.push(s);
         else inactiveSubs.push(s);
       }
       showInactiveFoldRow = inactiveSubs.length > 0;
@@ -535,13 +545,15 @@ export function createCardsController({
       sNode.sub = sub;
 
       const ts = sub.tokenSpeed;
-      const isStreaming = sub.running && ts.active;
+      const isApproval = Boolean(sub.isWaitingApproval && !sub.hasError);
+      const isStreaming = sub.running && ts.active && !isApproval;
 
       sNode.rowEl.classList.toggle("has-error", sub.hasError);
+      sNode.rowEl.classList.toggle("is-waiting-approval", isApproval);
       sNode.rowEl.classList.toggle("is-streaming", isStreaming);
-      sNode.rowEl.classList.toggle("is-running", sub.running && !isStreaming);
+      sNode.rowEl.classList.toggle("is-running", sub.running && !isStreaming && !isApproval);
 
-      sNode.dotEl.className = "sub-dot " + (sub.hasError ? "error" : (isStreaming ? "streaming" : (sub.running ? "running" : "waiting")));
+      sNode.dotEl.className = "sub-dot " + (sub.hasError ? "error" : (isApproval ? "approval" : (isStreaming ? "streaming" : (sub.running ? "running" : "waiting"))));
       setTextIfChanged(sNode.nameEl, sub.name);
       const rowTip = `${sub.name} (${sub.modelLabel}) · 点击跳转`;
       if (sNode.rowEl.title !== rowTip) sNode.rowEl.title = rowTip;
@@ -578,14 +590,16 @@ export function createCardsController({
           if (sNode.meterWrapEl.title !== tip) sNode.meterWrapEl.title = tip;
         } else {
           const subHasCtx = Boolean(sub.context && (sub.context.hasData || sub.context.used > 0));
-          const ctxPct = subHasCtx ? clamp(num(sub.context && sub.context.percent, 0), 0, 100) : 0;
+          const subHasMax = Boolean(sub.context && sub.context.max > 0);
+          const ctxPct = (subHasCtx && subHasMax) ? clamp(num(sub.context && sub.context.percent, 0), 0, 100) : 0;
           const barPct = ctxPct > 0 ? clamp(ctxPct, 6, 100) : 0;
           sNode.meterFillEl.style.width = `${barPct.toFixed(0)}%`;
-          sNode.meterWrapEl.classList.toggle("ctx-crit", subHasCtx && ctxPct >= 90);
-          sNode.meterWrapEl.classList.toggle("ctx-warn", subHasCtx && ctxPct >= 75 && ctxPct < 90);
+          sNode.meterWrapEl.classList.toggle("ctx-crit", subHasCtx && subHasMax && ctxPct >= 90);
+          sNode.meterWrapEl.classList.toggle("ctx-warn", subHasCtx && subHasMax && ctxPct >= 75 && ctxPct < 90);
+          const subMaxStr = subHasMax ? fmtK(sub.context.max) : "--";
           const tip = subHasCtx
-            ? `上下文占用 ${ctxPct.toFixed(1)}% (${fmtK(sub.context.used)}/${fmtK(sub.context.max)})`
-            : `上下文待采集 (--/${fmtK(sub.context.max)})`;
+            ? `上下文占用 ${subHasMax ? `${ctxPct.toFixed(1)}%` : "--"} (${fmtK(sub.context.used)}/${subMaxStr})`
+            : `上下文待采集 (--/${subMaxStr})`;
           if (sNode.meterWrapEl.title !== tip) sNode.meterWrapEl.title = tip;
         }
 
@@ -677,6 +691,7 @@ export function createCardsController({
       wsBadge: q("wsBadge"),
       title: q("title"),
       modelBadge: q("modelBadge"),
+      quotaBadge: q("quotaBadge"),
       branchBadge: q("branchBadge"),
       usageChip: q("usageChip"),
       pinBtn: q("pinBtn"),
@@ -940,6 +955,18 @@ export function createCardsController({
     setTextIfChanged(refs.modelBadge, t.modelLabel);
     const modelTitle = `模型: ${t.modelLabel} · ${shortCid(t.cid)}`;
     if (refs.modelBadge.title !== modelTitle) refs.modelBadge.title = modelTitle;
+    if (refs.quotaBadge) {
+      if (t.modelQuota && t.modelQuota.isLow) {
+        refs.quotaBadge.style.display = "inline-flex";
+        refs.quotaBadge.className = "quota-badge mono-num" + (t.modelQuota.remainingPct <= 5 ? " crit" : "");
+        setTextIfChanged(refs.quotaBadge, `余量 ${t.modelQuota.remainingPct}%`);
+        const rst = fmtResetShort(t.modelQuota.resetTime);
+        const qTip = `当前模型剩余配额 ${t.modelQuota.remainingPct}%${rst ? ` · 预计 ${rst} 重置` : ""}`;
+        if (refs.quotaBadge.title !== qTip) refs.quotaBadge.title = qTip;
+      } else {
+        refs.quotaBadge.style.display = "none";
+      }
+    }
     if (t.branchName) {
       refs.branchBadge.style.display = "inline-block";
       setTextIfChanged(refs.branchBadge, `⎇ ${t.branchName}`);
@@ -1044,6 +1071,10 @@ export function createCardsController({
           ? "超时中断"
           : ((hb.stateLabel && hb.stateLabel !== "重试告警") ? hb.stateLabel : "断流中断");
         setTextIfChanged(refs.stepLabel, staticLabel);
+        refs.stepTimerWrap.style.display = "none";
+        timerRegistry.delete(mainTimerKey);
+      } else if (hbStateLower === "quota_exhausted") {
+        setTextIfChanged(refs.stepLabel, hb.stateLabel || "配额耗尽");
         refs.stepTimerWrap.style.display = "none";
         timerRegistry.delete(mainTimerKey);
       } else if (hbStateLower === "error") {

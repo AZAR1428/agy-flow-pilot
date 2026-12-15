@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Modular multi-task stream telemetry & anomaly orchestrator for Flow Pilot v4.0.0."""
+"""Modular multi-task stream telemetry & anomaly orchestrator for Flow Pilot v4.1.0."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ import http.client
 import json
 import math
 import os
-import re
 import struct
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -41,9 +41,7 @@ from backend.proto_utils import (
     query_parent_ls_start_ts,
     read_exact,
     safe_cid,
-    sanitize_fast_io_config,
     sanitize_hud_config,
-    scandir_files_sig,
     short_run_status,
     stat_mtime_and_size,
     stat_mtime_ns,
@@ -61,9 +59,11 @@ from backend.reducer import (
     current_turn_floor_idx_locked,
     distill_large_update_bytes,
     distill_large_update_dict,
+    extract_waiting_step_from_summary,
     finalize_planner_step_locked,
     find_active_bg_script_locked,
     find_foreground_running_step_locked,
+    find_waiting_approval_step_locked,
     gm_key_rank,
     is_poisoned_claude_cal,
     parse_generator_usage_items_with_steps,
@@ -77,8 +77,6 @@ from backend.tunables import (
     ACTIVE_ROOT_STATUSES,
     ACTIVE_SUBAGENT_STATUSES,
     ANOMALY_TERM_KEYWORDS,
-    DEFAULT_CONTEXT_MAX_TOKENS,
-    DEFAULT_FAST_IO_CONFIG,
     DEFAULT_FAST_IO_STATS,
     DEFAULT_HUD_CONFIG,
     NORMAL_TERM_KEYWORDS,
@@ -89,7 +87,6 @@ from backend.views import (
     build_task_subagents_and_swarm,
     classify_agent_kind,
     extract_title,
-    finalize_tasks_and_summary,
     is_offline_remote_cache_summary,
     is_subagent_abnormal,
     is_subagent_summary,
@@ -97,9 +94,38 @@ from backend.views import (
     summary_sort_ts,
 )
 
-# Backwards-compatible aliases
-_stat_mtime_ns = stat_mtime_ns
-_StreamWorkerHandle = StreamWorkerHandle
+
+def _resolve_app_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve real Antigravity app_data_dir (parent of sidecar_data when launched by LS)."""
+    src = os.environ if env is None else env
+    exec_dir_raw = (src.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR") or "").strip()
+    exec_unverified: Optional[Path] = None
+    if exec_dir_raw:
+        exec_path = Path(exec_dir_raw)
+        cur = exec_path
+        for _ in range(8):
+            if cur.name.lower() == "sidecar_data":
+                parent = cur.parent
+                if parent != cur:
+                    if (parent / "brain").is_dir() or (parent / "conversations").is_dir():
+                        return parent
+                    exec_unverified = parent
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        if exec_unverified is None and (
+            (exec_path / "brain").is_dir() or (exec_path / "conversations").is_dir()
+        ):
+            return exec_path
+
+    if explicit := (src.get("ANTIGRAVITY_SIDECAR_APP_DATA_DIR") or "").strip():
+        return Path(explicit)
+    if app_env := (src.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip():
+        return Path(app_env)
+    if exec_unverified is not None:
+        return exec_unverified
+    return Path.home() / ".gemini" / "antigravity"
 
 
 class FlowPilotEngine:
@@ -124,7 +150,6 @@ class FlowPilotEngine:
     CAL_OVERALL_BOUNDS = TUNABLES.CAL_OVERALL_BOUNDS
     CAL_THINK_BOUNDS = TUNABLES.CAL_THINK_BOUNDS
     CAL_RESP_BOUNDS = TUNABLES.CAL_RESP_BOUNDS
-    IDLE_CACHE_EXEMPT_SEC = TUNABLES.IDLE_CACHE_EXEMPT_SEC
     SYNC_ACTIVE_INTERVAL_SEC = TUNABLES.SYNC_ACTIVE_INTERVAL_SEC
     SYNC_UNSTREAMED_ACTIVE_INTERVAL_SEC = TUNABLES.SYNC_UNSTREAMED_ACTIVE_INTERVAL_SEC
     SYNC_IDLE_INTERVAL_SEC = TUNABLES.SYNC_IDLE_INTERVAL_SEC
@@ -133,13 +158,10 @@ class FlowPilotEngine:
     NEW_CONV_DB_GRACE_SEC = TUNABLES.NEW_CONV_DB_GRACE_SEC
     NEW_ZERO_STEP_DB_GRACE_SEC = TUNABLES.NEW_ZERO_STEP_DB_GRACE_SEC
     STREAM_READ_TIMEOUT_SEC = TUNABLES.STREAM_READ_TIMEOUT_SEC
-    PLANNER_CREATED_TS_MAX_AGE_SEC = TUNABLES.PLANNER_CREATED_TS_MAX_AGE_SEC
     SQLITE_READ_TIMEOUT_SEC = TUNABLES.SQLITE_READ_TIMEOUT_SEC
 
-    _ANNOTATION_REMOVED_RE = re.compile(r"\b(?:archived|deleted)\s*:\s*true\b", re.IGNORECASE)
+    _resolve_app_data_dir = staticmethod(_resolve_app_data_dir)
     _distill_large_update_dict = staticmethod(distill_large_update_dict)
-    _write_json_atomic = staticmethod(write_json_atomic)
-    finalize_tasks_and_summary = staticmethod(finalize_tasks_and_summary)
 
     def __init__(self, ls_instance_id: str = "") -> None:
         self._lock = threading.RLock()
@@ -166,12 +188,7 @@ class FlowPilotEngine:
             on_state_change=self._on_jetbox_state_change,
         )
 
-        app_data_env = (
-            os.environ.get("ANTIGRAVITY_SIDECAR_APP_DATA_DIR", "").strip()
-            or os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
-            or os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-        )
-        self.app_data_dir = Path(app_data_env) if app_data_env else (Path.home() / ".gemini" / "antigravity")
+        self.app_data_dir = _resolve_app_data_dir()
         plugin_data_env = os.environ.get("PLUGIN_DATA", "").strip()
         self.plugin_data_dir = (
             Path(plugin_data_env) if plugin_data_env else (self.app_data_dir / "plugin_data" / "agy-flow-pilot")
@@ -181,6 +198,7 @@ class FlowPilotEngine:
         self.config_path = self.plugin_data_dir / "config.json"
         self.fast_io_stats_path = self.plugin_data_dir / "fast_io_stats.json"
         self.model_cal_path = self.plugin_data_dir / "model_calibration.json"
+        self.model_limits_path = self.plugin_data_dir / "model_context_limits.json"
 
         self._config_mtime_ns = 0
         self._fast_io_stats_sig: tuple[int, int] = (0, -1)
@@ -188,11 +206,14 @@ class FlowPilotEngine:
         self.config: dict[str, Any] = {
             "stallThresholdSec": 90,
             "hud": sanitize_hud_config(None, DEFAULT_HUD_CONFIG),
-            "fastIo": dict(DEFAULT_FAST_IO_CONFIG),
         }
 
         self._model_labels: dict[str, str] = {}
         self._model_max_tokens: dict[str, int] = {}
+        self._model_quotas: dict[str, dict[str, Any]] = {}
+        self._model_limits_dirty = False
+        self._model_limits_mtime_ns = 0
+        self._last_model_limits_persist_at = 0.0
         self._default_model_id = ""
         self._last_model_sync_at = 0.0
         self._model_sync_in_flight = False
@@ -222,10 +243,9 @@ class FlowPilotEngine:
         self._known_cids: set[str] = set()
         self._checked_hints: set[str] = set()
         self._removed_cids: dict[str, float] = {}
-        self._annotation_archive_cache: dict[str, tuple[int, int, bool]] = {}
-        self._swarm_members_cache: dict[str, tuple[int, int, dict[str, str]]] = {}
-        self._dir_watch_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
-        self._dir_struct_sig: tuple[int, int] = (0, 0)
+        self._swarm_members_cache: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
+        self._dir_watch_sig: tuple[int, int, int] = (0, 0, 0)
+        self._dir_struct_sig: int = 0
         self._dir_sum_sig: int = 0
         self._dir_unstreamed_wal_sig: int = 0
         self._pending_fs_mutation = False
@@ -248,11 +268,8 @@ class FlowPilotEngine:
         self._next_recent_expiry_at = 0.0
         self._last_calm_fp: Any = None
         self._last_bg_active_tick_fp: Any = None
-        self._watched_fs_sig: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+        self._watched_fs_sig: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
         self._watched_conv_entry_sig = 0
-        self._ann_dir_ns = -1
-        self._ann_sig_cache_at = 0.0
-        self._ann_sig_cache_val = 0
         self._conv_dir_ns = -1
         self._conv_entry_sig_cache = 0
         self._log_fresh_cache: dict[tuple[str, int, str, int], tuple[float, float, bool]] = {}
@@ -261,6 +278,7 @@ class FlowPilotEngine:
         self._model_cal_mtime_ns = 0
         self._last_model_cal_persist_at = 0.0
         self._load_model_calibrations(force=True)
+        self._load_model_context_limits(force=True)
 
     # ------------------------------------------------------------------
     # Lifecycle & Revision Signaling
@@ -363,6 +381,10 @@ class FlowPilotEngine:
             self._persist_model_calibrations(force=True)
         except Exception:
             pass
+        try:
+            self._persist_model_context_limits(force=True)
+        except Exception:
+            pass
 
     def rpc_call(
         self,
@@ -377,17 +399,12 @@ class FlowPilotEngine:
     # Fast Filesystem Watch & Monotonic Short-Circuit Protocol
     # ------------------------------------------------------------------
 
-    def _compute_fast_fs_sig_ext(self) -> tuple[tuple[int, int, int, int, int, int], int, bool]:
+    def _compute_fast_fs_sig_ext(self) -> tuple[tuple[int, int, int, int, int], int, bool]:
         conv_dir = self.app_data_dir / "conversations"
         conv_ns = stat_mtime_ns(str(conv_dir))
         sum_db_str = str(self.app_data_dir / "conversation_summaries.db")
         sum_ns = stat_mtime_ns(sum_db_str) ^ (stat_mtime_ns(sum_db_str + "-wal") << 1)
-        ann_dir_str = str(self.app_data_dir / "annotations")
-        ann_dir_ns = stat_mtime_ns(ann_dir_str)
-        now_m = time.monotonic()
         with self._lock:
-            need_ann_scan = (ann_dir_ns != self._ann_dir_ns) or ((now_m - self._ann_sig_cache_at) >= 2.5)
-            cached_ann = self._ann_sig_cache_val
             streamed_set = set(self._streams.keys())
             wal_cids: list[str] = []
             seen_w: set[str] = set()
@@ -426,14 +443,6 @@ class FlowPilotEngine:
                 for _, tcid in ranked_tr[: max(0, 16 - len(wal_cids))]:
                     seen_w.add(tcid)
                     wal_cids.append(tcid)
-        if need_ann_scan:
-            ann_sig = scandir_files_sig(ann_dir_str)
-            with self._lock:
-                self._ann_dir_ns = ann_dir_ns
-                self._ann_sig_cache_at = now_m
-                self._ann_sig_cache_val = ann_sig
-        else:
-            ann_sig = cached_ann
         wal_sig = 0
         unstreamed_wal_sig = 0
         for w_cid in wal_cids:
@@ -445,9 +454,9 @@ class FlowPilotEngine:
                     unstreamed_wal_sig ^= h
         cfg_ns = stat_mtime_ns(str(self.config_path))
         fio_ns = stat_mtime_ns(str(self.fast_io_stats_path))
-        return (conv_ns, sum_ns, ann_sig, cfg_ns, fio_ns, wal_sig), unstreamed_wal_sig, bool(streamed_set)
+        return (conv_ns, sum_ns, cfg_ns, fio_ns, wal_sig), unstreamed_wal_sig, bool(streamed_set)
 
-    def _compute_fast_fs_sig(self) -> tuple[int, int, int, int, int, int]:
+    def _compute_fast_fs_sig(self) -> tuple[int, int, int, int, int]:
         return self._compute_fast_fs_sig_ext()[0]
 
     def _compute_conv_entry_sig(self, conv_dir_ns: Optional[int] = None) -> int:
@@ -525,12 +534,12 @@ class FlowPilotEngine:
             return False
         return True
 
-    def _consume_fs_mutation_signal(self) -> tuple[bool, tuple[int, int, int, int, int, int]]:
+    def _consume_fs_mutation_signal(self) -> tuple[bool, tuple[int, int, int, int, int]]:
         fs_sig, unstreamed_wal_sig, has_streams = self._compute_fast_fs_sig_ext()
-        struct_sig = (fs_sig[0], fs_sig[2])
+        struct_sig = fs_sig[0]
         sum_sig = fs_sig[1]
         with self._lock:
-            self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[2], fs_sig[5])
+            self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[4])
             struct_changed = struct_sig != self._dir_struct_sig
             unstreamed_wal_changed = unstreamed_wal_sig != self._dir_unstreamed_wal_sig
             sum_changed = sum_sig != self._dir_sum_sig
@@ -566,7 +575,6 @@ class FlowPilotEngine:
             return {
                 "stallThresholdSec": int(self.config.get("stallThresholdSec", 90)),
                 "hud": hud_copy,
-                "fastIo": sanitize_fast_io_config(),
             }
 
     def get_fast_io_stats(self) -> dict[str, Any]:
@@ -620,7 +628,6 @@ class FlowPilotEngine:
                     raw_hud = raw.get("hud") if isinstance(raw.get("hud"), dict) else {}
                     sanitized_hud = sanitize_hud_config(raw_hud, self.config.get("hud"))
                     self.config["hud"] = sanitized_hud
-                    self.config["fastIo"] = sanitize_fast_io_config()
                     self._config_mtime_ns = st_ns
                     next_cfg = (int(self.config["stallThresholdSec"]), dict(sanitized_hud))
                     if next_cfg != prev_cfg or self._state_rev <= 0:
@@ -652,7 +659,6 @@ class FlowPilotEngine:
             cur_hud["pinnedIds"] = list(cur_hud.get("pinnedIds") or [])[:32]
             cur_hud["hiddenIds"] = list(cur_hud.get("hiddenIds") or [])[:256]
             self.config["hud"] = cur_hud
-            self.config["fastIo"] = sanitize_fast_io_config()
             self._bump_rev_locked()
             snapshot = {
                 "stallThresholdSec": int(self.config["stallThresholdSec"]),
@@ -664,7 +670,6 @@ class FlowPilotEngine:
                         str(k): dict(v) for k, v in (cur_hud.get("positionsByTopology") or {}).items()
                     },
                 },
-                "fastIo": sanitize_fast_io_config(),
             }
         write_json_atomic(self.config_path, snapshot)
         with self._lock:
@@ -675,32 +680,6 @@ class FlowPilotEngine:
     # Archive / Deletion Detection & Purge
     # ------------------------------------------------------------------
 
-    def _is_annotation_file_archived(self, cid: str) -> bool:
-        if not cid:
-            return False
-        sk = safe_cid(cid)
-        ann_file = self.app_data_dir / "annotations" / f"{sk}.pbtxt"
-        try:
-            st = os.stat(str(ann_file))
-            mtime_ns, f_size = int(st.st_mtime_ns), int(st.st_size)
-        except OSError:
-            with self._lock:
-                self._annotation_archive_cache.pop(sk, None)
-            return False
-        with self._lock:
-            cached = self._annotation_archive_cache.get(sk)
-            if cached is not None and cached[0] == mtime_ns and cached[1] == f_size:
-                return cached[2]
-        try:
-            removed = bool(self._ANNOTATION_REMOVED_RE.search(ann_file.read_text(encoding="utf-8", errors="ignore")))
-        except OSError:
-            removed = False
-        with self._lock:
-            if len(self._annotation_archive_cache) > 512:
-                self._annotation_archive_cache.clear()
-            self._annotation_archive_cache[sk] = (mtime_ns, f_size, removed)
-        return removed
-
     def _is_conversation_removed(self, cid: str, summary: Optional[dict[str, Any]], now: float) -> bool:
         if not cid or not isinstance(summary, dict):
             return True
@@ -708,8 +687,6 @@ class FlowPilotEngine:
             return True
         ann = summary.get("annotations")
         if isinstance(ann, dict) and (bool(ann.get("archived", False)) or bool(ann.get("deleted", False))):
-            return True
-        if self._is_annotation_file_archived(cid):
             return True
 
         conv_dir = self.app_data_dir / "conversations"
@@ -750,8 +727,6 @@ class FlowPilotEngine:
     def is_cid_known_removed(self, cid: str) -> bool:
         if not (c := (cid or "").strip()):
             return False
-        if self._is_annotation_file_archived(c):
-            return True
         with self._lock:
             if c in self._removed_cids:
                 return True
@@ -835,12 +810,72 @@ class FlowPilotEngine:
             return
         if len(self._model_max_tokens) > 512:
             self._model_max_tokens.clear()
+        changed_persistable = False
         for raw in keys:
             s = (raw or "").strip()
             if not s or s.lower() == "auto":
                 continue
+            su = s.upper()
+            prev = self._model_max_tokens.get(su)
             self._model_max_tokens[s] = iv
-            self._model_max_tokens[s.upper()] = iv
+            self._model_max_tokens[su] = iv
+            if prev != iv and not needs_model_label_refresh(su):
+                changed_persistable = True
+        if changed_persistable:
+            self._model_limits_dirty = True
+
+    def _load_model_context_limits(self, force: bool = False) -> None:
+        st_ns = stat_mtime_ns(str(self.model_limits_path))
+        if st_ns <= 0:
+            return
+        with self._lock:
+            if not force and self._model_limits_mtime_ns > 0 and st_ns == self._model_limits_mtime_ns:
+                return
+        try:
+            raw = json.loads(self.model_limits_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        raw_limits = raw.get("limits") if isinstance(raw, dict) and isinstance(raw.get("limits"), dict) else {}
+        parsed: dict[str, int] = {}
+        for k, v in raw_limits.items():
+            if not isinstance(k, str):
+                continue
+            ks = k.strip()
+            if not ks or ks.lower() == "auto" or needs_model_label_refresh(ks):
+                continue
+            iv = to_int_safe(v)
+            if 4096 <= iv <= 10_000_000:
+                parsed[ks] = iv
+                parsed[ks.upper()] = iv
+        with self._lock:
+            self._model_limits_mtime_ns = st_ns
+            for k, iv in parsed.items():
+                self._model_max_tokens.setdefault(k, iv)
+
+    def _persist_model_context_limits(self, force: bool = False) -> None:
+        now = time.time()
+        with self._lock:
+            if not self._model_limits_dirty:
+                return
+            if not force and (now - self._last_model_limits_persist_at) < self.MODEL_CAL_PERSIST_INTERVAL_SEC:
+                return
+            clean_limits: dict[str, int] = {}
+            for k, iv in self._model_max_tokens.items():
+                ks = (k or "").strip().upper()
+                if not ks or ks == "AUTO" or needs_model_label_refresh(ks):
+                    continue
+                if 4096 <= int(iv) <= 10_000_000:
+                    clean_limits[ks] = int(iv)
+            self._model_limits_dirty = False
+            self._last_model_limits_persist_at = now
+        if not clean_limits:
+            return
+        if len(clean_limits) > 128:
+            clean_limits = dict(list(clean_limits.items())[-128:])
+        write_json_atomic(self.model_limits_path, {"v": 1, "limits": clean_limits})
+        new_ns = stat_mtime_ns(str(self.model_limits_path))
+        with self._lock:
+            self._model_limits_mtime_ns = new_ns
 
     def _resolve_model_max_tokens_locked(self, *candidates: str) -> int:
         expanded: list[str] = []
@@ -866,9 +901,24 @@ class FlowPilotEngine:
                 expanded.append(lbl)
         for cand in expanded:
             inferred = infer_model_max_tokens(cand, self._model_max_tokens)
-            if inferred != DEFAULT_CONTEXT_MAX_TOKENS:
+            if inferred > 0:
                 return inferred
-        return DEFAULT_CONTEXT_MAX_TOKENS
+        return 0
+
+    def _resolve_model_quota_locked(self, *candidates: str) -> Optional[dict[str, Any]]:
+        for raw in candidates:
+            s = (raw or "").strip()
+            if not s or s.lower() == "auto":
+                continue
+            for cand in (s, s.upper()):
+                if (q := self._model_quotas.get(cand)) is not None:
+                    return dict(q)
+            lbl = self._model_labels.get(s) or self._model_labels.get(s.upper()) or ""
+            if lbl:
+                for cand in (lbl, lbl.upper()):
+                    if (q := self._model_quotas.get(cand)) is not None:
+                        return dict(q)
+        return None
 
     def _sync_models_if_needed(self, force: bool = False) -> None:
         if not self.ls_address:
@@ -884,6 +934,7 @@ class FlowPilotEngine:
             data = self.rpc_call("GetCascadeModelConfigData", {}, timeout=3.0)
             mapping: dict[str, str] = {}
             max_tokens_map: dict[str, int] = {}
+            quotas_map: dict[str, dict[str, Any]] = {}
             all_cfg_items: list[Any] = list(data.get("clientModelConfigs") or [])
             if isinstance(bm_cfgs := data.get("battleModeModelConfigs"), list):
                 all_cfg_items.extend(bm_cfgs)
@@ -906,6 +957,24 @@ class FlowPilotEngine:
                         if key and key.lower() != "auto":
                             max_tokens_map[key] = item_max_tok
                             max_tokens_map[key.upper()] = item_max_tok
+                q_info = item.get("quotaInfo")
+                if isinstance(q_info, dict):
+                    reset_time = str(q_info.get("resetTime") or "").strip()
+                    rem_f = finite_float(q_info.get("remainingFraction"))
+                    if rem_f is None and reset_time:
+                        rem_f = 0.0
+                    if rem_f is not None:
+                        clamped_f = max(0.0, min(1.0, float(rem_f)))
+                        q_entry = {
+                            "remainingFraction": round(clamped_f, 4),
+                            "remainingPct": int(round(clamped_f * 100.0)),
+                            "resetTime": reset_time,
+                            "isLow": bool(clamped_f <= 0.2),
+                        }
+                        for key in (mid, canon_id, label):
+                            if key and key.lower() != "auto":
+                                quotas_map[key] = q_entry
+                                quotas_map[key.upper()] = q_entry
 
             if isinstance(grouped := data.get("groupedModels"), dict):
                 for group_id, g_info in grouped.items():
@@ -949,7 +1018,14 @@ class FlowPilotEngine:
             with self._lock:
                 self._model_labels.update(mapping)
                 if max_tokens_map:
-                    self._model_max_tokens.update(max_tokens_map)
+                    for mk, mv in max_tokens_map.items():
+                        self._record_model_max_tokens_locked(mv, mk)
+                if quotas_map != self._model_quotas:
+                    old_lows = {k: v.get("remainingPct") for k, v in self._model_quotas.items() if v.get("isLow")}
+                    new_lows = {k: v.get("remainingPct") for k, v in quotas_map.items() if v.get("isLow")}
+                    self._model_quotas = quotas_map
+                    if old_lows != new_lows:
+                        self._bump_rev_locked()
                 if default_id:
                     self._default_model_id = default_id
                 self._last_model_sync_at = now
@@ -1189,8 +1265,8 @@ class FlowPilotEngine:
     ) -> bool:
         fs_sig, unstreamed_wal_sig, _ = self._compute_fast_fs_sig_ext()
         with self._lock:
-            self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[2], fs_sig[5])
-            self._dir_struct_sig = (fs_sig[0], fs_sig[2])
+            self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[4])
+            self._dir_struct_sig = fs_sig[0]
             self._dir_sum_sig = fs_sig[1]
             self._dir_unstreamed_wal_sig = unstreamed_wal_sig
             self._pending_fs_mutation = False
@@ -1258,6 +1334,7 @@ class FlowPilotEngine:
             resolved_root = resolve_root_cid(r_cid_item, raw_summaries)
             s_active = (not bool(r_sum.get("killed", False))) and (
                 short_run_status(str(r_sum.get("status") or "IDLE")) in ACTIVE_SUBAGENT_STATUSES
+                or bool(r_sum.get("waitingSteps"))
             )
             if resolved_root and resolved_root != r_cid_item and (resolved_root in selected_roots or s_active):
                 if s_active and resolved_root in raw_summaries and resolved_root not in subagent_cids:
@@ -1295,6 +1372,7 @@ class FlowPilotEngine:
                     str(s.get("lastModifiedTime") or ""),
                     extract_title(cid, s),
                     str(s.get("latestExecutorTerminationReason") or ""),
+                    len(s.get("waitingSteps") or []) if isinstance(s.get("waitingSteps"), list) else 0,
                 )
                 for cid, s in clean_summaries.items()
             )
@@ -1335,7 +1413,6 @@ class FlowPilotEngine:
                                 if isinstance(v, dict)
                             },
                         },
-                        "fastIo": sanitize_fast_io_config(),
                     }
 
             if traj_fp != self._last_traj_fp or all_to_purge:
@@ -2014,15 +2091,15 @@ class FlowPilotEngine:
             primary = lbl.upper()
         else:
             for cand in (mid, mname, disp):
-                if cand:
+                if cand and not needs_model_label_refresh(cand):
                     primary = cand.upper()
                     break
-        if not primary:
+        if not primary or needs_model_label_refresh(primary):
             return "", []
         keys: list[str] = [primary]
         for cand in (mid, mname, disp):
             cu = cand.upper()
-            if cu and cu not in keys:
+            if cu and cu not in keys and not needs_model_label_refresh(cu):
                 keys.append(cu)
         return primary, keys
 
@@ -2169,12 +2246,15 @@ class FlowPilotEngine:
             isinstance(k, str) and isinstance(v, dict) and is_poisoned_claude_cal(k.strip().upper(), v)
             for k, v in raw_models.items()
         )
+        had_placeholder = any(isinstance(k, str) and needs_model_label_refresh(k) for k in raw_models.keys())
         loaded = parse_model_cal_dict(raw)
         with self._lock:
             self._model_cal_mtime_ns = st_ns
-            if had_poisoned:
+            if had_poisoned or had_placeholder:
                 for k in list(self._model_calibrations.keys()):
-                    if is_poisoned_claude_cal(k, self._model_calibrations[k]):
+                    if needs_model_label_refresh(k):
+                        self._model_calibrations.pop(k, None)
+                    elif is_poisoned_claude_cal(k, self._model_calibrations[k]):
                         self._model_calibrations[k].pop("resp", None)
                         if not any(d in self._model_calibrations[k] for d in ("overall", "think", "resp")):
                             self._model_calibrations.pop(k, None)
@@ -2194,7 +2274,7 @@ class FlowPilotEngine:
                 )[: len(self._model_calibrations) - self.MAX_MODEL_CALIBRATIONS]
                 for old_k, _ in oldest:
                     self._model_calibrations.pop(old_k, None)
-        if had_poisoned:
+        if had_poisoned or had_placeholder:
             self._persist_model_calibrations(force=True)
 
     def _persist_model_calibrations(self, force: bool = False) -> None:
@@ -2217,8 +2297,12 @@ class FlowPilotEngine:
             except Exception:
                 disk_models = {}
 
-        merged: dict[str, dict[str, float]] = dict(disk_models)
+        merged: dict[str, dict[str, float]] = {
+            k: v for k, v in disk_models.items() if not needs_model_label_refresh(k)
+        }
         for k, mem_item in mem_models.items():
+            if needs_model_label_refresh(k):
+                continue
             d_item = merged.get(k)
             if d_item is None or float(mem_item.get("updatedAt") or 0.0) >= float(d_item.get("updatedAt") or 0.0):
                 combined = dict(d_item or {})
@@ -2604,12 +2688,12 @@ class FlowPilotEngine:
                     rt.tokens_used = d_used
                     if rt.usage_hydrated:
                         rt.snapshot_probed_steps = max(rt.snapshot_probed_steps, rt.total_steps)
-                if (d_max := int(cwu.get("max") or 0)) > 0 and (
-                    was_unprobed or not rt.max_tokens_exact or rt.max_tokens == DEFAULT_CONTEXT_MAX_TOKENS
+                if (d_max := int(cwu.get("max") or 0)) > 0 and cwu.get("maxExact") is True and (
+                    was_unprobed or not rt.max_tokens_exact or rt.max_tokens <= 0
                 ):
                     rt.max_tokens = d_max
-                    if cwu.get("maxExact") is True:
-                        rt.max_tokens_exact = True
+                    rt.max_tokens_exact = True
+                    self._record_model_max_tokens_locked(d_max, rt.model_id, rt.model_name, rt.model_label)
                 if isinstance(grp := cwu.get("groups"), dict) and sum(rt.groups.values()) == 0:
                     rt.groups = {
                         "systemPrompt": max(0, int(grp.get("systemPrompt") or 0)),
@@ -2826,20 +2910,22 @@ class FlowPilotEngine:
     ) -> bool:
         if bool(summary.get("killed", False)):
             return False
+        has_sum_waiting = extract_waiting_step_from_summary(summary) is not None
         if sub_rt is not None and sub_rt.stream_connected and sub_rt.stream_initial_seen:
             live_run = (
                 short_run_status(sub_rt.raw_status) in ACTIVE_SUBAGENT_STATUSES
                 or short_run_status(sub_rt.raw_executor_loop_status) in ACTIVE_SUBAGENT_STATUSES
                 or sub_rt.ts_active_step_idx >= 0
+                or find_waiting_approval_step_locked(sub_rt) is not None
             )
             if live_run:
                 return True
-            if s_status in ACTIVE_SUBAGENT_STATUSES:
+            if s_status in ACTIVE_SUBAGENT_STATUSES or has_sum_waiting:
                 sum_mod = parse_iso_ts(str(summary.get("lastModifiedTime") or ""))
                 if sum_mod > (sub_rt.last_stream_frame_at + 0.5):
                     return True
             return False
-        return s_status in ACTIVE_SUBAGENT_STATUSES
+        return s_status in ACTIVE_SUBAGENT_STATUSES or has_sum_waiting
 
     @staticmethod
     def _has_active_schedule_timer_locked(sub_rt: Optional[ConversationRuntime]) -> bool:
@@ -2864,8 +2950,14 @@ class FlowPilotEngine:
         return False
 
     def _is_waiting_swarm_worker_locked(
-        self, sub_rt: Optional[ConversationRuntime], summary: dict[str, Any], term_reason: str
+        self,
+        sub_rt: Optional[ConversationRuntime],
+        summary: dict[str, Any],
+        term_reason: str,
+        in_roster: bool = False,
     ) -> bool:
+        if in_roster:
+            return True
         sub_mod = parse_iso_ts(str(summary.get("lastModifiedTime") or summary.get("createdTime") or ""))
         if sub_mod <= 0.0 or sub_mod < (self._ls_start_ts - 2.0):
             return False
@@ -2964,6 +3056,7 @@ class FlowPilotEngine:
             try:
                 self._load_config_safe(force=False)
                 self._load_model_calibrations(force=False)
+                self._persist_model_context_limits(force=False)
                 self._sync_models_if_needed()
                 fs_mut, _ = self._consume_fs_mutation_signal()
                 if self._sync_trajectories(force=False, reason="fs" if fs_mut else "poll"):

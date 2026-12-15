@@ -1,4 +1,4 @@
-/* Flow Pilot v4.0.0 — Minimalist HUD & Embedded Sidecar Styles */
+/* Flow Pilot v4.1.0 — Minimalist HUD & Embedded Sidecar Styles */
 :root {
   color-scheme: light;
   --fp-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
@@ -717,6 +717,24 @@ body.mode-embed .stack-scroll { max-height: none; min-height: 0; overflow: visib
   white-space: nowrap;
 }
 .model-badge::before { content: ""; width: 4.5px; height: 4.5px; border-radius: 50%; background: var(--fp-accent); opacity: 0.75; flex-shrink: 0; }
+.quota-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5.5px;
+  border-radius: 5px;
+  background: var(--fp-warn-bg);
+  border: 1px solid var(--fp-warn-border);
+  color: var(--fp-warn);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+.quota-badge.crit {
+  background: var(--fp-danger-bg);
+  border-color: var(--fp-danger-border);
+  color: var(--fp-danger);
+}
 .branch-badge {
   display: none;
   padding: 1px 5.5px;
@@ -950,6 +968,8 @@ body.mode-embed .stack-scroll { max-height: none; min-height: 0; overflow: visib
 
 .sub-row.has-error .sub-dot { background: var(--fp-danger); animation: none; }
 .sub-row.has-error .sub-name, .sub-row.has-error .sub-stage { color: var(--fp-danger); font-weight: 600; }
+.sub-dot.approval { background: var(--fp-amber); box-shadow: 0 0 0 2px var(--fp-warn-bg); }
+.sub-row.is-waiting-approval .sub-stage { color: var(--fp-warn); font-weight: 600; }
 .sub-wake-btn { display: none; appearance: none; border: 1px solid var(--fp-danger-border); background: var(--fp-danger-bg); color: var(--fp-danger); border-radius: 5px; padding: 1px 6px; font-size: 11px; font-weight: 600; letter-spacing: 0; font-family: inherit; cursor: pointer; flex-shrink: 0; }
 .sub-row.has-error .sub-wake-btn { display: inline-flex; }
 

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Flow Pilot v4.0.0 -->
+<!-- Flow Pilot v4.1.0 -->
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -105,7 +105,7 @@
           </div>
 
           <div id="drawerBottomActions" class="drawer-bottom-actions">
-            <button id="dockBackBtn" class="drawer-action-btn" type="button">↙ 收回至侧边栏</button>
+            <button id="dockBackBtn" class="drawer-action-btn" type="button">↙ 收回至内嵌面板</button>
             <button id="embedResetPosBtn" class="drawer-action-btn" type="button" style="display:none;">↺ 重置位置</button>
             <button id="embedAutoFitBtn" class="drawer-action-btn" type="button" style="display:none;">↕ 自适应高度</button>
             <button id="popOutHudBtn" class="drawer-action-btn primary" type="button">⧉ 弹出桌面悬浮窗</button>
@@ -147,6 +147,7 @@
       <div class="card-meta-row" data-role="metaRow">
         <div class="card-meta-left">
           <span class="model-badge" data-role="modelBadge">Auto</span>
+          <span class="quota-badge mono-num" data-role="quotaBadge" style="display:none;"></span>
           <span class="branch-badge mono-num" data-role="branchBadge"></span>
         </div>
         <span class="usage-chip mono-num" data-role="usageChip"></span>
@@ -156,7 +157,7 @@
         <div class="ctx-row">
           <span class="ctx-readout" data-role="ctxReadout">
             <span class="ctx-pct-val mono-num" data-role="ctxPct">0.0%</span>
-            <span class="ctx-tok-sub mono-num" data-role="ctxTok">0k / 512k</span>
+            <span class="ctx-tok-sub mono-num" data-role="ctxTok">-- / --</span>
           </span>
           <span class="speed-badge empty" data-role="speedBadge"></span>
         </div>

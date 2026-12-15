@@ -1,4 +1,4 @@
-/* Flow Pilot v4.0.0 — Main Composition Root, HUD Layout Engine & Lifecycle */
+/* Flow Pilot v4.1.0 — Main Composition Root, HUD Layout Engine & Lifecycle */
 
 import {
   GLOBAL_TPS_HOLD_MS,
@@ -1313,19 +1313,7 @@ function syncEmbeddedSleepState() {
 }
 
 if (!isHudMode) {
-  cmdBridge = createEmbeddedCommandBridge({
-    onConversationChange: (nextCid) => {
-      if (nextCid !== state.hostConversationId) {
-        state.hostConversationId = nextCid;
-        if (isZeroSizeHidden(isHudMode)) return;
-        dataStore.boostFastPoll(2500);
-        dataStore.syncStreamParams();
-        const cached = dataStore.getCanonicalPayload();
-        if (cached) renderMultiTasks(cached, { localOnlyPrefs: true });
-        dataStore.pollNow(true);
-      }
-    },
-  });
+  cmdBridge = createEmbeddedCommandBridge();
   window.addEventListener("resize", syncEmbeddedSleepState);
 }
 

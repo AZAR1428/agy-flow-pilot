@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v4.0.0 (`python -S -B -u` ready)."""
+"""Zero-dependency lightweight read-only MCP Server for Flow Pilot v4.1.0 (`python -S -B -u` ready)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "4.0.0"
+SERVER_VERSION = "4.1.0"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
 MAX_OUTLINE_FILES = 30
@@ -67,10 +67,14 @@ _STATS_MEM_LOCK = threading.Lock()
 _STATS_BUF_LOCK = threading.Lock()
 _STATS_FLUSH_INTERVAL_SEC = 30.0
 _STATS_FLUSH_BATCH_CALLS = 10
+_STATS_IDLE_FLUSH_SEC = 2.0
+_STATS_IDLE_TIMER: threading.Timer | None = None
 _DEFER_STATS = False
 _PENDING_STATS: dict[str, dict[str, int]] = {}
 _PENDING_STATS_CALLS = 0
 _PENDING_SINCE_MONO = 0.0
+_RG_EXE_CACHE: tuple[bool, str | None] = (False, None)
+_RG_EXE_LOCK = threading.Lock()
 _IO_POOL = None
 _IO_POOL_LOCK = threading.Lock()
 
@@ -282,15 +286,36 @@ def _write_stats_deltas(pdata: str, deltas: dict[str, int]) -> bool:
                     pass
 
 
+def _cancel_idle_stats_timer_locked() -> None:
+    global _STATS_IDLE_TIMER
+    t = _STATS_IDLE_TIMER
+    _STATS_IDLE_TIMER = None
+    if t is not None:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+
+
+def _idle_stats_flush_cb() -> None:
+    global _STATS_IDLE_TIMER
+    with _STATS_BUF_LOCK:
+        _STATS_IDLE_TIMER = None
+    flush_pending_stats(force=True)
+
+
 def flush_pending_stats(force: bool = True) -> None:
     global _PENDING_STATS, _PENDING_STATS_CALLS, _PENDING_SINCE_MONO
     with _STATS_BUF_LOCK:
+        if force:
+            _cancel_idle_stats_timer_locked()
         if not _PENDING_STATS:
             return
         if not force:
             elapsed = (time.monotonic() - _PENDING_SINCE_MONO) if _PENDING_SINCE_MONO > 0.0 else 0.0
             if _PENDING_STATS_CALLS < _STATS_FLUSH_BATCH_CALLS and elapsed < _STATS_FLUSH_INTERVAL_SEC:
                 return
+            _cancel_idle_stats_timer_locked()
         snapshot = _PENDING_STATS
         _PENDING_STATS = {}
         _PENDING_STATS_CALLS = 0
@@ -312,7 +337,7 @@ def flush_pending_stats(force: bool = True) -> None:
 
 
 def update_fast_io_stats(plugin_data: str | None = None, **deltas: int) -> None:
-    global _PENDING_STATS_CALLS, _PENDING_SINCE_MONO
+    global _PENDING_STATS_CALLS, _PENDING_SINCE_MONO, _STATS_IDLE_TIMER
     if not deltas:
         return
     clean = {k: int(v) for k, v in deltas.items() if k in DEFAULT_STATS and v}
@@ -333,6 +358,11 @@ def update_fast_io_stats(plugin_data: str | None = None, **deltas: int) -> None:
             or (now - _PENDING_SINCE_MONO) >= _STATS_FLUSH_INTERVAL_SEC
         ):
             should_flush = True
+        elif _DEFER_STATS and _STATS_IDLE_TIMER is None:
+            t = threading.Timer(_STATS_IDLE_FLUSH_SEC, _idle_stats_flush_cb)
+            t.daemon = True
+            _STATS_IDLE_TIMER = t
+            t.start()
     if should_flush:
         flush_pending_stats(force=True)
 
@@ -365,7 +395,22 @@ def check_safe_local_path(raw_path, allow_directory: bool = True) -> tuple[bool,
             else:
                 s = rest
         elif s[:7].lower() == "file://":
-            s = s[7:]
+            rest = s[7:]
+            if "%" in rest:
+                import urllib.parse
+
+                rest = urllib.parse.unquote(rest)
+            low_r = rest.lower()
+            if low_r.startswith("localhost/"):
+                rest = rest[len("localhost/") :]
+            elif low_r.startswith("127.0.0.1/"):
+                rest = rest[len("127.0.0.1/") :]
+            if os.name == "nt":
+                if len(rest) >= 3 and rest[0] == "/" and rest[1].isalpha() and rest[2] == ":":
+                    rest = rest[1:]
+                s = rest
+            else:
+                s = "/" + rest.lstrip("/")
         else:
             s = s[5:]
 
@@ -669,10 +714,78 @@ def _extract_path_list(args: dict) -> list[str]:
 
 # --- Tool 1: fast_io_grep (ripgrep-accelerated + isolated Python timeout worker fallback) ---
 
+def _probe_windows_rg_candidates() -> str | None:
+    if os.name != "nt":
+        return None
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    prog_files = os.environ.get("ProgramFiles", "").strip()
+    prog_x86 = os.environ.get("ProgramFiles(x86)", "").strip()
+    prog_data = os.environ.get("ProgramData", "").strip() or r"C:\ProgramData"
+    home = _home_dir()
+
+    candidates: list[str] = []
+    editor_roots = [r for r in (os.path.join(local_app, "Programs") if local_app else "", prog_files, prog_x86) if r]
+    editor_subpaths = (
+        os.path.join("cursor", "resources", "app", "node_modules", "@cursor", "ripgrep-win32-x64", "bin", "rg.exe"),
+        os.path.join("cursor", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+        os.path.join("Microsoft VS Code", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+        os.path.join("Microsoft VS Code Insiders", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+        os.path.join("Antigravity", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+        os.path.join("Antigravity", "resources", "app", "node_modules", "@cursor", "ripgrep-win32-x64", "bin", "rg.exe"),
+    )
+    for root_dir in editor_roots:
+        for rel in editor_subpaths:
+            candidates.append(os.path.join(root_dir, rel))
+
+    if local_app:
+        candidates.append(os.path.join(local_app, "Microsoft", "WinGet", "Links", "rg.exe"))
+    if home:
+        candidates.append(os.path.join(home, "scoop", "shims", "rg.exe"))
+        candidates.append(os.path.join(home, "scoop", "apps", "ripgrep", "current", "rg.exe"))
+        candidates.append(os.path.join(home, ".cargo", "bin", "rg.exe"))
+    if prog_data:
+        candidates.append(os.path.join(prog_data, "chocolatey", "bin", "rg.exe"))
+
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+
+    if local_app:
+        wg_pkgs = os.path.join(local_app, "Microsoft", "WinGet", "Packages")
+        try:
+            with os.scandir(wg_pkgs) as it:
+                for entry in it:
+                    if entry.is_dir() and entry.name.lower().startswith("burntsushi.ripgrep"):
+                        direct = os.path.join(entry.path, "rg.exe")
+                        if os.path.isfile(direct):
+                            return direct
+                        try:
+                            with os.scandir(entry.path) as sub_it:
+                                for sub in sub_it:
+                                    if sub.is_dir():
+                                        nested = os.path.join(sub.path, "rg.exe")
+                                        if os.path.isfile(nested):
+                                            return nested
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    return None
+
+
 def _find_rg_executable() -> str | None:
+    global _RG_EXE_CACHE
     if _parse_bool(os.environ.get("FAST_IO_DISABLE_RG"), False):
         return None
-    return shutil.which("rg")
+    with _RG_EXE_LOCK:
+        probed, cached = _RG_EXE_CACHE
+        if probed:
+            if cached is None or os.path.isfile(cached):
+                return cached
+    found = shutil.which("rg") or _probe_windows_rg_candidates()
+    with _RG_EXE_LOCK:
+        _RG_EXE_CACHE = (True, found)
+    return found
 
 
 def _rg_supports_query(q_str: str, is_regex: bool) -> bool:

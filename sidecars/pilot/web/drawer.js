@@ -1,4 +1,4 @@
-/* Flow Pilot v4.0.0 — Details Drawer, Thinking Split, Schema Canary Banner & ForceStopCascadeTree */
+/* Flow Pilot v4.1.0 — Details Drawer, Thinking Split, Schema Canary Banner & ForceStopCascadeTree */
 
 import {
   computeNativeRetryRemainingSec,
@@ -8,6 +8,7 @@ import {
   fmtNativeRetryText,
   fmtPctCompact,
   fmtRate,
+  fmtResetShort,
   fmtTok,
   fmtTtft,
   setTextIfChanged,
@@ -33,6 +34,7 @@ const GRP_LABEL_MAP = {
   plugins: "插件",
   subagents: "子代理",
   workflows: "工作流",
+  flows: "流程",
   agents: "代理",
   memory: "记忆",
 };
@@ -79,10 +81,15 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
   const bannerHtml = buildSchemaCanaryBannerHtml(schemaHealth);
 
   if (mode === "ctx") {
-    const over = t.used - t.max;
-    let remHtml = over > 0
-      ? `超限：<strong>+${fmtK(over)}</strong>`
-      : `余量：<strong>${fmtK(Math.max(0, t.max - t.used))}</strong>`;
+    let remHtml;
+    if (t.max > 0) {
+      const over = t.used - t.max;
+      remHtml = over > 0
+        ? `超限：<strong>+${fmtK(over)}</strong>`
+        : `余量：<strong>${fmtK(Math.max(0, t.max - t.used))}</strong>`;
+    } else {
+      remHtml = `上限：<strong>--</strong>`;
+    }
     if (t.compactionCount > 0) {
       remHtml += ` · 已压缩 <strong>${t.compactionCount}</strong> 次`;
     }
@@ -91,6 +98,12 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
     }
     const routedHtml = (t.routedModelLabel && t.routedModelLabel !== t.modelLabel)
       ? `<span class="drawer-warn">（实际路由：${esc(t.routedModelLabel)}）</span>`
+      : "";
+    const quotaHtml = (t.modelQuota && t.modelQuota.isLow)
+      ? `<div class="drawer-line">模型配额：<strong class="drawer-warn">剩余 ${t.modelQuota.remainingPct}%</strong>${(() => {
+          const rst = fmtResetShort(t.modelQuota.resetTime);
+          return rst ? `（预计 ${esc(rst)} 重置）` : "";
+        })()}</div>`
       : "";
     const topChildrenHtml = (Array.isArray(t.topChildren) && t.topChildren.length > 0)
       ? `<div class="drawer-line">膨胀主因：${t.topChildren.slice(0, 4).map((c) => {
@@ -131,6 +144,7 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
     }
     return (
       `<div class="drawer-head"><span class="drawer-line">模型：<strong>${esc(t.modelLabel)}</strong>${routedHtml}</span><span class="drawer-line">${remHtml}</span></div>` +
+      quotaHtml +
       `<div class="drawer-line">${groupsLineHtml}</div>` +
       topChildrenHtml +
       `<div class="drawer-line drawer-sep">累计消耗：<strong>${fmtTok(tu.netTokens)}</strong>（输入 <strong>${fmtTok(tu.inputTokens)}</strong> · 输出 <strong>${fmtTok(tu.outputTokens)}</strong>${tu.subNetTokens > 0 ? ` · 含子代理 <strong>${fmtTok(tu.subNetTokens)}</strong>` : ""}）</div>` +
@@ -186,7 +200,7 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
         : `首字：<strong>${fmtTtft(ts.ttftMs)}</strong>`);
 
     const phaseText = (!ts.active && t.hb && t.hb.isWaitingApproval)
-      ? "等待用户审批"
+      ? (t.hb.stateLabel || "等待用户审批")
       : (ts.active && ts.phase === "thinking" && ts.isSilentThinking)
         ? "静默推理中"
         : `${ts.phaseLabel}${ts.isExact ? " (精确)" : ""}`;
@@ -228,6 +242,8 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
         meta.push(att > 0 ? `重试第 ${att} 次` : "连接重试中");
       } else if (stLow === "interrupted") {
         meta.push(ra && ra.isTimeout ? "超时中断" : "断流中断");
+      } else if (stLow === "quota_exhausted") {
+        meta.push("配额耗尽");
       } else if (stLow === "error") {
         meta.push("异常中断");
       }

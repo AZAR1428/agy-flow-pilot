@@ -17,8 +17,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .tunables import (
-    DEFAULT_CONTEXT_MAX_TOKENS,
-    DEFAULT_FAST_IO_CONFIG,
     DEFAULT_HUD_CONFIG,
     INTENTIONAL_WAIT_TOOLS,
     SAFE_CID_CHARS,
@@ -40,6 +38,10 @@ _TOKEN_SPEC_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([km])?$", re.IGNORECASE)
 _TOKEN_UNIT_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*([km])\b", re.IGNORECASE)
 _DRIVER_NUM_PREFIX_RE = re.compile(r"^\s*(\d+)\s*[:\-]\s*(.+?)\s*$")
 _GENERIC_WORD_RE = re.compile(r"(?i)\bgeneric\b")
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"RESOURCE_EXHAUSTED|\b429\b|quota|exhausted\s+your\s+capacity|rate[\s_-]*limit",
+    re.IGNORECASE,
+)
 
 _CONTEXT_TOKEN_KEYS = (
     "maxContextTokens",
@@ -58,6 +60,9 @@ _WELL_KNOWN_DRIVER_LABELS: dict[str, str] = {
     "tools": "工具声明",
     "mcp tools": "MCP 工具",
     "extensions": "扩展与技能",
+    "plugins": "插件说明",
+    "subagents": "子代理上下文",
+    "flows": "流程配置",
     "rules": "规则配置",
     "user rules": "用户规则",
     "skills": "技能说明",
@@ -72,10 +77,27 @@ _WELL_KNOWN_DRIVER_LABELS: dict[str, str] = {
     "ephemeral_message": "临时系统消息",
     "conversation_history": "历史对话摘要",
     "run_command": "命令执行记录",
+    "read_file": "文件读取内容",
+    "write_file": "文件写入记录",
+    "edit_file": "代码编辑记录",
     "view_file": "文件读取内容",
     "code_action": "代码编辑记录",
     "error_message": "异常报错记录",
 }
+
+
+def strip_token_type_prefix(raw: str) -> str:
+    s = (raw or "").strip()
+    up = s.upper()
+    if up.startswith("TOKEN_GROUP_TYPE_"):
+        return up[17:]
+    if up.startswith("TOKEN_TYPE_"):
+        return up[11:]
+    return s
+
+
+def is_quota_exhausted_text(text: str) -> bool:
+    return bool(text and _QUOTA_EXHAUSTED_RE.search(text))
 
 
 def normalize_tool_key(raw: str) -> str:
@@ -193,27 +215,10 @@ def query_parent_ls_start_ts() -> float:
         return 0.0
 
 
-def scandir_files_sig(dir_str: str, limit: int = 96) -> int:
-    sig = stat_mtime_ns(dir_str)
-    if sig <= 0:
-        return 0
-    try:
-        with os.scandir(dir_str) as it:
-            for idx, e in enumerate(it):
-                if idx >= limit:
-                    break
-                if not e.name.startswith("."):
-                    st = e.stat(follow_symlinks=False)
-                    sig ^= (hash(e.name) & 0x7FFFFFFF) ^ st.st_mtime_ns ^ (st.st_size << 16)
-    except OSError:
-        pass
-    return sig
-
-
 def needs_model_label_refresh(label: str) -> bool:
     s = (label or "").strip()
     up = s.upper()
-    return (not s) or up.startswith("MODEL_PLACEHOLDER_") or up.startswith("MODEL (M")
+    return (not s) or up.startswith("MODEL_PLACEHOLDER_") or up.startswith("MODEL (")
 
 
 def parse_token_count(val: Any) -> int:
@@ -282,12 +287,7 @@ def infer_model_max_tokens(model_str: str, live_max_tokens: Optional[dict[str, i
         for cand in (s, s.upper()):
             if (live_val := live_max_tokens.get(cand)) and live_val > 0:
                 return int(live_val)
-    low = s.lower()
-    if "claude" in low or "gpt" in low:
-        return 200000
-    if "flash" in low or "gemini" in low:
-        return DEFAULT_CONTEXT_MAX_TOKENS
-    return DEFAULT_CONTEXT_MAX_TOKENS
+    return 0
 
 
 def live_tps(ts: Any) -> float:
@@ -320,10 +320,6 @@ def finite_float(val: Any) -> Optional[float]:
         return f if math.isfinite(f) else None
     except (ValueError, TypeError):
         return None
-
-
-def sanitize_fast_io_config(_raw: Any = None, _base: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    return dict(DEFAULT_FAST_IO_CONFIG)
 
 
 def _sanitize_topology_entry(entry: Any) -> Optional[dict[str, Any]]:
@@ -707,8 +703,8 @@ def humanize_context_driver(group: str, name: str) -> str:
         tail = m.group(2).strip()
 
     tail_up = tail.upper()
-    if tail_up.startswith("TOKEN_GROUP_TYPE_"):
-        tail = tail_up[17:].replace("_", " ").strip().title()
+    if tail_up.startswith("TOKEN_GROUP_TYPE_") or tail_up.startswith("TOKEN_TYPE_"):
+        tail = strip_token_type_prefix(tail_up).replace("_", " ").strip().title()
         tail_up = tail.upper()
     elif tail_up.startswith("CORTEX_STEP_TYPE_"):
         tail = tail_up[17:].strip()
@@ -764,22 +760,14 @@ def _gm_key_rank_local(gm_key: str) -> tuple[int, int]:
 
 
 def _unpack_subagent_tuple(u: tuple[Any, ...]) -> tuple[int, int, int, int]:
-    """Unpack 5-tuple into (in_tok, cache_tok, out_tok, think_tok) supporting both native and cache-write layouts."""
+    """Unpack fixed (in_tok, cache_tok, out_tok, think_tok[, resp_tok]) tuple."""
     if len(u) < 3:
         return (0, 0, 0, 0)
     u0 = max(0, to_int_safe(u[0]))
     u1 = max(0, to_int_safe(u[1]))
     u2 = max(0, to_int_safe(u[2]))
-    if len(u) >= 5:
-        u3 = max(0, to_int_safe(u[3]))
-        u4 = max(0, to_int_safe(u[4]))
-        # Detect (in, cache_read, cache_write, out, think) where both out and think exceed cache_write and think <= out
-        if u3 > u2 and u4 > u2 and u4 <= u3:
-            return (u0, u1, u3, u4)
-        return (u0, u1, u2, u3)
-    if len(u) == 4:
-        return (u0, u1, u2, max(0, to_int_safe(u[3])))
-    return (u0, u1, u2, 0)
+    u3 = max(0, to_int_safe(u[3])) if len(u) >= 4 else 0
+    return (u0, u1, u2, u3)
 
 
 def build_subagent_token_usage(
@@ -1202,8 +1190,6 @@ def extract_bg_task_step_indices(idx_key: int, task: dict[str, Any]) -> tuple[in
     for tk in ("stepIndex", "idx"):
         if isinstance(v := task.get(tk), int) and not isinstance(v, bool):
             found.add(v)
-    if not found:
-        found.add(idx_key)
     return tuple(sorted(found))
 
 

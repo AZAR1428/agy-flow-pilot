@@ -847,7 +847,7 @@ namespace AgyFlowPilot
                 bool mmiOk = (mmiSize == 40);
 
                 bool lowMemEnumOk = ((int)CoreWebView2MemoryUsageTargetLevel.Low == 1);
-                bool equalWidthOk = string.Equals(HudWindow.HostVersion, "4.0.0", StringComparison.Ordinal)
+                bool equalWidthOk = string.Equals(HudWindow.HostVersion, "4.1.0", StringComparison.Ordinal)
                     && (HudWindow.DefaultPillLogicalWidth == HudWindow.DefaultStackLogicalWidth)
                     && (HudWindow.DefaultPillLogicalWidth == 388)
                     && (HudWindow.MinPillLogicalWidth == HudWindow.MinStackLogicalWidth)

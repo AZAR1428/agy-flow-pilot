@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Centralized tunables, defaults, and status constants for Flow Pilot v4.0.0."""
+"""Centralized tunables, defaults, and status constants for Flow Pilot v4.1.0."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -39,21 +39,6 @@ class Tunables:
 
     # Prompt cache TTL exemption
     IDLE_CACHE_EXEMPT_SEC: float = 300.0
-    IDLE_CACHE_EXEMPT_BY_PROVIDER: dict[str, float] = field(
-        default_factory=lambda: {
-            "claude": 300.0,
-            "anthropic": 300.0,
-            "sonnet": 300.0,
-            "opus": 300.0,
-            "haiku": 300.0,
-            "gemini": 300.0,
-            "google": 300.0,
-            "flash": 300.0,
-            "openai": 300.0,
-            "gpt": 300.0,
-            "default": 300.0,
-        }
-    )
 
     # Long-think & overthinking detection
     THINK_SILENT_WARN_SEC: float = 15.0
@@ -92,14 +77,6 @@ class Tunables:
     # HUD topology memory limit
     HUD_POSITIONS_BY_TOPOLOGY_MAX: int = 16
 
-    def idle_cache_exempt_sec_for_model(self, model_str: str = "") -> float:
-        low = (model_str or "").strip().lower()
-        if low:
-            for key, sec in self.IDLE_CACHE_EXEMPT_BY_PROVIDER.items():
-                if key != "default" and key in low:
-                    return float(sec)
-        return float(self.IDLE_CACHE_EXEMPT_SEC)
-
 
 TUNABLES = Tunables()
 
@@ -114,19 +91,12 @@ INTENTIONAL_WAIT_TOOLS = frozenset(
         "invoke_subagent",
         "schedule",
         "run_workflow",
-        "ask_permission",
-        "ask_custom_permission",
+        "manage_task",
         "wait",
-        "notify_user",
-        "browser_subagent",
-        "command_status",
         "call_mcp_tool",
         "search_web",
-        "read_url_content",
         "generate_image",
-        "subagent",
         "swarm",
-        "browser",
     }
 )
 
@@ -171,8 +141,6 @@ DEFAULT_HUD_CONFIG: dict[str, Any] = {
     "hiddenIds": [],
     "clearIdleBeforeTs": 0.0,
 }
-
-DEFAULT_FAST_IO_CONFIG: dict[str, Any] = {}
 
 DEFAULT_FAST_IO_STATS: dict[str, Any] = {
     "grepCalls": 0,
