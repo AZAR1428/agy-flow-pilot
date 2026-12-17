@@ -206,7 +206,7 @@ function syncCalmAnimationFreeze() {
   const shouldBeCalm = Boolean(
     document.hidden ||
     isZeroSizeHidden(isHudMode) ||
-    (!state.lastHasLiveStream && state.lastAlertCount === 0)
+    (!state.lastHasLiveStream && state.lastAlertCount === 0 && state.lastWaitingApprovalCount === 0)
   );
   if (shouldBeCalm !== lastCalmClassState) {
     lastCalmClassState = shouldBeCalm;
@@ -1001,10 +1001,10 @@ function renderMultiTasks(payload, opts = {}) {
   syncTickTimer();
   syncCalmAnimationFreeze();
   dataStore.refreshPollInterval();
-  dataStore.syncStreamParams();
+  const streamReconnected = dataStore.syncStreamParams();
   scheduleHudResize();
 
-  if (dataStore.isCompactPayload() && !shouldRequestCompact()) {
+  if (!streamReconnected && dataStore.isCompactPayload() && !shouldRequestCompact()) {
     dataStore.pollNow(true);
   }
 }

@@ -165,21 +165,30 @@ class JsonPatchPublisher:
         self,
         ring_size: int = TUNABLES.SSE_RING_BUFFER_SIZE,
         max_patch_ratio: float = TUNABLES.SSE_PATCH_MAX_RATIO,
+        max_modes: int = 16,
     ) -> None:
         self._lock = threading.Lock()
         self._ring_size = max(2, int(ring_size))
         self._max_patch_ratio = float(max_patch_ratio)
-        self._buffers: dict[str, OrderedDict[int, tuple[dict[str, Any], int]]] = {}
+        self._max_modes = max(4, int(max_modes))
+        self._buffers: OrderedDict[str, OrderedDict[int, tuple[dict[str, Any], int]]] = OrderedDict()
 
     def record(self, mode: str, rev: int, doc: dict[str, Any]) -> int:
         raw_len = len(json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         snap = copy.deepcopy(doc)
         with self._lock:
-            ring = self._buffers.setdefault(mode, OrderedDict())
+            ring = self._buffers.get(mode)
+            if ring is None:
+                ring = OrderedDict()
+                self._buffers[mode] = ring
+            else:
+                self._buffers.move_to_end(mode)
             ring[int(rev)] = (snap, raw_len)
             ring.move_to_end(int(rev))
             while len(ring) > self._ring_size:
                 ring.popitem(last=False)
+            while len(self._buffers) > self._max_modes:
+                self._buffers.popitem(last=False)
         return raw_len
 
     def has_rev(self, mode: str, rev: int) -> bool:

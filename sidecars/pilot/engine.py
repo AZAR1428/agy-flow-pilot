@@ -181,6 +181,9 @@ class FlowPilotEngine:
         self._ls_client = LSClient(self.ls_address, self.csrf_token, self._stop_event)
         self._schema_canary = SchemaCanary()
         self._jetbox_connected = False
+        self._jetbox_expect_initial = False
+        self._jetbox_disconnected_at = 0.0
+        self._jetbox_summaries: dict[str, dict[str, Any]] = {}
         self._jetbox_stream = JetboxSummaryStream(
             ls_client=self._ls_client,
             stop_event=self._stop_event,
@@ -1124,6 +1127,11 @@ class FlowPilotEngine:
         with self._lock:
             changed = self._jetbox_connected != connected
             self._jetbox_connected = connected
+            if connected:
+                self._jetbox_expect_initial = True
+                self._jetbox_disconnected_at = 0.0
+            elif changed:
+                self._jetbox_disconnected_at = time.time()
             if changed:
                 self._bump_rev_locked()
         if not connected:
@@ -1142,20 +1150,41 @@ class FlowPilotEngine:
         now_override: Optional[float] = None,
     ) -> None:
         now = float(now_override) if now_override is not None else time.time()
-        with self._lock:
-            merged: dict[str, Any] = {k: dict(v) for k, v in self._trajectories.items() if isinstance(v, dict)}
         explicitly_removed: set[str] = set()
-        for d_cid in deletes:
-            dc = (d_cid or "").strip()
-            if dc:
-                merged.pop(dc, None)
-                explicitly_removed.add(dc)
+        clean_updates: dict[str, dict[str, Any]] = {}
         for u_cid, u_sum in updates.items():
             if not isinstance(u_cid, str) or not u_cid.strip():
                 continue
             self._schema_canary.observe_trajectory_summary(u_cid, u_sum)
             if isinstance(u_sum, dict):
-                merged[u_cid] = dict(u_sum)
+                clean_updates[u_cid] = dict(u_sum)
+        clean_deletes: list[str] = []
+        for d_cid in deletes:
+            dc = (d_cid or "").strip()
+            if dc:
+                clean_deletes.append(dc)
+                explicitly_removed.add(dc)
+
+        with self._lock:
+            is_initial_snapshot = bool(self._jetbox_expect_initial and clean_updates and not clean_deletes)
+            if self._jetbox_expect_initial and (clean_updates or clean_deletes):
+                self._jetbox_expect_initial = False
+            if is_initial_snapshot:
+                prev_jb_cids = set(self._jetbox_summaries.keys())
+                if prev_jb_cids:
+                    explicitly_removed.update(prev_jb_cids - set(clean_updates.keys()))
+                self._jetbox_summaries = {k: dict(v) for k, v in clean_updates.items()}
+            else:
+                for dc in clean_deletes:
+                    self._jetbox_summaries.pop(dc, None)
+                for u_cid, u_sum in clean_updates.items():
+                    self._jetbox_summaries[u_cid] = dict(u_sum)
+            merged: dict[str, Any] = {k: dict(v) for k, v in self._trajectories.items() if isinstance(v, dict)}
+            for k, v in self._jetbox_summaries.items():
+                merged[k] = dict(v)
+            for dc in explicitly_removed:
+                merged.pop(dc, None)
+
         self._reconcile_summaries_snapshot(
             merged,
             now=now,
@@ -1254,6 +1283,29 @@ class FlowPilotEngine:
         now = float(now_override) if now_override is not None else time.time()
         with self._lock:
             self._traj_fail_streak = 0
+            jb_use_mirror = bool(
+                self._jetbox_summaries
+                and (
+                    self._jetbox_connected
+                    or (self._jetbox_disconnected_at > 0.0 and (now - self._jetbox_disconnected_at) < 30.0)
+                )
+            )
+            jb_base = {k: dict(v) for k, v in self._jetbox_summaries.items()} if jb_use_mirror else {}
+        if jb_use_mirror:
+            merged: dict[str, Any] = jb_base
+            for cid, s in raw_summaries.items():
+                if not isinstance(s, dict):
+                    continue
+                prev = merged.get(cid)
+                if isinstance(prev, dict):
+                    comb = dict(prev)
+                    comb.update(s)
+                    if not comb.get("summary") and prev.get("summary"):
+                        comb["summary"] = prev["summary"]
+                    merged[cid] = comb
+                else:
+                    merged[cid] = dict(s)
+            raw_summaries = merged
         return self._reconcile_summaries_snapshot(raw_summaries, now=now, from_full_poll=True)
 
     def _reconcile_summaries_snapshot(
@@ -1422,6 +1474,9 @@ class FlowPilotEngine:
 
             for alive_cid in clean_summaries:
                 self._removed_cids.pop(alive_cid, None)
+            if explicitly_removed:
+                for ec in explicitly_removed:
+                    self._jetbox_summaries.pop(ec, None)
             self._known_cids = set(clean_summaries.keys())
             self._trajectories = clean_summaries
             if from_full_poll or self._last_trajectories_sync_at <= 0.0:
@@ -2956,11 +3011,11 @@ class FlowPilotEngine:
         term_reason: str,
         in_roster: bool = False,
     ) -> bool:
-        if in_roster:
-            return True
         sub_mod = parse_iso_ts(str(summary.get("lastModifiedTime") or summary.get("createdTime") or ""))
         if sub_mod <= 0.0 or sub_mod < (self._ls_start_ts - 2.0):
             return False
+        if in_roster:
+            return True
         parked_on_swarm_wait = "TERMINAL_CUSTOM_HOOK" in (term_reason or "").upper()
         if not parked_on_swarm_wait and sub_rt is not None and sub_rt.steps_by_idx:
             last_idx = max(sub_rt.steps_by_idx.keys())

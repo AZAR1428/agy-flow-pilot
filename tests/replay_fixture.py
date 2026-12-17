@@ -329,6 +329,7 @@ def test_parallel_and_subagent_waiting_approval(cases: dict) -> None:
             sub_idle_roster_cid = "sub-idle-03"
             sub_killed_cid = "sub-killed-04"
             sub_quota_cid = "sub-quota-05"
+            sub_fresh_roster_cid = "sub-idle-fresh-06"
 
             swarm_dir = app_root / "brain" / root_cid / ".system_generated" / "swarm"
             swarm_dir.mkdir(parents=True)
@@ -340,6 +341,7 @@ def test_parallel_and_subagent_waiting_approval(cases: dict) -> None:
                             "builder": {"conversation_id": sub_wait_cid, "roster_name": "builder", "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": False},
                             "runner": {"conversation_id": sub_run_cid, "roster_name": "runner", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": False},
                             "sleeper": {"conversation_id": sub_idle_roster_cid, "roster_name": "sleeper", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": False},
+                            "fresh_sleeper": {"conversation_id": sub_fresh_roster_cid, "roster_name": "fresh_sleeper", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": False},
                             "ghost": {"conversation_id": sub_killed_cid, "roster_name": "ghost", "role": "worker", "phase": "KILLED", "killed": True},
                         },
                     }
@@ -347,7 +349,7 @@ def test_parallel_and_subagent_waiting_approval(cases: dict) -> None:
                 encoding="utf-8",
             )
             # Create dummy DB files so conversations are not considered removed
-            for c in (root_cid, sub_wait_cid, sub_run_cid, sub_idle_roster_cid, sub_killed_cid, sub_quota_cid):
+            for c in (root_cid, sub_wait_cid, sub_run_cid, sub_idle_roster_cid, sub_fresh_roster_cid, sub_killed_cid, sub_quota_cid):
                 (app_root / "conversations" / f"{c}.db").write_bytes(b"")
 
             eng._ls_start_ts = t_now - 10.0  # sleeper modified way before LS start
@@ -385,6 +387,12 @@ def test_parallel_and_subagent_waiting_approval(cases: dict) -> None:
                     "lastModifiedTime": "2026-12-10T12:00:00Z",
                     "trajectoryMetadata": {"rootConversationId": root_cid, "parentConversationId": root_cid, "nestingDepth": 1, "subagentSpec": {"typeName": "worker"}},
                 },
+                sub_fresh_roster_cid: {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 2,
+                    "lastModifiedTime": "2026-12-10T13:00:02Z",
+                    "trajectoryMetadata": {"rootConversationId": root_cid, "parentConversationId": root_cid, "nestingDepth": 1, "subagentSpec": {"typeName": "worker"}},
+                },
                 sub_killed_cid: {
                     "status": "CASCADE_RUN_STATUS_IDLE",
                     "stepCount": 2,
@@ -412,7 +420,8 @@ def test_parallel_and_subagent_waiting_approval(cases: dict) -> None:
             assert subs_by_id[sub_wait_cid]["name"] == "builder" and subs_by_id[sub_wait_cid]["isWaitingApproval"] is True
             assert subs_by_id[sub_wait_cid]["waitingApprovalTool"] == "run_command"
             assert subs_by_id[sub_run_cid]["state"] == "running", "Active RUNNING worker must not be overwritten by members.json wake_mode"
-            assert subs_by_id[sub_idle_roster_cid]["state"] == "waiting", "Un-killed roster IDLE worker must bypass _ls_start_ts gate"
+            assert sub_idle_roster_cid not in subs_by_id, "Pre-restart stale roster IDLE worker must not resurrect across LS restart"
+            assert subs_by_id[sub_fresh_roster_cid]["state"] == "waiting", "Same-session un-killed roster IDLE worker must stay waiting"
             assert subs_by_id[sub_quota_cid]["hasError"] is True and subs_by_id[sub_quota_cid]["errorReason"] == "配额耗尽"
         finally:
             for k, v in old_env.items():
@@ -536,6 +545,355 @@ def test_fast_io_mcp_uri_and_rg() -> None:
             os.environ["FAST_IO_DISABLE_RG"] = old_dis
 
 
+def test_jetbox_partial_getall_merge_and_delete() -> None:
+    from engine import FlowPilotEngine
+
+    t_now = 1796908800.0
+    with tempfile.TemporaryDirectory() as td:
+        app_root = pathlib.Path(td) / "appdata"
+        pd_dir = pathlib.Path(td) / "plugin_data"
+        (app_root / "conversations").mkdir(parents=True)
+        (pd_dir / "state").mkdir(parents=True)
+
+        old_env = {k: os.environ.get(k) for k in ("ANTIGRAVITY_APP_DATA_DIR", "PLUGIN_DATA", "ANTIGRAVITY_LS_ADDRESS")}
+        os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(app_root)
+        os.environ["PLUGIN_DATA"] = str(pd_dir)
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:1"
+        try:
+            eng = FlowPilotEngine()
+            jb_only_cids = [f"conv-jb-{i:02d}" for i in range(10)]
+            shared_cid = "conv-shared-01"
+            mem_only_cid = "conv-mem-only-01"
+
+            for c in jb_only_cids + [shared_cid, mem_only_cid]:
+                (app_root / "conversations" / f"{c}.db").write_bytes(b"db")
+                (pd_dir / "state" / f"{c}.json").write_text("{}", encoding="utf-8")
+
+            eng.config["hud"]["pinnedIds"] = ["conv-jb-03"]
+
+            # 1) Jetbox Frame 0 pushes 11 trajectories
+            jb_frame0 = {
+                c: {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 3,
+                    "lastModifiedTime": "2026-12-10T12:55:00Z",
+                    "summary": f"Title {c}",
+                    "hasActivity": False,
+                }
+                for c in jb_only_cids
+            }
+            jb_frame0[shared_cid] = {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "stepCount": 4,
+                "lastModifiedTime": "2026-12-10T12:59:00Z",
+                "summary": "Shared Title",
+                "hasActivity": True,
+            }
+            eng._on_jetbox_state_change(True)
+            eng._apply_jetbox_summaries_frame(jb_frame0, [], now_override=t_now)
+            assert len(eng._trajectories) == 11
+
+            # 2) Fallback GetAllCascadeTrajectories returns only 2 in-memory cascades
+            eng.rpc_call = lambda m, b, timeout=2.2, allow_retry=True: (  # type: ignore[method-assign]
+                {
+                    "trajectorySummaries": {
+                        shared_cid: {
+                            "status": "CASCADE_RUN_STATUS_RUNNING",
+                            "stepCount": 9,
+                            "lastModifiedTime": "2026-12-10T13:00:00Z",
+                            "summary": "",
+                        },
+                        mem_only_cid: {
+                            "status": "CASCADE_RUN_STATUS_RUNNING",
+                            "stepCount": 1,
+                            "lastModifiedTime": "2026-12-10T13:00:00Z",
+                            "summary": "Ephemeral Mem Task",
+                        },
+                    }
+                }
+                if m == "GetAllCascadeTrajectories"
+                else {}
+            )
+            assert eng._sync_trajectories_inner(now_override=t_now + 1.0) is True
+            for c in jb_only_cids:
+                assert c in eng._trajectories, f"Jetbox-only conversation {c} was purged by partial GetAll poll"
+            assert shared_cid in eng._trajectories
+            assert eng._trajectories[shared_cid]["stepCount"] == 9
+            assert eng._trajectories[shared_cid]["hasActivity"] is True
+            assert eng._trajectories[shared_cid]["summary"] == "Shared Title"
+            assert mem_only_cid in eng._trajectories
+            assert "conv-jb-03" in eng.config["hud"]["pinnedIds"], "Pinned Jetbox-only conversation lost pin"
+            assert not eng._removed_cids, f"Unexpected removed CIDs: {eng._removed_cids}"
+            assert (pd_dir / "state" / "conv-jb-03.json").is_file(), "Disk state cache for Jetbox-only CID was unlinked"
+
+            # 3) Transient disconnect (<30s) during reconnect must also preserve Jetbox mirror
+            eng._on_jetbox_state_change(False)
+            eng._jetbox_disconnected_at = t_now + 2.0
+            assert eng._sync_trajectories_inner(now_override=t_now + 3.0) is True
+            assert "conv-jb-03" in eng._trajectories
+
+            # 4) Explicit Jetbox delete purges target cleanly
+            eng._on_jetbox_state_change(True)
+            eng._apply_jetbox_summaries_frame({}, ["conv-jb-03"], now_override=t_now + 4.0)
+            assert "conv-jb-03" not in eng._trajectories
+            assert "conv-jb-03" not in eng._jetbox_summaries
+            assert "conv-jb-03" in eng._removed_cids
+            assert "conv-jb-03" not in eng.config["hud"]["pinnedIds"]
+            assert not (pd_dir / "state" / "conv-jb-03.json").is_file()
+
+            # 5) Reconnect Frame 0 omitting conv-jb-09 cleans it up
+            eng._on_jetbox_state_change(True)
+            reconnect_frame = {k: v for k, v in jb_frame0.items() if k not in ("conv-jb-03", "conv-jb-09")}
+            eng._apply_jetbox_summaries_frame(reconnect_frame, [], now_override=t_now + 5.0)
+            assert "conv-jb-09" not in eng._trajectories
+            assert "conv-jb-09" not in eng._jetbox_summaries
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def test_swarm_roster_ls_start_ts_guard() -> None:
+    from engine import FlowPilotEngine
+
+    with tempfile.TemporaryDirectory() as td:
+        old_pd = os.environ.get("PLUGIN_DATA")
+        os.environ["PLUGIN_DATA"] = td
+        try:
+            eng = FlowPilotEngine()
+            eng._ls_start_ts = 1796908800.0  # 2026-12-10T13:20:00Z
+            stale_sum = {"lastModifiedTime": "2026-11-10T10:00:00Z"}
+            empty_sum = {"lastModifiedTime": ""}
+            fresh_sum = {"lastModifiedTime": "2026-12-10T13:20:05Z"}
+
+            assert eng._is_waiting_swarm_worker_locked(None, stale_sum, "EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK", in_roster=True) is False
+            assert eng._is_waiting_swarm_worker_locked(None, empty_sum, "", in_roster=True) is False
+            assert eng._is_waiting_swarm_worker_locked(None, fresh_sum, "", in_roster=True) is True
+            assert eng._is_waiting_swarm_worker_locked(None, fresh_sum, "EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK", in_roster=False) is True
+            assert eng._is_waiting_swarm_worker_locked(None, stale_sum, "EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK", in_roster=False) is False
+        finally:
+            if old_pd is None:
+                os.environ.pop("PLUGIN_DATA", None)
+            else:
+                os.environ["PLUGIN_DATA"] = old_pd
+
+
+def test_stream_executor_metadatas_update_and_canary() -> None:
+    from backend.reducer import distill_large_update_dict, extract_latest_executor_metadata
+    from backend.schema_canary import SchemaCanary
+    from engine import FlowPilotEngine
+
+    frame = {
+        "conversationId": "conv-exec-meta-01",
+        "trajectoryId": "traj-exec-meta-01",
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+        "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+        "executorMetadata": {},
+        "artifactSnapshotsUpdate": {"totalLength": 0},
+        "accumulatedSectionsUpdate": {"totalLength": 1},
+        "turnsUpdate": {"totalLength": 2},
+        "mainTrajectoryUpdate": {
+            "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+            "metadata": {"workspaceUris": []},
+            "lastStepType": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "executorMetadatasUpdate": {
+                "totalLength": 6,
+                "indices": [0, 5, 2],
+                "executorMetadatas": [
+                    {
+                        "terminationReason": "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+                        "cascadeConfig": {"plannerConfig": {"modelName": "Older Model"}},
+                    },
+                    {
+                        "terminationReason": "EXECUTOR_TERMINATION_REASON_RESOURCE_EXHAUSTED",
+                        "cascadeConfig": {
+                            "plannerConfig": {"modelName": "Latest Model Alpha", "planModel": "model-alpha"},
+                            "declarativeMixinConfig": {"hugePayload": "x" * 1024},
+                        },
+                    },
+                    {
+                        "terminationReason": "EXECUTOR_TERMINATION_REASON_COMPLETED",
+                        "cascadeConfig": {"plannerConfig": {"modelName": "Middle Model"}},
+                    },
+                ],
+            },
+        },
+    }
+
+    latest = extract_latest_executor_metadata(frame)
+    assert isinstance(latest, dict)
+    assert latest["terminationReason"] == "EXECUTOR_TERMINATION_REASON_RESOURCE_EXHAUSTED"
+
+    distilled = distill_large_update_dict(frame, is_initial_snapshot=True)
+    assert distilled.get("executorMetadata", {}).get("terminationReason") == "EXECUTOR_TERMINATION_REASON_RESOURCE_EXHAUSTED"
+    assert distilled.get("executorMetadata", {}).get("cascadeConfig", {}).get("plannerConfig", {}).get("modelName") == "Latest Model Alpha"
+    assert "declarativeMixinConfig" not in distilled.get("executorMetadata", {}).get("cascadeConfig", {})
+    assert "executorMetadatasUpdate" not in distilled.get("mainTrajectoryUpdate", {})
+
+    canary = SchemaCanary()
+    canary.observe_agent_update(frame)
+    assert canary.snapshot(jetbox_active=True)["degraded"] is False, f"Unexpected canary warning: {canary.snapshot()}"
+
+    bad_canary = SchemaCanary()
+    bad_canary.observe_agent_update(
+        {
+            "conversationId": "conv-bad-01",
+            "accumulatedSectionsUpdate": "bad-str",
+            "mainTrajectoryUpdate": {"executorMetadatasUpdate": ["bad-list"]},
+        }
+    )
+    bad_snap = bad_canary.snapshot()
+    assert bad_snap["degraded"] is True
+    assert "unexpected_accumulatedSectionsUpdate_type" in bad_snap["warnings"]
+    assert "unexpected_executorMetadatasUpdate_type" in bad_snap["warnings"]
+
+    with tempfile.TemporaryDirectory() as td:
+        old_pd = os.environ.get("PLUGIN_DATA")
+        os.environ["PLUGIN_DATA"] = td
+        try:
+            eng = FlowPilotEngine()
+            eng._apply_agent_state_update("conv-exec-meta-01", frame, is_initial_snapshot=True, now_override=1796908800.0)
+            rt = eng._runtimes["conv-exec-meta-01"]
+            assert rt.latest_termination_reason == "EXECUTOR_TERMINATION_REASON_RESOURCE_EXHAUSTED"
+            assert rt.model_name == "Latest Model Alpha"
+            assert rt.model_id == "model-alpha"
+        finally:
+            if old_pd is None:
+                os.environ.pop("PLUGIN_DATA", None)
+            else:
+                os.environ["PLUGIN_DATA"] = old_pd
+
+
+def test_sse_since_rev_and_hint_cid_isolation() -> None:
+    import http.client
+    import threading
+    from backend.sse_publisher import JsonPatchPublisher, apply_json_patch
+    from engine import FlowPilotEngine
+    from server import _ReusableThreadingHTTPServer, make_handler
+
+    # 1) Verify JsonPatchPublisher bounds distinct mode keys (LRU eviction)
+    lru_pub = JsonPatchPublisher(ring_size=4, max_modes=4)
+    for i in range(8):
+        lru_pub.record(f"full:cid-{i}", 1, {"rev": 1, "id": i})
+    assert len(lru_pub._buffers) == 4
+    assert lru_pub.has_rev("full:cid-7", 1) is True
+    assert lru_pub.has_rev("full:cid-0", 1) is False
+
+    # 2) Verify /api/events ?sinceRev= patch + hintConversationId ring-buffer isolation over real loopback HTTP
+    with tempfile.TemporaryDirectory() as td:
+        app_root = pathlib.Path(td) / "appdata"
+        pd_dir = pathlib.Path(td) / "plugin_data"
+        (app_root / "conversations").mkdir(parents=True)
+        pd_dir.mkdir(parents=True)
+
+        old_env = {k: os.environ.get(k) for k in ("ANTIGRAVITY_APP_DATA_DIR", "PLUGIN_DATA", "ANTIGRAVITY_LS_ADDRESS")}
+        os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(app_root)
+        os.environ["PLUGIN_DATA"] = str(pd_dir)
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = ""
+        srv = None
+        t = None
+        try:
+            eng = FlowPilotEngine()
+            for c in ("conv-sse-a", "conv-sse-b"):
+                (app_root / "conversations" / f"{c}.db").write_bytes(b"db")
+            eng._trajectories = {
+                "conv-sse-a": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "stepCount": 3,
+                    "lastModifiedTime": "2026-12-10T13:00:00Z",
+                    "annotations": {"title": "SSE Task A"},
+                },
+                "conv-sse-b": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 2,
+                    "lastModifiedTime": "2026-12-10T12:59:00Z",
+                    "annotations": {"title": "SSE Task B"},
+                },
+            }
+            eng._last_trajectories_sync_at = 1796908800.0
+            eng._poller_started = True
+            eng.bump_rev()
+
+            pub = JsonPatchPublisher(ring_size=8, max_modes=8)
+            handler_cls = make_handler(eng, "", [None], [None], patch_publisher=pub)
+            srv = _ReusableThreadingHTTPServer(("127.0.0.1", 0), handler_cls, engine=eng)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            def _get_json(path: str) -> dict:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    assert resp.status == 200
+                    return json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            def _read_first_sse(path: str) -> tuple[str, dict]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    assert resp.status == 200
+                    ev_name = ""
+                    ev_data = ""
+                    while True:
+                        raw_line = resp.readline()
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            if ev_name and ev_data:
+                                break
+                            continue
+                        if line.startswith("event:"):
+                            ev_name = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:"):
+                            ev_data = line.split(":", 1)[1].strip()
+                    return ev_name, json.loads(ev_data)
+                finally:
+                    conn.close()
+
+            snap1 = _get_json("/api/tasks?compact=0")
+            rev1 = int(snap1["rev"])
+            _get_json("/api/tasks?compact=0&hintConversationId=conv-sse-a")
+            assert pub.has_rev("full", rev1) is True
+            assert pub.has_rev("full:conv-sse-a", rev1) is True
+            assert pub.has_rev("full:conv-sse-b", rev1) is False
+
+            # Advance rev with a small state change so patch < 65% of full snapshot
+            eng._trajectories["conv-sse-a"]["stepCount"] = 4
+            eng.bump_rev()
+
+            ev_name, ev_payload = _read_first_sse(f"/api/events?compact=0&sinceRev={rev1}")
+            assert ev_name == "patch", f"Expected SSE patch via ?sinceRev=, got {ev_name}"
+            assert ev_payload["baseRev"] == rev1
+            reconstructed = apply_json_patch(snap1, ev_payload["ops"])
+            assert reconstructed["rev"] == ev_payload["rev"]
+
+            # Isolated hintConversationId without rev1 in its own buffer must receive a full snapshot
+            ev_iso_name, ev_iso_payload = _read_first_sse(
+                f"/api/events?compact=0&hintConversationId=conv-sse-b&sinceRev={rev1}"
+            )
+            assert ev_iso_name == "snapshot", f"Expected full snapshot for isolated hintConversationId, got {ev_iso_name}"
+            assert "tasks" in ev_iso_payload
+        finally:
+            if srv is not None:
+                srv.stop()
+            if t is not None:
+                t.join(timeout=2.0)
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 def main() -> int:
     cases = _load_fixtures()["cases"]
     tests = [
@@ -550,6 +908,10 @@ def main() -> int:
         ("parallel_and_subagent_waiting_approval", lambda: test_parallel_and_subagent_waiting_approval(cases)),
         ("protocol_alignment_bg_idx_token_type_and_placeholder_guard", lambda: test_protocol_alignment_bg_idx_token_type_and_placeholder_guard(cases)),
         ("fast_io_mcp_uri_and_rg", lambda: test_fast_io_mcp_uri_and_rg()),
+        ("jetbox_partial_getall_merge_and_delete", lambda: test_jetbox_partial_getall_merge_and_delete()),
+        ("swarm_roster_ls_start_ts_guard", lambda: test_swarm_roster_ls_start_ts_guard()),
+        ("stream_executor_metadatas_update_and_canary", lambda: test_stream_executor_metadatas_update_and_canary()),
+        ("sse_since_rev_and_hint_cid_isolation", lambda: test_sse_since_rev_and_hint_cid_isolation()),
     ]
     passed = 0
     for name, fn in tests:

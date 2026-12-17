@@ -358,7 +358,7 @@ def make_handler(
 
                 try:
                     payload = _build_tasks_payload(compact_mode, hint_cid)
-                    mode_key = "compact" if compact_mode else "full"
+                    mode_key = f"{'compact' if compact_mode else 'full'}:{hint_cid}" if hint_cid else ("compact" if compact_mode else "full")
                     publisher.record(mode_key, int(payload.get("rev") or 0), payload)
                     self._send_json(200, payload)
                 except Exception as exc:
@@ -372,7 +372,7 @@ def make_handler(
                     return
                 compact_mode = (qs.get("compact", ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
                 hint_cid = (qs["hintConversationId"][0] or "").strip() if "hintConversationId" in qs else ""
-                mode_key = "compact" if compact_mode else "full"
+                mode_key = f"{'compact' if compact_mode else 'full'}:{hint_cid}" if hint_cid else ("compact" if compact_mode else "full")
 
                 last_event_id_hdr = (self.headers.get("Last-Event-ID") or "").strip()
                 client_rev_init: Optional[int] = None
@@ -396,16 +396,17 @@ def make_handler(
                     payload0 = _build_tasks_payload(compact_mode, hint_cid)
                     cur_payload_rev = int(payload0.get("rev") or engine.get_rev())
                     last_engine_rev = engine.get_rev()
-                    # Emit full snapshot on fresh connect; emit patch on reconnect only when Last-Event-ID is in ring buffer
+                    # Emit full snapshot on fresh connect; emit patch on reconnect when Last-Event-ID or validated ?sinceRev= is in ring buffer
                     ev0 = publisher.publish(
                         mode_key,
                         cur_payload_rev,
                         payload0,
-                        client_rev=(client_rev_init if (last_event_id_hdr and client_rev_init != cur_payload_rev) else None),
+                        client_rev=(client_rev_init if (client_rev_init is not None and client_rev_init != cur_payload_rev) else None),
                     )
                     self.wfile.write(publisher.format_sse_event(ev0))
                     self.wfile.flush()
                     last_sent_rev = cur_payload_rev
+                    last_write_mono = time.monotonic()
 
                     while not getattr(srv, "_sse_closing", False) and not engine._stop_event.is_set():
                         peer_coord = peer_coord_ref[0]
@@ -422,6 +423,7 @@ def make_handler(
                         if hud_mgr is not None:
                             hud_mgr.sync_running_rev()
                             new_engine_rev = engine.get_rev()
+                        wrote_data = False
                         if new_engine_rev != last_engine_rev or has_peers:
                             last_engine_rev = new_engine_rev
                             payload = _build_tasks_payload(compact_mode, hint_cid)
@@ -431,12 +433,12 @@ def make_handler(
                                 self.wfile.write(publisher.format_sse_event(ev))
                                 self.wfile.flush()
                                 last_sent_rev = cur_rev
-                            elif not has_peers:
-                                self.wfile.write(b": keepalive\n\n")
-                                self.wfile.flush()
-                        else:
+                                last_write_mono = time.monotonic()
+                                wrote_data = True
+                        if not wrote_data and (not has_peers or (time.monotonic() - last_write_mono) >= 12.0):
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
+                            last_write_mono = time.monotonic()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
                 finally:

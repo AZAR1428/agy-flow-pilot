@@ -63,6 +63,7 @@ SUMMARY_CORE_FIELDS = (
 KNOWN_AGENT_UPDATE_FIELDS = frozenset(
     {
         "conversationId",
+        "trajectoryId",
         "status",
         "executorLoopStatus",
         "executableStatus",
@@ -73,6 +74,9 @@ KNOWN_AGENT_UPDATE_FIELDS = frozenset(
         "compactionInfo",
         "backgroundTasksUpdate",
         "mainTrajectoryUpdate",
+        "artifactSnapshotsUpdate",
+        "accumulatedSectionsUpdate",
+        "turnsUpdate",
         "waitingSteps",
     }
 )
@@ -83,6 +87,10 @@ KNOWN_MAIN_TRAJECTORY_UPDATE_FIELDS = frozenset(
         "generatorMetadatasUpdate",
         "generatorMetadataUpdate",
         "generatorMetadata",
+        "executorMetadatasUpdate",
+        "trajectoryType",
+        "metadata",
+        "lastStepType",
         "accumulatedSectionsUpdate",
         "turnsUpdate",
     }
@@ -122,14 +130,15 @@ class SchemaCanary:
                 short = short_run_status(raw)
                 if short not in KNOWN_RUN_STATUSES:
                     self._record(f"unknown_{field}:{raw.strip()[:64]}")
-        if "executionStatus" in upd and upd["executionStatus"] is not None and not isinstance(upd["executionStatus"], dict):
-            self._record("unexpected_executionStatus_type")
+        for opt_top_dict in ("executionStatus", "accumulatedSectionsUpdate", "turnsUpdate", "artifactSnapshotsUpdate"):
+            if opt_top_dict in upd and upd[opt_top_dict] is not None and not isinstance(upd[opt_top_dict], dict):
+                self._record(f"unexpected_{opt_top_dict}_type")
         if "mainTrajectoryUpdate" in upd and upd["mainTrajectoryUpdate"] is not None:
             mtu = upd["mainTrajectoryUpdate"]
             if not isinstance(mtu, dict):
                 self._record("unexpected_mainTrajectoryUpdate_type")
                 return
-            for opt_dict_field in ("accumulatedSectionsUpdate", "turnsUpdate"):
+            for opt_dict_field in ("executorMetadatasUpdate", "accumulatedSectionsUpdate", "turnsUpdate"):
                 if opt_dict_field in mtu and mtu[opt_dict_field] is not None and not isinstance(mtu[opt_dict_field], dict):
                     self._record(f"unexpected_{opt_dict_field}_type")
             su = mtu.get("stepsUpdate")

@@ -314,6 +314,7 @@ export function createDataStore({
   let fastPollBoostUntil = 0;
   let lastPollCompletedAt = 0;
   let earliestRecentExpireAtMs = 0;
+  let lastPayloadSig = "";
 
   const SSE_REV_COALESCE_MS = 250;
 
@@ -357,13 +358,20 @@ export function createDataStore({
     const tok = getAuthToken();
     if (tok) parts.push(`token=${encodeURIComponent(tok)}`);
     if (query) parts.push(query);
-    if (currentRev !== null && canonicalPayload !== null && lastPayloadCompact === wantCompact) {
+    const curSig = `${wantCompact ? 1 : 0}:${hintCid}`;
+    if (
+      currentRev !== null &&
+      canonicalPayload !== null &&
+      lastPayloadCompact === wantCompact &&
+      (!lastPayloadSig || lastPayloadSig === curSig)
+    ) {
       parts.push(`sinceRev=${encodeURIComponent(String(currentRev))}`);
     }
     return {
       url: parts.length ? `/api/events?${parts.join("&")}` : "/api/events",
-      sig: `${wantCompact ? 1 : 0}:${hintCid}`,
+      sig: curSig,
       wantCompact,
+      hintCid,
     };
   }
 
@@ -449,20 +457,28 @@ export function createDataStore({
     }, delay);
   }
 
-  function handleIncomingCanonicalPayload(data, wantCompact, source) {
+  function handleIncomingCanonicalPayload(data, wantCompact, source, hintCid = "") {
     if (!data || typeof data !== "object") return;
     const nextCompact = Boolean(data.compact !== undefined ? data.compact : wantCompact);
+    const nextSig = `${nextCompact ? 1 : 0}:${String(hintCid || "").trim()}`;
     const prevCompact = lastPayloadCompact;
+    const prevPayload = canonicalPayload;
+    const prevRev = currentRev;
+    const prevSig = lastPayloadSig;
     lastPayloadCompact = nextCompact;
+    lastPayloadSig = nextSig;
+    canonicalPayload = data;
+    if (data.rev !== undefined && data.rev !== null) {
+      currentRev = data.rev;
+    }
     try {
       if (typeof onPayload === "function") onPayload(data, { source });
     } catch (renderErr) {
       lastPayloadCompact = prevCompact;
+      lastPayloadSig = prevSig;
+      canonicalPayload = prevPayload;
+      currentRev = prevRev;
       throw renderErr;
-    }
-    canonicalPayload = data;
-    if (data.rev !== undefined && data.rev !== null) {
-      currentRev = data.rev;
     }
     stackDomDirty = false;
     lastPollCompletedAt = Date.now();
@@ -476,7 +492,7 @@ export function createDataStore({
       clearTimeout(sseReconnectTimerId);
       sseReconnectTimerId = null;
     }
-    const { url, sig, wantCompact } = buildEventsUrl();
+    const { url, sig, wantCompact, hintCid } = buildEventsUrl();
     let es;
     try {
       es = new EventSource(url);
@@ -507,7 +523,7 @@ export function createDataStore({
       try {
         const parsed = ev && ev.data ? JSON.parse(ev.data) : null;
         if (parsed && typeof parsed === "object") {
-          handleIncomingCanonicalPayload(parsed, wantCompact, "snapshot");
+          handleIncomingCanonicalPayload(parsed, wantCompact, "snapshot", hintCid);
           if (!pollInFlight) scheduleNextPoll(pollIntervalMs);
         }
       } catch (_) {
@@ -539,7 +555,7 @@ export function createDataStore({
         if (parsed.rev !== undefined && parsed.rev !== null) {
           patched.rev = parsed.rev;
         }
-        handleIncomingCanonicalPayload(patched, lastPayloadCompact, "patch");
+        handleIncomingCanonicalPayload(patched, lastPayloadCompact, "patch", hintCid);
         if (!pollInFlight) scheduleNextPoll(pollIntervalMs);
       } catch (_) {
         pollNow(true);
@@ -582,13 +598,15 @@ export function createDataStore({
   }
 
   function syncStreamParams() {
-    if (paused || (typeof isSleeping === "function" && isSleeping())) return;
+    if (paused || (typeof isSleeping === "function" && isSleeping())) return false;
     const { sig } = buildEventsUrl();
     if (sseSource && sseParamsSig && sseParamsSig !== sig) {
       closeEventStream();
       sseBackoffMs = SSE_BACKOFF_MIN_MS;
       connectEventStream();
+      return true;
     }
+    return false;
   }
 
   async function pollNow(forceFull = false) {
@@ -610,7 +628,7 @@ export function createDataStore({
       forceFull = true;
     }
 
-    const { query, wantCompact } = buildParamsQuery(true, forceFull);
+    const { query, wantCompact, hintCid } = buildParamsQuery(true, forceFull);
     let finalQuery = query;
     if (lastPayloadCompact && !wantCompact) {
       forceFull = true;
@@ -639,7 +657,7 @@ export function createDataStore({
         return;
       }
 
-      handleIncomingCanonicalPayload(data, wantCompact, "poll");
+      handleIncomingCanonicalPayload(data, wantCompact, "poll", hintCid);
       syncStreamParams();
     } catch (err) {
       if (paused) return;

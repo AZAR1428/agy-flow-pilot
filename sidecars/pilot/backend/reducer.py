@@ -297,6 +297,39 @@ def slim_executor_metadata(exec_meta: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def extract_latest_executor_metadata(upd: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Return top-level executorMetadata if non-empty, else fallback to latest mtu.executorMetadatasUpdate entry."""
+    em = upd.get("executorMetadata")
+    if isinstance(em, dict) and em:
+        return em
+    mtu = upd.get("mainTrajectoryUpdate")
+    if not isinstance(mtu, dict):
+        return None
+    emu = mtu.get("executorMetadatasUpdate")
+    if not isinstance(emu, dict):
+        return None
+    items = emu.get("executorMetadatas")
+    if not isinstance(items, list) or not items:
+        return None
+    idxs = emu.get("indices")
+    if isinstance(idxs, list) and len(idxs) == len(items):
+        best_idx = -1
+        best_item: Optional[dict[str, Any]] = None
+        for raw_i, item in zip(idxs, items):
+            if not isinstance(item, dict) or not item:
+                continue
+            idx_val = raw_i if isinstance(raw_i, int) and not isinstance(raw_i, bool) else -1
+            if best_item is None or idx_val >= best_idx:
+                best_idx = idx_val
+                best_item = item
+        if best_item is not None:
+            return best_item
+    for item in reversed(items):
+        if isinstance(item, dict) and item:
+            return item
+    return None
+
+
 def _slim_execution_status(es: Any) -> Any:
     if not isinstance(es, dict):
         return es
@@ -320,7 +353,7 @@ def distill_large_update_dict(upd: dict[str, Any], is_initial_snapshot: bool) ->
             slim[k] = upd[k]
     if "executionStatus" in upd:
         slim["executionStatus"] = _slim_execution_status(upd["executionStatus"])
-    if isinstance(em := upd.get("executorMetadata"), dict):
+    if isinstance(em := extract_latest_executor_metadata(upd), dict):
         if slim_em := slim_executor_metadata(em):
             slim["executorMetadata"] = slim_em
     if isinstance(ci := upd.get("compactionInfo"), dict) and isinstance(ci.get("compactedAtStepIndices"), list):
@@ -2140,7 +2173,7 @@ def apply_agent_state_update(
             rt.compacted_step_indices = []
 
         had_exec_plan_model = False
-        if isinstance(exec_meta := upd.get("executorMetadata"), dict):
+        if isinstance(exec_meta := extract_latest_executor_metadata(upd), dict):
             if isinstance(exec_meta.get("terminationReason"), str) and exec_meta["terminationReason"].strip():
                 rt.latest_termination_reason = exec_meta["terminationReason"].strip()
             override_pc = (
