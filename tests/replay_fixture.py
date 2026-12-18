@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic replay & unit verification harness for Flow Pilot v4.1.1.
+"""Deterministic replay & unit verification harness for Flow Pilot v4.1.2.
 
 Zero third-party dependencies. Run via:
     python -S -B tests/replay_fixture.py
@@ -31,7 +31,7 @@ def _load_fixtures() -> dict:
 def test_version_single_source() -> None:
     ver_file = (REPO_ROOT / "VERSION").read_text("utf-8").strip()
     manifest = json.loads((REPO_ROOT / "plugin.json").read_text("utf-8"))
-    assert ver_file == "4.1.1", f"Unexpected VERSION: {ver_file!r}"
+    assert ver_file == "4.1.2", f"Unexpected VERSION: {ver_file!r}"
     assert manifest.get("version") == ver_file, (
         f"plugin.json version {manifest.get('version')!r} != VERSION {ver_file!r}"
     )

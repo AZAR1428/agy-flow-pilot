@@ -72,8 +72,8 @@ mcp(agy-flow-pilot_fast_io/*)
 
 ```text
 agy-flow-pilot/
-├── VERSION                    # 唯一版本号真源 (4.1.1)
-├── plugin.json                # 插件清单与元信息 (v4.1.1)
+├── VERSION                    # 唯一版本号真源 (4.1.2)
+├── plugin.json                # 插件清单与元信息 (v4.1.2)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -108,6 +108,7 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v4.1.2**：后台长时脚本超时防误报优化——将主会话、子代理与无流 SQLite 回退的后台脚本超时门槛统一放宽至 30 分钟连续静默（`BG_SCRIPT_STALL_SILENCE_SEC = 1800.0`），中途有新日志输出自动重置计时，消除静默下载大文件、长时编译或缓冲脚本的“后台超时”误报。
 - **v4.1.1**：客户端新契约适配、Jetbox 轮询收敛与全新安装体验统一——
   - **新装默认开启桌面浮窗与 Jetbox 轮询收敛**：统一后端 `DEFAULT_HUD_CONFIG["enabled"] = True` 及宿主管理回退值，消除新装前后端默认值分裂；Jetbox 稳态在线时收敛文件系统监听触发的全量 `GetAllCascadeTrajectories` 轮询，并在 Windows NTFS 下过滤 `-wal`/`-shm`/`.tmp` 瞬态文件抖动，仅在存在未流订阅活跃会话或真实会话文件增删超 3 秒无推送时执行单次补偿同步。
   - **协议枚举对齐与 Swarm 切模型同步**：补齐 `CANCELING`、`BUSY`、`INTERRUPTED`、`INVALID` 及 `listingPermissionDenied` 状态校验，大包裁剪保留 `mainTrajectoryUpdate.waitingSteps`；读取 Swarm `members.json` 的 `applied_model`/`model`/`desired_model` 并在非运行态按标准化模型键即时刷新子代理行模型显示。

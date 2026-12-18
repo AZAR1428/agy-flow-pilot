@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultra-lightweight HTTP Sidecar Gateway, JSON Patch SSE & Command Bus for Flow Pilot v4.1.1."""
+"""Ultra-lightweight HTTP Sidecar Gateway, JSON Patch SSE & Command Bus for Flow Pilot v4.1.2."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from backend.tunables import TUNABLES  # noqa: E402
 from backend.views import build_compact_tasks_payload  # noqa: E402
 from engine import FlowPilotEngine  # noqa: E402
 
-APP_VERSION = "4.1.1"
+APP_VERSION = "4.1.2"
 _FALLBACK_HTML = (
     b"<!doctype html><html><head><meta charset='utf-8'><title>Flow Pilot</title></head>"
     b"<body><p>Flow Pilot UI initializing...</p></body></html>"
