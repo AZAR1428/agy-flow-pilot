@@ -469,7 +469,7 @@ def build_task_subagents_and_swarm(
     stall_log_checks: list[tuple[str, int, str, float]] = []
     monitor_active = has_swarm_worker = False
     running_children = waiting_workers = error_children = 0
-    bg_stall_threshold = max(int(stall_sec) * 2, 120) if stall_sec > 0 else 0
+    bg_stall_threshold = max(int(stall_sec) * 2, int(TUNABLES.BG_SCRIPT_STALL_SILENCE_SEC)) if stall_sec > 0 else 0
 
     with engine._lock:
         for sub_cid, summary in child_entries:
@@ -606,7 +606,9 @@ def build_task_subagents_and_swarm(
                 elif (not loop_running) and isinstance(sub_bg, dict) and sub_bg.get("kind") == "command" and bg_stall_threshold > 0:
                     bg_start = float(sub_bg.get("startedAt") or 0.0)
                     if bg_start > 0.0 and (now_eval - bg_start) >= bg_stall_threshold:
-                        stall_log_checks.append((sub_cid, int(sub_bg.get("stepIndex", -1)), str(sub_bg.get("logUri") or ""), 60.0))
+                        stall_log_checks.append(
+                            (sub_cid, int(sub_bg.get("stepIndex", -1)), str(sub_bg.get("logUri") or ""), float(bg_stall_threshold))
+                        )
 
             in_roster = bool(isinstance(member_info, dict) and not member_info.get("killed", False))
             # NEVER overwrite actively RUNNING trajectory state using members.json phase/wake_mode

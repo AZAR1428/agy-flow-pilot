@@ -1762,12 +1762,12 @@ def collect_hb_log_checks_locked(
                     checks.append((fg_idx, step_uri, 30.0))
     elif not is_loop_running:
         bg = find_active_bg_script_locked(rt, exclude_step_idx=-1)
-        bg_thresh = max(int(stall_sec) * 2, 120)
+        bg_thresh = max(int(stall_sec) * 2, int(TUNABLES.BG_SCRIPT_STALL_SILENCE_SEC))
         if isinstance(bg, dict) and bg.get("kind") == "command":
             bg_idx = int(bg.get("stepIndex", -1))
             bg_start = float(bg.get("startedAt") or 0.0)
             if bg_idx >= 0 and bg_start > 0.0 and (now - bg_start) >= bg_thresh:
-                checks.append((bg_idx, str(bg.get("logUri") or ""), 60.0))
+                checks.append((bg_idx, str(bg.get("logUri") or ""), float(bg_thresh)))
     return checks
 
 
@@ -2025,7 +2025,7 @@ def compute_heartbeat_locked(
         bg_elapsed = max(0.0, round(now - bg_start, 1)) if bg_start > 0.0 else 0.0
         bg_script["elapsedSec"] = bg_elapsed
         bg_script["isStalled"] = False
-        bg_stall_threshold = max(int(stall_sec) * 2, 120) if stall_sec > 0 else 0
+        bg_stall_threshold = max(int(stall_sec) * 2, int(TUNABLES.BG_SCRIPT_STALL_SILENCE_SEC)) if stall_sec > 0 else 0
         if (
             not effective_running
             and not retry_alert
@@ -2039,7 +2039,7 @@ def compute_heartbeat_locked(
             if log_fresh_map is not None and (rt.cid, bg_idx) in log_fresh_map:
                 bg_log_fresh = log_fresh_map[(rt.cid, bg_idx)]
             elif bg_idx >= 0 or bg_log_uri:
-                bg_log_fresh = log_fresh_fn(rt.cid, bg_idx, bg_log_uri, now, 60.0)
+                bg_log_fresh = log_fresh_fn(rt.cid, bg_idx, bg_log_uri, now, float(bg_stall_threshold))
             else:
                 bg_log_fresh = False
             if not bg_log_fresh:

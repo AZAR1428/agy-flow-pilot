@@ -1173,6 +1173,62 @@ def test_install_python_priority_and_sort_order() -> None:
         assert "LastWriteTime -Descending" in tail, f"Cached Python fallback must sort by LastWriteTime in {label}"
 
 
+def test_bg_script_30min_continuous_silence_threshold() -> None:
+    from backend.reducer import ConversationRuntime, collect_hb_log_checks_locked, compute_heartbeat_locked
+    from backend.tunables import TUNABLES
+
+    assert TUNABLES.BG_SCRIPT_STALL_SILENCE_SEC == 1800.0
+    t_now = 1797562000.0
+    rt = ConversationRuntime("conv-bg-dl-01")
+    rt.raw_status = "CASCADE_RUN_STATUS_IDLE"
+    rt.raw_executor_loop_status = "CASCADE_RUN_STATUS_IDLE"
+
+    def _run_case(started_ago: float, log_age: float, stall_sec: int = 90) -> dict:
+        rt.steps_by_idx = {
+            117: {
+                "idx": 117,
+                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                "status": "RUNNING",
+                "toolName": "run_command",
+                "startedAt": t_now - started_ago,
+                "createdAt": t_now - started_ago,
+                "logUri": "file:///synthetic/task-117.log",
+                "isDaemon": False,
+            }
+        }
+        checks = collect_hb_log_checks_locked(rt, t_now, stall_sec)
+        if started_ago >= 1800.0 and stall_sec > 0:
+            assert checks and checks[0][2] == 1800.0, f"Expected 1800s log check window, got {checks}"
+        else:
+            assert checks == [], f"Should not trigger log check before 30m or when disabled: {checks}"
+
+        def _fake_fresh(cid: str, idx: int, uri: str, now_ts: float, fresh_sec: float) -> bool:
+            assert fresh_sec == 1800.0, f"Expected 1800.0s silence window, got {fresh_sec}"
+            return log_age < fresh_sec
+
+        return compute_heartbeat_locked(rt, t_now, stall_sec, log_fresh_fn=_fake_fresh)
+
+    # 1) 4.5-minute silent download must stay healthy (not stalled)
+    hb_dl = _run_case(started_ago=272.0, log_age=262.0, stall_sec=90)
+    assert hb_dl["isStalled"] is False
+    assert hb_dl["bgScript"]["isStalled"] is False
+
+    # 2) 35-minute script that wrote output 10 minutes ago resets 30-min silence clock -> still healthy
+    hb_active_mid = _run_case(started_ago=2100.0, log_age=600.0, stall_sec=90)
+    assert hb_active_mid["isStalled"] is False
+    assert hb_active_mid["bgScript"]["isStalled"] is False
+
+    # 3) 31-minute script with 31-minute continuous log silence -> stalled alert
+    hb_stuck = _run_case(started_ago=1860.0, log_age=1860.0, stall_sec=90)
+    assert hb_stuck["isStalled"] is True
+    assert hb_stuck["state"] == "stalled"
+    assert hb_stuck["bgScript"]["isStalled"] is True
+
+    # 4) Watchdog disabled (stall_sec=0) -> never stalled
+    hb_off = _run_case(started_ago=3600.0, log_age=3600.0, stall_sec=0)
+    assert hb_off["isStalled"] is False
+
+
 def main() -> int:
     cases = _load_fixtures()["cases"]
     tests = [
@@ -1196,6 +1252,7 @@ def main() -> int:
         ("enums_canary_and_distill_waiting_steps", lambda: test_enums_canary_and_distill_waiting_steps()),
         ("swarm_roster_model_switch_sync", lambda: test_swarm_roster_model_switch_sync()),
         ("install_python_priority_and_sort_order", lambda: test_install_python_priority_and_sort_order()),
+        ("bg_script_30min_continuous_silence_threshold", lambda: test_bg_script_30min_continuous_silence_threshold()),
     ]
     passed = 0
     for name, fn in tests:

@@ -231,7 +231,9 @@ def scan_sqlite_bg_script_db(
                                 continue
                         elif (now - started_at) > 3600.0:
                             continue
-                    elif started_at <= 0.0 or not log_fresh_fn(cid, idx_int, log_uri, now, 120.0):
+                    elif started_at <= 0.0 or not log_fresh_fn(
+                        cid, idx_int, log_uri, now, float(TUNABLES.BG_SCRIPT_STALL_SILENCE_SEC)
+                    ):
                         continue
 
             found = {

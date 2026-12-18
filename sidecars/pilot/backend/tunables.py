@@ -66,6 +66,7 @@ class Tunables:
     # Stream / SQLite timeouts & framing
     STREAM_READ_TIMEOUT_SEC: float = 660.0
     PLANNER_CREATED_TS_MAX_AGE_SEC: float = 780.0
+    BG_SCRIPT_STALL_SILENCE_SEC: float = 1800.0
     SQLITE_READ_TIMEOUT_SEC: float = 0.15
     LARGE_FRAME_BYTES: int = 262_144
 
