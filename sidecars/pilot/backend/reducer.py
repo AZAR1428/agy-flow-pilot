@@ -513,6 +513,11 @@ def distill_large_update_dict(upd: dict[str, Any], is_initial_snapshot: bool) ->
             slim_mtu["generatorMetadatasUpdate"] = slim_gmu
         elif isinstance(mtu.get("generatorMetadata"), dict):
             slim_mtu["generatorMetadata"] = slim_gm_item(mtu["generatorMetadata"], keep_token_breakdown=True)
+        ws = mtu.get("waitingSteps")
+        if isinstance(ws, list) and ws:
+            slim_mtu["waitingSteps"] = ws[:16]
+        elif isinstance(ws, dict) and ws:
+            slim_mtu["waitingSteps"] = dict(ws)
         slim["mainTrajectoryUpdate"] = slim_mtu
     return slim
 

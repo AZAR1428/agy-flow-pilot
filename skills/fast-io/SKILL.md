@@ -1,6 +1,6 @@
 ---
 name: fast-io
-description: Subagent and /swarm worker CLI reference for Flow Pilot Fast I/O (`grep`, `outline`, `glob_tree`) with <=8.8KB zero-spill output when plugin MCP tools are not mounted.
+description: Subagent and /swarm worker CLI reference for Flow Pilot Fast I/O (`grep`, `outline`, `glob_tree`) with <=8.8KB zero-spill output when plugin MCP tools are not mounted. Do not load when `fast_io_*` MCP tools are already mounted or for single small-file reads.
 ---
 
 # Fast I/O Local CLI (`--cli`)
@@ -16,8 +16,9 @@ Skip WindowsApps stub `python.exe`/`python3.exe` shims:
 
 ```powershell
 $py = (Get-Command py.exe -EA SilentlyContinue | ForEach-Object { & $_.Source -3 -c "import sys; print(sys.executable)" 2>$null } | Select-Object -First 1)
-if (-not $py) { $py = @(Get-ChildItem "$env:APPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\Antigravity\python\*\python.exe" -EA SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName)[0] }
+if (-not $py) { $py = @(Get-ChildItem "$env:APPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe","$env:ProgramFiles\Python3*\python.exe" -EA SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName)[0] }
 if (-not $py) { $py = (Get-Command python.exe -All -EA SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1 -ExpandProperty Source) }
+if (-not $py) { $py = @(Get-ChildItem "$env:LOCALAPPDATA\Antigravity\python\*\python.exe" -EA SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName)[0] }
 $fio = Join-Path $env:USERPROFILE '.gemini\config\plugins\agy-flow-pilot\scripts\fast_io_mcp.py'
 ```
 

@@ -17,6 +17,8 @@ KNOWN_RUN_STATUSES = frozenset(
         "RUNNING",
         "WAITING_FOR_USER",
         "QUEUED",
+        "BUSY",
+        "CANCELING",
         "CANCELLING",
         "CANCELED",
         "CANCELLED",
@@ -46,6 +48,8 @@ KNOWN_STEP_STATUSES = frozenset(
         "SKIPPED",
         "QUEUED",
         "CLEARED",
+        "INVALID",
+        "INTERRUPTED",
     }
 )
 
@@ -91,6 +95,12 @@ KNOWN_MAIN_TRAJECTORY_UPDATE_FIELDS = frozenset(
         "trajectoryType",
         "metadata",
         "lastStepType",
+        "lastStepError",
+        "status",
+        "waitingSteps",
+        "fullyIdle",
+        "killed",
+        "parentReferences",
         "accumulatedSectionsUpdate",
         "turnsUpdate",
     }
@@ -169,7 +179,7 @@ class SchemaCanary:
         if not isinstance(frame, dict):
             self._record("jetbox_frame_non_dict")
             return
-        if frame and not any(k in frame for k in ("updates", "deletes", "error")):
+        if frame and not any(k in frame for k in ("updates", "deletes", "error", "listingPermissionDenied")):
             self._record("jetbox_unexpected_frame_keys")
 
     def snapshot(self, jetbox_active: bool = False) -> dict[str, Any]:

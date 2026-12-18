@@ -205,12 +205,21 @@ def load_swarm_members(
         phase_v = str(v_obj.get("phase") or "").strip().upper()
         wake_v = str(v_obj.get("wake_mode") or v_obj.get("wakeMode") or "").strip().lower()
         killed_v = bool(v_obj.get("killed", False)) or phase_v == "KILLED"
+        model_v = str(
+            v_obj.get("applied_model")
+            or v_obj.get("appliedModel")
+            or v_obj.get("model")
+            or v_obj.get("desired_model")
+            or v_obj.get("desiredModel")
+            or ""
+        ).strip()
         members[cid_v] = {
             "name": lbl_v,
             "role": role_v,
             "phase": phase_v,
             "wakeMode": wake_v,
             "killed": killed_v,
+            "model": model_v,
         }
 
     try:
@@ -690,12 +699,27 @@ def build_task_subagents_and_swarm(
             )
 
             sub_rt = engine._get_or_create_runtime(sub_cid)
-            spec_model = str(spec.get("model") or meta.get("model") or "").strip()
+            roster_model = str(m_info.get("model") or "").strip() if isinstance(m_info, dict) else ""
+            spec_model = str(spec.get("model") or meta.get("model") or roster_model or "").strip()
             if spec_model and not sub_rt.model_id:
                 engine._set_runtime_model_id_locked(sub_rt, spec_model)
                 sub_rt.model_label = engine._resolve_model_label(sub_rt.model_id, sub_rt.model_name, sub_rt.model_display_name)
                 if not sub_rt.max_tokens_exact:
                     sub_rt.max_tokens = engine._resolve_model_max_tokens_locked(sub_rt.model_id, sub_rt.model_name, sub_rt.model_label)
+            elif (not is_running) and roster_model:
+                old_cal_key = engine._model_cal_keys_locked(sub_rt.model_id, sub_rt.model_name, sub_rt.model_display_name)[0]
+                new_cal_key = engine._model_cal_keys_locked(roster_model, "", "")[0]
+                if (new_cal_key and old_cal_key and new_cal_key != old_cal_key) or (
+                    not old_cal_key and roster_model != sub_rt.model_id
+                ):
+                    engine._set_runtime_model_id_locked(sub_rt, roster_model)
+                    sub_rt.model_label = engine._resolve_model_label(sub_rt.model_id, sub_rt.model_name, sub_rt.model_display_name)
+                    if not sub_rt.max_tokens_exact:
+                        sub_rt.max_tokens = engine._resolve_model_max_tokens_locked(
+                            sub_rt.model_id, sub_rt.model_name, sub_rt.model_label
+                        )
+                elif needs_model_label_refresh(sub_rt.model_label):
+                    sub_rt.model_label = engine._resolve_model_label(sub_rt.model_id or spec_model, sub_rt.model_name, sub_rt.model_display_name)
             elif needs_model_label_refresh(sub_rt.model_label):
                 sub_rt.model_label = engine._resolve_model_label(sub_rt.model_id or spec_model, sub_rt.model_name, sub_rt.model_display_name)
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .peer_bus import HUD_MUTEX_NAME, WIN32, PeerNodeCoordinator
+from .tunables import DEFAULT_HUD_CONFIG
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -285,7 +286,9 @@ class DesktopHudManager:
             self._wake_event.clear()
             wait_timeout: Optional[float] = 10.0
             try:
-                enabled = bool((self.engine.get_config_snapshot().get("hud") or {}).get("enabled", False))
+                enabled = bool(
+                    (self.engine.get_config_snapshot().get("hud") or {}).get("enabled", DEFAULT_HUD_CONFIG["enabled"])
+                )
                 now = time.time()
                 exited_proc: Optional[subprocess.Popen[bytes]] = None
                 exited_pid = 0
@@ -368,7 +371,9 @@ class DesktopHudManager:
                                 break
                             mutex_held = WIN32.is_mutex_held(HUD_MUTEX_NAME)
                         if not mutex_held and bool(
-                            (self.engine.get_config_snapshot().get("hud") or {}).get("enabled", False)
+                            (self.engine.get_config_snapshot().get("hud") or {}).get(
+                                "enabled", DEFAULT_HUD_CONFIG["enabled"]
+                            )
                         ):
                             spawned = self._spawn_hud_child_once()
                             wait_timeout = 10.0 if spawned else 2.0
@@ -482,7 +487,9 @@ class DesktopHudManager:
     def handle_action(self, body: dict[str, Any], local_only: bool = False) -> dict[str, Any]:
         action = str(body.get("action") or "update_prefs").strip().lower()
         source = str(body.get("source") or "api").strip() or "api"
-        enabled_before = bool((self.engine.get_config_snapshot().get("hud") or {}).get("enabled", False))
+        enabled_before = bool(
+            (self.engine.get_config_snapshot().get("hud") or {}).get("enabled", DEFAULT_HUD_CONFIG["enabled"])
+        )
         if action == "dismiss_recent":
             self.engine.dismiss_recent(str(body.get("conversationId") or "").strip())
             return {"ok": True, "action": action, "hudWindow": self.get_status()}

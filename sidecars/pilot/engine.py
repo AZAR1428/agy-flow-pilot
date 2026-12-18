@@ -249,10 +249,13 @@ class FlowPilotEngine:
         self._swarm_members_cache: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
         self._dir_watch_sig: tuple[int, int, int] = (0, 0, 0)
         self._dir_struct_sig: int = 0
+        self._dir_conv_entry_sig: Optional[int] = None
         self._dir_sum_sig: int = 0
         self._dir_unstreamed_wal_sig: int = 0
         self._pending_fs_mutation = False
         self._pending_fs_structural = False
+        self._pending_fs_structural_at: float = 0.0
+        self._last_jetbox_frame_at: float = 0.0
 
         self._runtimes: dict[str, ConversationRuntime] = {}
         self._streams: dict[str, StreamWorkerHandle] = {}
@@ -462,6 +465,8 @@ class FlowPilotEngine:
     def _compute_fast_fs_sig(self) -> tuple[int, int, int, int, int]:
         return self._compute_fast_fs_sig_ext()[0]
 
+    _TRANSIENT_CONV_SUFFIXES = ("-wal", "-shm", "-journal", ".tmp", ".bak", ".lock")
+
     def _compute_conv_entry_sig(self, conv_dir_ns: Optional[int] = None) -> int:
         conv_dir_str = str(self.app_data_dir / "conversations")
         dir_ns = stat_mtime_ns(conv_dir_str) if conv_dir_ns is None else conv_dir_ns
@@ -472,14 +477,44 @@ class FlowPilotEngine:
         try:
             with os.scandir(conv_dir_str) as it:
                 for e in it:
-                    if not e.name.startswith("."):
-                        acc = (acc + 1) ^ (hash(e.name) & 0x7FFFFFFF)
+                    nm = e.name
+                    if nm.startswith(".") or nm.lower().endswith(self._TRANSIENT_CONV_SUFFIXES):
+                        continue
+                    acc = (acc + 1) ^ (hash(nm) & 0x7FFFFFFF)
         except OSError:
             pass
         with self._lock:
             self._conv_dir_ns = dir_ns
             self._conv_entry_sig_cache = acc
         return acc
+
+    def _effective_fs_min_interval_locked(
+        self, now: float, has_unstreamed_active: Optional[bool] = None
+    ) -> float:
+        jetbox_steady = bool(self._jetbox_connected and not self._jetbox_expect_initial)
+        if not jetbox_steady:
+            return self.SYNC_FS_MIN_INTERVAL_SEC if self._pending_fs_structural else self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
+        if has_unstreamed_active is None:
+            has_unstreamed_active = any(
+                (rt.composite_running or rt.ts_active_step_idx >= 0) and rcid not in self._streams
+                for rcid, rt in self._runtimes.items()
+            )
+        if has_unstreamed_active:
+            return self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
+        if (
+            self._pending_fs_structural
+            and self._pending_fs_structural_at > 0.0
+            and self._last_jetbox_frame_at < self._pending_fs_structural_at
+        ):
+            if (now - self._pending_fs_structural_at) >= 3.0:
+                return self.SYNC_FS_MIN_INTERVAL_SEC
+            if self._last_trajectories_sync_at > 0.0:
+                target_interval = max(
+                    self.SYNC_FS_MIN_INTERVAL_SEC,
+                    (self._pending_fs_structural_at + 3.0) - self._last_trajectories_sync_at,
+                )
+                return min(TUNABLES.JETBOX_FALLBACK_POLL_SEC, target_interval)
+        return TUNABLES.JETBOX_FALLBACK_POLL_SEC
 
     def can_short_circuit_tasks(self, since_rev: int, hint_conversation_id: str = "") -> bool:
         if since_rev <= 0:
@@ -514,9 +549,7 @@ class FlowPilotEngine:
                 if built_age < 0.0 or built_age >= 1.5:
                     return False
             if self._pending_fs_mutation:
-                fs_min = (
-                    self.SYNC_FS_MIN_INTERVAL_SEC if self._pending_fs_structural else self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
-                )
+                fs_min = self._effective_fs_min_interval_locked(now)
                 if (now - self._last_trajectories_sync_at) >= fs_min:
                     self._sync_wake_event.set()
                     return False
@@ -541,18 +574,31 @@ class FlowPilotEngine:
         fs_sig, unstreamed_wal_sig, has_streams = self._compute_fast_fs_sig_ext()
         struct_sig = fs_sig[0]
         sum_sig = fs_sig[1]
+        cur_entry_sig: Optional[int] = None
+        with self._lock:
+            dir_mtime_changed = struct_sig != self._dir_struct_sig
+            need_entry_check = dir_mtime_changed or self._dir_conv_entry_sig is None
+        if need_entry_check:
+            cur_entry_sig = self._compute_conv_entry_sig(conv_dir_ns=struct_sig)
+        now = time.time()
         with self._lock:
             self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[4])
-            struct_changed = struct_sig != self._dir_struct_sig
+            prev_entry_sig = self._dir_conv_entry_sig
+            entry_changed = bool(
+                cur_entry_sig is not None and prev_entry_sig is not None and cur_entry_sig != prev_entry_sig
+            )
             unstreamed_wal_changed = unstreamed_wal_sig != self._dir_unstreamed_wal_sig
             sum_changed = sum_sig != self._dir_sum_sig
             self._dir_struct_sig = struct_sig
+            if cur_entry_sig is not None:
+                self._dir_conv_entry_sig = cur_entry_sig
             self._dir_unstreamed_wal_sig = unstreamed_wal_sig
             self._dir_sum_sig = sum_sig
-            if struct_changed:
+            if entry_changed:
                 self._checked_hints.clear()
                 self._pending_fs_mutation = True
                 self._pending_fs_structural = True
+                self._pending_fs_structural_at = now
                 return True, fs_sig
             if unstreamed_wal_changed or (not has_streams and sum_changed):
                 self._checked_hints.clear()
@@ -1166,6 +1212,8 @@ class FlowPilotEngine:
                 explicitly_removed.add(dc)
 
         with self._lock:
+            if clean_updates or clean_deletes:
+                self._last_jetbox_frame_at = max(self._last_jetbox_frame_at, now)
             is_initial_snapshot = bool(self._jetbox_expect_initial and clean_updates and not clean_deletes)
             if self._jetbox_expect_initial and (clean_updates or clean_deletes):
                 self._jetbox_expect_initial = False
@@ -1219,9 +1267,7 @@ class FlowPilotEngine:
             elif reason == "hint":
                 min_interval = self.SYNC_FS_MIN_INTERVAL_SEC
             elif reason == "fs":
-                min_interval = (
-                    self.SYNC_FS_MIN_INTERVAL_SEC if self._pending_fs_structural else self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
-                )
+                min_interval = self._effective_fs_min_interval_locked(now_req, has_unstreamed_active=has_unstreamed_active)
             elif self._jetbox_connected and reason == "poll":
                 min_interval = TUNABLES.JETBOX_FALLBACK_POLL_SEC
             elif has_unstreamed_active:
@@ -1316,13 +1362,16 @@ class FlowPilotEngine:
         from_full_poll: bool = True,
     ) -> bool:
         fs_sig, unstreamed_wal_sig, _ = self._compute_fast_fs_sig_ext()
+        cur_entry_sig = self._compute_conv_entry_sig(conv_dir_ns=fs_sig[0])
         with self._lock:
             self._dir_watch_sig = (fs_sig[0], fs_sig[1], fs_sig[4])
             self._dir_struct_sig = fs_sig[0]
+            self._dir_conv_entry_sig = cur_entry_sig
             self._dir_sum_sig = fs_sig[1]
             self._dir_unstreamed_wal_sig = unstreamed_wal_sig
             self._pending_fs_mutation = False
             self._pending_fs_structural = False
+            self._pending_fs_structural_at = 0.0
             if from_full_poll and raw_summaries:
                 self._all_ls_cids = set(raw_summaries.keys())
             elif raw_summaries:
@@ -3295,10 +3344,9 @@ class FlowPilotEngine:
             wait_sec = 0.50 if has_active else 2.5
             with self._lock:
                 if self._pending_fs_mutation:
-                    fs_min = (
-                        self.SYNC_FS_MIN_INTERVAL_SEC if self._pending_fs_structural else self.SYNC_FS_WAKE_MIN_INTERVAL_SEC
-                    )
-                    rem_fs = fs_min - (time.time() - self._last_trajectories_sync_at) + 0.02
+                    loop_now = time.time()
+                    fs_min = self._effective_fs_min_interval_locked(loop_now)
+                    rem_fs = fs_min - (loop_now - self._last_trajectories_sync_at) + 0.02
                     wait_sec = min(wait_sec, max(0.05, rem_fs))
             self._sync_wake_event.wait(timeout=wait_sec)
 

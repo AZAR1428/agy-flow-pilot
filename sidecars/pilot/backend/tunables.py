@@ -100,8 +100,8 @@ INTENTIONAL_WAIT_TOOLS = frozenset(
     }
 )
 
-ACTIVE_ROOT_STATUSES = frozenset({"RUNNING", "WAITING_FOR_USER", "QUEUED"})
-ACTIVE_SUBAGENT_STATUSES = frozenset({"RUNNING", "WAITING_FOR_USER", "QUEUED", "CANCELLING"})
+ACTIVE_ROOT_STATUSES = frozenset({"RUNNING", "WAITING_FOR_USER", "QUEUED", "BUSY", "CANCELING", "CANCELLING"})
+ACTIVE_SUBAGENT_STATUSES = frozenset({"RUNNING", "WAITING_FOR_USER", "QUEUED", "BUSY", "CANCELING", "CANCELLING"})
 ACTIVE_PLANNER_STEP_STATUSES = frozenset(
     {
         "CORTEX_STEP_STATUS_GENERATING",
@@ -122,7 +122,7 @@ SPEED_PHASE_LABELS: dict[str, str] = {
 }
 
 DEFAULT_HUD_CONFIG: dict[str, Any] = {
-    "enabled": False,
+    "enabled": True,
     "viewMode": "icon",
     "alwaysOnTop": True,
     "idleAutoIcon": True,

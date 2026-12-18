@@ -20,7 +20,7 @@ Flow Pilot 只聚焦这两件事，并且保持克制——**纯本机 `127.0.0.
 ## 主要功能
 
 ### 1. 实时状态栏、最小纯图标与贴边隐藏桌面窗
-- **平时不占额外进程**：默认在主窗口 Plugins 或右侧面板内嵌运行；需要把状态条拉到副屏置顶盯盘时，再一键弹出原生 Windows WebView2 胶囊窗（关闭即回收宿主与 WebView2 进程树）。
+- **默认开启桌面浮窗（可随时收起）**：新装默认弹出原生 Windows WebView2 胶囊窗，支持一键收起回主窗口 Plugins 或右侧面板并立即回收独立宿主与 WebView2 进程树（无 WebView2 环境自动退回内嵌面板）。
 - **核心运行态一眼看清**：基于 JSON Patch 增量 SSE 实时推送每个主会话、子代理与 Swarm 节点的 `tok/s` 生成速度、首字与长时静默思考耗时、思考占比与过度思考提示、并行与子代理等待审批状态（琥珀色高亮并冒泡汇总至顶栏）、配额耗尽与低配额提醒（余量 `≤ 20%` 时显示克制小徽章）、缓存命中率和超时提醒；有活跃或待审批子代理时常驻展开，其余不活跃子代理折叠为单行。
 - **`36×36` 最小纯图标与贴边隐藏**：全部空闲时桌面窗自动缩成 `36×36` 蓝色波形图标（新任务、审批等待或告警自动弹回），运行中点击左上角图标也可手动收起；拖到左 / 右屏幕外边缘松手自动吸附并缩成 `6×36px` 状态色细条（支持运行、审批等待、告警、离线配色），多屏内接缝不误触，悬停滑出、拖离解除。
 - **上下文结构拆解**：复用本地流帧数据，不发额外请求即可拆分系统、规则、工具返回、对话历史各自占比，并将通用工具项转为可读中文标签；连续缓存未命中时卡片提前亮标提示。
@@ -55,12 +55,12 @@ cd agy-flow-pilot
 
 安装脚本会执行以下操作：
 - 按白名单把运行时必需文件、`README.md` 与 `docs/` 展示图拷贝到 `%USERPROFILE%\.gemini\config\plugins\agy-flow-pilot\`（供主窗口插件总览卡片展示，开发脚本与测试代码不会带入运行目录）。
-- 热更新前自动停止旧版进程，清理遗留 `__pycache__` 与历史残留文件，自动探测本机真实 Python 3.10+ 路径（含 `uv` 与客户端内置 Python）并写入运行配置（`mcp_config.json` 保持 `${PLUGIN_ROOT}/scripts/fast_io_mcp.py` 相对插件根路径）。
+- 热更新前自动停止旧版进程，清理遗留 `__pycache__` 与历史残留文件，优先探测并绑定本机独立 Python 3.10+ 或 `uv` Python（仅全机缺失时才按修改时间回退客户端本地缓存；缓存目录随客户端更新清理后重跑 `install.ps1` 即可）并写入运行配置（`mcp_config.json` 保持 `${PLUGIN_ROOT}/scripts/fast_io_mcp.py` 相对插件根路径）。
 - **绝不修改 `~/.gemini/config/config.json` 或 `~/.gemini/config/hooks.json`**。
 
 ### 可选：为只读 Fast I/O 添加静态权限放行
 
-`fast_io` 三个工具均已声明 `readOnlyHint: true`。当前客户端默认权限模式为 `Request Review`；如果你希望在 `Request Review` 下对这三个只读工具免弹窗放行，请在客户端的 **Settings → Permissions**（或输入框底部权限模式切换器）中放行以下规则，无需手改本地配置文件：
+`fast_io` 三个工具均已声明 `readOnlyHint: true`。当前客户端默认权限模式为 `Request Review`；如果你希望在 `Request Review` 下对这三个只读工具免弹窗放行，请在客户端的 **Settings → Agent → Permissions**（或输入框底部权限模式切换器）中放行以下规则，无需手改本地配置文件：
 
 ```text
 mcp(agy-flow-pilot_fast_io/*)
@@ -72,8 +72,8 @@ mcp(agy-flow-pilot_fast_io/*)
 
 ```text
 agy-flow-pilot/
-├── VERSION                    # 唯一版本号真源 (4.1.0)
-├── plugin.json                # 插件清单与元信息 (v4.1.0)
+├── VERSION                    # 唯一版本号真源 (4.1.1)
+├── plugin.json                # 插件清单与元信息 (v4.1.1)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装与无感热更新脚本
 ├── LICENSE                    # MIT 开源许可
@@ -108,6 +108,10 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v4.1.1**：客户端新契约适配、Jetbox 轮询收敛与全新安装体验统一——
+  - **新装默认开启桌面浮窗与 Jetbox 轮询收敛**：统一后端 `DEFAULT_HUD_CONFIG["enabled"] = True` 及宿主管理回退值，消除新装前后端默认值分裂；Jetbox 稳态在线时收敛文件系统监听触发的全量 `GetAllCascadeTrajectories` 轮询，并在 Windows NTFS 下过滤 `-wal`/`-shm`/`.tmp` 瞬态文件抖动，仅在存在未流订阅活跃会话或真实会话文件增删超 3 秒无推送时执行单次补偿同步。
+  - **协议枚举对齐与 Swarm 切模型同步**：补齐 `CANCELING`、`BUSY`、`INTERRUPTED`、`INVALID` 及 `listingPermissionDenied` 状态校验，大包裁剪保留 `mainTrajectoryUpdate.waitingSteps`；读取 Swarm `members.json` 的 `applied_model`/`model`/`desired_model` 并在非运行态按标准化模型键即时刷新子代理行模型显示。
+  - **Python 探测顺序修复与规范化声明**：`install.ps1` 与 `skills/fast-io/SKILL.md` 将本机独立 Python 与 `uv` 全部前置，客户端本地缓存目录降为最后备选并改为按 `LastWriteTime` 倒序选取；`plugin.json` 补齐官方 `$schema`，`SKILL.md` 补充反向触发说明，更新权限设置路径为 `Settings → Agent → Permissions`。
 - **v4.1.0**：运行目录解析、双重审批与协议对齐修复，精简死管道并新增轻量低配额提示——
   - **运行目录与审批修复**：新增 `_resolve_app_data_dir()` 从 `ANTIGRAVITY_EXECUTABLE_DATA_DIR` 向上回溯定位真实应用数据目录并在启动日志打印路径；解除主会话并行工具与审批态互斥限制，补齐子代理 / Swarm Worker `waitingSteps` 审批冒泡与护栏，不再漏报并行或子代理待批；扩充 `install.ps1` 与 `skills/fast-io/SKILL.md` 的 Python 探测链（支持 `uv` 与客户端内置 Python）。
   - **协议对齐与低配额提醒**：修正 `members.json` 下划线字段读取与未终止待命成员显示（保留活跃运行态不被覆写），识别 `RESOURCE_EXHAUSTED` / 429 配额耗尽；修复 5 元组子代理用量解包错位与无显式索引后台任务回退；兼容 `TOKEN_TYPE_*` 分组与新版文件工具名，持久化流式实测模型上下文上限，未就绪占位改为 `--`，阻止未解析模型占位键写入校准表；零额外 RPC 复用模型配置中的 `quotaInfo.remainingFraction`，仅在剩余 `≤ 20%` 时显示克制低配额角标；辅助面板启用 `hide_floating_composer`。

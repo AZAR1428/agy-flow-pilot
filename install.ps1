@@ -14,7 +14,6 @@ function Find-RealPython {
     foreach ($glob in @(
         "$env:APPDATA\uv\python\cpython-3*\python.exe",
         "$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe",
-        "$env:LOCALAPPDATA\Antigravity\python\*\python.exe",
         "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe",
         "$env:USERPROFILE\scoop\apps\python*\current\python.exe",
         "$env:USERPROFILE\miniconda3\python.exe",
@@ -26,6 +25,10 @@ function Find-RealPython {
     Get-Command python.exe -All -ErrorAction SilentlyContinue | ForEach-Object {
         if ($_.Source -and $_.Source -notlike '*\WindowsApps\*') { $candidates.Add($_.Source) }
     }
+    # Last-resort fallback: client embedded Python cache folders use hex hashes, so sort by LastWriteTime.
+    Get-Item "$env:LOCALAPPDATA\Antigravity\python\*\python.exe" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        ForEach-Object { $candidates.Add($_.FullName) }
     foreach ($c in ($candidates | Select-Object -Unique)) {
         if (-not (Test-Path -LiteralPath $c)) { continue }
         if ((Get-Item -LiteralPath $c).Length -le 0) { continue }

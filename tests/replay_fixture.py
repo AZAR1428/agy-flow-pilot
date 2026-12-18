@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic replay & unit verification harness for Flow Pilot v4.1.0.
+"""Deterministic replay & unit verification harness for Flow Pilot v4.1.1.
 
 Zero third-party dependencies. Run via:
     python -S -B tests/replay_fixture.py
@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import pathlib
+from pathlib import Path
 import sys
 import tempfile
 import time
@@ -30,7 +31,7 @@ def _load_fixtures() -> dict:
 def test_version_single_source() -> None:
     ver_file = (REPO_ROOT / "VERSION").read_text("utf-8").strip()
     manifest = json.loads((REPO_ROOT / "plugin.json").read_text("utf-8"))
-    assert ver_file == "4.1.0", f"Unexpected VERSION: {ver_file!r}"
+    assert ver_file == "4.1.1", f"Unexpected VERSION: {ver_file!r}"
     assert manifest.get("version") == ver_file, (
         f"plugin.json version {manifest.get('version')!r} != VERSION {ver_file!r}"
     )
@@ -894,6 +895,284 @@ def test_sse_since_rev_and_hint_cid_isolation() -> None:
                     os.environ[k] = v
 
 
+def test_default_hud_enabled_fresh_install() -> None:
+    from backend.tunables import DEFAULT_HUD_CONFIG
+    from engine import FlowPilotEngine
+
+    assert DEFAULT_HUD_CONFIG["enabled"] is True
+    with tempfile.TemporaryDirectory() as td:
+        old_pd = os.environ.get("PLUGIN_DATA")
+        os.environ["PLUGIN_DATA"] = td
+        try:
+            eng = FlowPilotEngine()
+            snap = eng.get_config_snapshot()
+            assert snap["hud"]["enabled"] is True, f"Fresh install should enable desktop HUD by default: {snap}"
+        finally:
+            if old_pd is None:
+                os.environ.pop("PLUGIN_DATA", None)
+            else:
+                os.environ["PLUGIN_DATA"] = old_pd
+
+
+def test_jetbox_fs_convergence_and_ntfs_wal_filter() -> None:
+    from backend.tunables import TUNABLES
+    from engine import FlowPilotEngine
+
+    with tempfile.TemporaryDirectory() as td:
+        pd_dir = Path(td) / "plugin_data"
+        app_dir = Path(td) / "app_data"
+        conv_dir = app_dir / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        pd_dir.mkdir(parents=True, exist_ok=True)
+        (conv_dir / "conv-a.pb").write_bytes(b"pb-a")
+
+        old_env = {
+            k: os.environ.get(k)
+            for k in ("PLUGIN_DATA", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_EXECUTABLE_DATA_DIR", "ANTIGRAVITY_LS_ADDRESS")
+        }
+        os.environ["PLUGIN_DATA"] = str(pd_dir)
+        os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(app_dir)
+        os.environ.pop("ANTIGRAVITY_EXECUTABLE_DATA_DIR", None)
+        os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        try:
+            eng = FlowPilotEngine()
+            eng.ls_address = "127.0.0.1:9999"
+            rpc_calls: list[str] = []
+
+            def _fake_rpc(method: str, payload: Any = None, timeout: float = 4.0, allow_retry: bool = True) -> dict[str, Any]:
+                rpc_calls.append(method)
+                return {"trajectorySummaries": {"conv-a": {"status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 1}}}
+
+            eng.rpc_call = _fake_rpc  # type: ignore[method-assign]
+
+            # 1) Transient -wal/-shm/.tmp files must not alter _compute_conv_entry_sig
+            sig_base = eng._compute_conv_entry_sig(conv_dir_ns=100)
+            (conv_dir / "conv-a.db-wal").write_bytes(b"wal-1")
+            (conv_dir / "conv-a.db-shm").write_bytes(b"shm-1")
+            (conv_dir / "conv-a.tmp").write_bytes(b"tmp-1")
+            sig_after_wal = eng._compute_conv_entry_sig(conv_dir_ns=200)
+            assert sig_after_wal == sig_base, "Transient WAL/SHM/TMP files must be ignored by conv entry sig"
+
+            # Real conversation file addition must alter _compute_conv_entry_sig
+            (conv_dir / "conv-b.pb").write_bytes(b"pb-b")
+            sig_after_real = eng._compute_conv_entry_sig(conv_dir_ns=300)
+            assert sig_after_real != sig_base, "Real conversation file addition must update conv entry sig"
+
+            # 2) Steady Jetbox online: reason='fs' with no unstreamed active holds at JETBOX_FALLBACK_POLL_SEC (60s)
+            t0 = 1796908800.0
+            assert eng._sync_trajectories(force=True, reason="poll", now_override=t0) is True
+            assert len(rpc_calls) == 1
+            eng._on_jetbox_state_change(True)
+            eng._apply_jetbox_summaries_frame(
+                {"conv-a": {"status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 2}},
+                [],
+                now_override=t0 + 1.0,
+            )
+            assert eng._jetbox_connected is True and eng._jetbox_expect_initial is False
+            eng._pending_fs_mutation = True
+            eng._pending_fs_structural = False
+            assert eng._sync_trajectories(force=False, reason="fs", now_override=t0 + 5.0) is False
+            assert len(rpc_calls) == 1, "Steady Jetbox must suppress 5s FS full poll"
+
+            # 3) Real structural add with >=3s silent Jetbox triggers one compensating sync
+            eng._pending_fs_mutation = True
+            eng._pending_fs_structural = True
+            eng._pending_fs_structural_at = t0 + 10.0
+            assert eng._sync_trajectories(force=False, reason="fs", now_override=t0 + 11.5) is False
+            assert len(rpc_calls) == 1, "Must wait 3s Jetbox grace window before compensating sync"
+            assert eng._sync_trajectories(force=False, reason="fs", now_override=t0 + 13.5) is True
+            assert len(rpc_calls) == 2, "Must run compensating sync after 3s without Jetbox frame"
+
+            # 4) Unstreamed active runtime allows fast FS wake even when Jetbox is online
+            rt = eng._get_or_create_runtime("conv-unstreamed-01")
+            rt.composite_running = True
+            eng._pending_fs_mutation = True
+            assert eng._sync_trajectories(force=False, reason="fs", now_override=t0 + 16.0) is True
+            assert len(rpc_calls) == 3
+            rt.composite_running = False
+
+            # 5) Jetbox disconnect immediately restores fast FS cadence (< 60s)
+            eng._on_jetbox_state_change(False)
+            eng._pending_fs_mutation = True
+            eng._pending_fs_structural = True
+            assert eng._effective_fs_min_interval_locked(t0 + 18.0) < TUNABLES.JETBOX_FALLBACK_POLL_SEC
+            assert eng._sync_trajectories(force=False, reason="fs", now_override=t0 + 18.0) is True
+            assert len(rpc_calls) == 4
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def test_enums_canary_and_distill_waiting_steps() -> None:
+    from backend.reducer import distill_large_update_dict
+    from backend.schema_canary import SchemaCanary
+    from backend.tunables import ACTIVE_ROOT_STATUSES, ACTIVE_SUBAGENT_STATUSES
+
+    for status in ("CANCELING", "BUSY"):
+        assert status in ACTIVE_ROOT_STATUSES
+        assert status in ACTIVE_SUBAGENT_STATUSES
+
+    canary = SchemaCanary()
+    for run_st in ("CASCADE_RUN_STATUS_CANCELING", "CASCADE_RUN_STATUS_BUSY"):
+        canary.observe_trajectory_summary("conv-st-01", {"status": run_st, "stepCount": 3})
+        canary.observe_agent_update(
+            {
+                "conversationId": "conv-st-01",
+                "status": run_st,
+                "executorLoopStatus": run_st,
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "steps": [
+                            {"status": "CORTEX_STEP_STATUS_INTERRUPTED"},
+                            {"status": "CORTEX_STEP_STATUS_INVALID"},
+                        ]
+                    },
+                    "waitingSteps": [{"stepIndex": 4}],
+                },
+            }
+        )
+    canary.observe_jetbox_frame({"listingPermissionDenied": True})
+    snap = canary.snapshot(jetbox_active=True)
+    assert snap["degraded"] is False and snap["warnings"] == [], f"Unexpected canary warnings: {snap}"
+
+    large_frame = {
+        "conversationId": "conv-wait-01",
+        "status": "CASCADE_RUN_STATUS_RUNNING",
+        "mainTrajectoryUpdate": {
+            "stepsUpdate": {"totalLength": 1, "indices": [0], "steps": [{"status": "CORTEX_STEP_STATUS_WAITING"}]},
+            "waitingSteps": [{"stepIndex": 0, "toolName": "browser_upload"}],
+        },
+    }
+    slim = distill_large_update_dict(large_frame, is_initial_snapshot=False)
+    mtu_slim = slim.get("mainTrajectoryUpdate") or {}
+    assert mtu_slim.get("waitingSteps") == [{"stepIndex": 0, "toolName": "browser_upload"}], f"waitingSteps dropped: {mtu_slim}"
+
+
+def test_swarm_roster_model_switch_sync() -> None:
+    from backend.views import build_local_tasks_payload, load_swarm_members
+    from engine import FlowPilotEngine
+
+    with tempfile.TemporaryDirectory() as td:
+        pd_dir = Path(td) / "plugin_data"
+        app_dir = Path(td) / "app_data"
+        root_cid = "conv-swarm-root-01"
+        sub_cid = "conv-swarm-w1"
+        swarm_dir = app_dir / "brain" / root_cid / ".system_generated" / "swarm"
+        swarm_dir.mkdir(parents=True, exist_ok=True)
+        pd_dir.mkdir(parents=True, exist_ok=True)
+        members_path = swarm_dir / "members.json"
+
+        def _write_members(applied_model: str, phase: str = "WAITING", tick: int = 1) -> None:
+            members_path.write_text(
+                json.dumps(
+                    {
+                        "members": {
+                            "auditor": {
+                                "conversation_id": sub_cid,
+                                "role": "worker",
+                                "phase": phase,
+                                "wake_mode": "waiting",
+                                "desired_model": applied_model,
+                                "applied_model": applied_model,
+                                "model": applied_model,
+                                "killed": False,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(members_path, (1796908800 + tick, 1796908800 + tick))
+
+        old_env = {
+            k: os.environ.get(k)
+            for k in ("PLUGIN_DATA", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_EXECUTABLE_DATA_DIR", "ANTIGRAVITY_LS_ADDRESS")
+        }
+        os.environ["PLUGIN_DATA"] = str(pd_dir)
+        os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(app_dir)
+        os.environ.pop("ANTIGRAVITY_EXECUTABLE_DATA_DIR", None)
+        os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        try:
+            _write_members("gemini-4-carbon-high", tick=1)
+            eng = FlowPilotEngine()
+            eng.ls_address = ""
+            eng._sync_trajectories = lambda *a, **k: False  # type: ignore[method-assign]
+            eng._model_labels["SYNTH_CARBON_ALIAS"] = "Gemini 4 Carbon (High)"
+            eng._ls_start_ts = 1796908800.0
+            t_iso = "2026-12-10T13:20:05Z"
+            eng._trajectories = {
+                root_cid: {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "stepCount": 5,
+                    "lastModifiedTime": t_iso,
+                    "summary": "Swarm Root",
+                    "trajectoryMetadata": {},
+                },
+                sub_cid: {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 2,
+                    "lastModifiedTime": t_iso,
+                    "summary": "Worker 1",
+                    "trajectoryMetadata": {
+                        "parentConversationId": root_cid,
+                        "rootConversationId": root_cid,
+                        "subagentSpec": {"typeName": "worker", "role": "Swarm Worker (auditor)"},
+                    },
+                },
+            }
+            eng._raw_parent_map = {sub_cid: (root_cid, 1)}
+            eng._raw_all_children_by_root = {root_cid: [(sub_cid, 1)]}
+            eng._known_cids = {root_cid, sub_cid}
+
+            # Verify load_swarm_members parses model field
+            m_map = load_swarm_members(eng.app_data_dir, root_cid, eng._swarm_members_cache)
+            assert m_map[sub_cid]["model"] == "gemini-4-carbon-high"
+
+            # Same logical model under alias ID must NOT trigger spurious reset
+            sub_rt = eng._get_or_create_runtime(sub_cid)
+            sub_rt.model_id = "SYNTH_CARBON_ALIAS"
+            sub_rt.model_label = "Gemini 4 Carbon (High)"
+            sub_rt.max_tokens_exact = True
+            build_local_tasks_payload(eng, now_override=1796908810.0)
+            assert sub_rt.model_id == "SYNTH_CARBON_ALIAS", "Same logical model should not reset runtime model_id"
+            assert sub_rt.max_tokens_exact is True
+
+            # Switching waiting worker model in members.json refreshes label immediately
+            _write_members("claude-opus-5-5-high", tick=2)
+            build_local_tasks_payload(eng, now_override=1796908812.0)
+            assert sub_rt.model_id == "claude-opus-5-5-high", f"Expected opus switch, got {sub_rt.model_id}"
+            assert "Opus" in sub_rt.model_label and "High" in sub_rt.model_label
+
+            # While actively running, live stream model must NOT be overwritten by members.json
+            eng._trajectories[sub_cid]["status"] = "CASCADE_RUN_STATUS_RUNNING"
+            sub_rt.composite_running = True
+            _write_members("gemini-4-neon-xhigh", phase="WORKING", tick=3)
+            build_local_tasks_payload(eng, now_override=1796908815.0)
+            assert sub_rt.model_id == "claude-opus-5-5-high", "Running subagent must keep live stream model"
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def test_install_python_priority_and_sort_order() -> None:
+    install_txt = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+    skill_txt = (REPO_ROOT / "skills" / "fast-io" / "SKILL.md").read_text(encoding="utf-8")
+
+    for label, txt in (("install.ps1", install_txt), ("SKILL.md", skill_txt)):
+        pos_prog = txt.find(r"Programs\Python\Python3*")
+        pos_agy = txt.find(r"Antigravity\python\*\python.exe")
+        assert pos_prog != -1 and pos_agy != -1, f"Missing Python candidate paths in {label}"
+        assert pos_prog < pos_agy, f"Standard installed Python must precede cached fallback in {label}"
+        tail = txt[pos_agy : pos_agy + 220]
+        assert "LastWriteTime -Descending" in tail, f"Cached Python fallback must sort by LastWriteTime in {label}"
+
+
 def main() -> int:
     cases = _load_fixtures()["cases"]
     tests = [
@@ -912,6 +1191,11 @@ def main() -> int:
         ("swarm_roster_ls_start_ts_guard", lambda: test_swarm_roster_ls_start_ts_guard()),
         ("stream_executor_metadatas_update_and_canary", lambda: test_stream_executor_metadatas_update_and_canary()),
         ("sse_since_rev_and_hint_cid_isolation", lambda: test_sse_since_rev_and_hint_cid_isolation()),
+        ("default_hud_enabled_fresh_install", lambda: test_default_hud_enabled_fresh_install()),
+        ("jetbox_fs_convergence_and_ntfs_wal_filter", lambda: test_jetbox_fs_convergence_and_ntfs_wal_filter()),
+        ("enums_canary_and_distill_waiting_steps", lambda: test_enums_canary_and_distill_waiting_steps()),
+        ("swarm_roster_model_switch_sync", lambda: test_swarm_roster_model_switch_sync()),
+        ("install_python_priority_and_sort_order", lambda: test_install_python_priority_and_sort_order()),
     ]
     passed = 0
     for name, fn in tests:
