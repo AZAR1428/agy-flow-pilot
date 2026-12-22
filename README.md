@@ -143,13 +143,13 @@ agy-flow-pilot/
 运行确定性后端回放与单元测试：
 
 ```powershell
-python -S -B tests/replay_fixture.py
+py -3 -S -B tests/replay_fixture.py
 ```
 
 提交或发版前，建议跑一遍仓库自带的零依赖隐私与版本自检：
 
 ```powershell
-python -S -B scripts/pre_publish_audit.py
+py -3 -S -B scripts/pre_publish_audit.py
 ```
 
 它会自动排查密钥字面量、高熵字符串、本机用户路径、真实邮箱、内网 IP、会话 UUID、跨文件版本同步、PE 二进制调试信息及近期 Git 提交邮箱（支持在根目录放一份被 `.gitignore` 忽略的 `.audit-denylist.local` 追加自定义词表），确认输出 `PASS: 0 findings.` 再推送。

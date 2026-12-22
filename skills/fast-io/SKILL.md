@@ -1,6 +1,6 @@
 ---
 name: fast-io
-description: Subagent and /swarm worker CLI reference for Flow Pilot Fast I/O (`grep`, `outline`, `glob_tree`) with <=8.8KB zero-spill output when plugin MCP tools are not mounted. Do not load when `fast_io_*` MCP tools are already mounted or for single small-file reads.
+description: Subagent and /swarm worker CLI reference for Flow Pilot Fast I/O (`grep`, `outline`, `glob_tree`) with <=8.8KB zero-spill output when plugin MCP tools are not mounted (子代理/蜂群无MCP时的多词代码检索、大文件符号大纲与目录树命令行). Do not load when `fast_io_*` MCP tools are already mounted or for single small-file reads.
 ---
 
 # Fast I/O Local CLI (`--cli`)
