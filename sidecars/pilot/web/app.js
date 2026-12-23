@@ -1,4 +1,4 @@
-/* Flow Pilot v4.1.0 — Main Composition Root, HUD Layout Engine & Lifecycle */
+/* Flow Pilot — Main Composition Root, HUD Layout Engine & Lifecycle */
 
 import {
   GLOBAL_TPS_HOLD_MS,

@@ -861,6 +861,7 @@ def check_version_and_host_sync(
 
     file_patterns: List[Tuple[str, re.Pattern[str], str]] = [
         ("sidecars/pilot/server.py", re.compile(r'APP_VERSION\s*=\s*"([^"]+)"'), "APP_VERSION"),
+        ("sidecars/pilot/backend/__init__.py", re.compile(r'DEFAULT_APP_VERSION\s*=\s*"([^"]+)"'), "DEFAULT_APP_VERSION"),
         ("scripts/fast_io_mcp.py", re.compile(r'SERVER_VERSION\s*=\s*"([^"]+)"'), "SERVER_VERSION"),
         ("sidecars/pilot/ui.html", re.compile(r"Flow Pilot v(\d+\.\d+\.\d+)"), "UI header version"),
         ("sidecars/pilot/host/AssemblyInfo.cs", re.compile(r'AssemblyVersion\("(\d+\.\d+\.\d+)\.0"\)'), "AssemblyVersion"),

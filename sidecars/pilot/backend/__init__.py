@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .tunables import TUNABLES, Tunables
 
-DEFAULT_APP_VERSION = "4.1.2"
+DEFAULT_APP_VERSION = "4.1.3"
 
 
 def read_app_version() -> str:

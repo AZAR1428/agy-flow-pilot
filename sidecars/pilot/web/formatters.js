@@ -1,4 +1,4 @@
-/* Flow Pilot v4.1.0 — Pure Formatters, Constants & Telemetry Normalization */
+/* Flow Pilot — Pure Formatters, Constants & Telemetry Normalization */
 
 export const HUD_DEFAULT_WIDTH = 388;
 export const HUD_MIN_WIDTH = 320;

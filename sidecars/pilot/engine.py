@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Modular multi-task stream telemetry & anomaly orchestrator for Flow Pilot v4.1.0."""
+"""Modular multi-task stream telemetry & anomaly orchestrator for Flow Pilot."""
 
 from __future__ import annotations
 
@@ -737,6 +737,17 @@ class FlowPilotEngine:
         ann = summary.get("annotations")
         if isinstance(ann, dict) and (bool(ann.get("archived", False)) or bool(ann.get("deleted", False))):
             return True
+
+        src_upper = str(summary.get("source") or "").strip().upper()
+        sum_app_dir = str(summary.get("appDataDir") or summary.get("app_data_dir") or "").strip()
+        is_cli_source = src_upper in ("CLI", "CORTEX_TRAJECTORY_SOURCE_CLI") or src_upper.endswith("_SOURCE_CLI")
+        is_external_store = is_cli_source or (
+            bool(sum_app_dir)
+            and sum_app_dir.rstrip("\\/").lower()
+            not in (self.app_data_dir.name.lower(), str(self.app_data_dir).rstrip("\\/").lower())
+        )
+        if is_external_store:
+            return False
 
         conv_dir = self.app_data_dir / "conversations"
         if not conv_dir.is_dir():

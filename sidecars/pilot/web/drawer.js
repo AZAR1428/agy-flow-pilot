@@ -1,4 +1,4 @@
-/* Flow Pilot v4.1.0 — Details Drawer, Thinking Split, Schema Canary Banner & ForceStopCascadeTree */
+/* Flow Pilot — Details Drawer, Thinking Split, Schema Canary Banner & ForceStopCascadeTree */
 
 import {
   computeNativeRetryRemainingSec,

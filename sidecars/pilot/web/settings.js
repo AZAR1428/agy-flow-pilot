@@ -1,4 +1,4 @@
-/* Flow Pilot v4.1.0 — Slim Settings Drawer & Real Fast I/O Statistics */
+/* Flow Pilot — Slim Settings Drawer & Real Fast I/O Statistics */
 
 import { HUD_STACK_MIN_H, clamp, num, setTextIfChanged } from "./formatters.js";
 import { apiFetch } from "./state_store.js";

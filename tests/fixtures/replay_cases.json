@@ -1,5 +1,5 @@
 {
-  "description": "Sanitized synthetic stream and telemetry replay fixtures for Flow Pilot v4.1.0 deterministic verification.",
+  "description": "Sanitized synthetic stream and telemetry replay fixtures for Flow Pilot deterministic verification.",
   "cases": {
     "cold_start_backoff": {
       "failure_attempts": 10,

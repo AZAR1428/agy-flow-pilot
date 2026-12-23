@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Centralized tunables, defaults, and status constants for Flow Pilot v4.1.0."""
+"""Centralized tunables, defaults, and status constants for Flow Pilot."""
 
 from __future__ import annotations
 

@@ -45,7 +45,18 @@ Flow Pilot 只聚焦这两件事，并且保持克制——**纯本机 `127.0.0.
 
 ## 快速安装
 
-环境要求：Windows 10/11、Python 3.10+、Google Antigravity（可选安装 `rg` / ripgrep 以获得极致检索速度）。
+环境要求：Windows 10/11、Python 3.10+、Google Antigravity（可选安装 `rg` / ripgrep 以获得更快检索速度）。
+
+### 方式一：从 GitHub Release 安装包安装（推荐）
+
+从 [Releases](https://github.com/AZAR1428/agy-flow-pilot/releases) 下载对应版本的 `agy-flow-pilot-v4.1.3.zip` 与 `SHA256SUMS.txt`（可选用 `Get-FileHash` 核对 SHA-256），解压至任意本地目录后在 PowerShell 中运行：
+
+```powershell
+cd agy-flow-pilot-v4.1.3
+.\install.ps1
+```
+
+### 方式二：从源码仓安装（开发 / 贡献）
 
 ```powershell
 git clone https://github.com/AZAR1428/agy-flow-pilot.git
@@ -53,14 +64,17 @@ cd agy-flow-pilot
 .\install.ps1
 ```
 
+> **提示（Workspace Trust）**：在客户端中打开源码仓目录时，若弹出 **Workspace Trust** 受限模式提示（受限模式下会禁用本地脚本运行与部分任务），请先将源码仓目录加入信任区，或直接在系统 PowerShell 窗口中执行 `.\install.ps1` 与构建测试命令。
+
 安装脚本会执行以下操作：
-- 按白名单把运行时必需文件、`README.md` 与 `docs/` 展示图拷贝到 `%USERPROFILE%\.gemini\config\plugins\agy-flow-pilot\`（供主窗口插件总览卡片展示，开发脚本与测试代码不会带入运行目录）。
-- 热更新前自动停止旧版进程，清理遗留 `__pycache__` 与历史残留文件，优先探测并绑定本机独立 Python 3.10+ 或 `uv` Python（仅全机缺失时才按修改时间回退客户端本地缓存；缓存目录随客户端更新清理后重跑 `install.ps1` 即可）并写入运行配置（`mcp_config.json` 保持 `${PLUGIN_ROOT}/scripts/fast_io_mcp.py` 相对插件根路径）。
+- 按白名单把运行时必需文件、`README.md` 与 `docs\*.png` 展示图拷贝到 `%USERPROFILE%\.gemini\config\plugins\agy-flow-pilot\`（C# 源码 `*.cs`/`*.csproj`、`docs\*.md` 工程文档、开发脚本与测试代码不会带入运行目录）。
+- 热更新前自动校验目标目录的 `.install-manifest.json`：若检测到已安装目录中的文件曾被直接手改，脚本会列出差异文件并中止覆盖，避免静默覆盖手工修改；确认要以源码仓覆盖时传入 `.\install.ps1 -Force` 即可。
+- 停止旧版运行进程，清理遗留 `__pycache__` 与历史残留文件，按语义版本号降序优先探测并绑定本机独立 Python 3.10+（或 `uv` / `scoop` / `conda` Python，仅全机缺失时才按修改时间回退客户端本地缓存；缓存目录随客户端更新清理后重跑 `install.ps1` 即可）并写入运行配置（`mcp_config.json` 保持 `${PLUGIN_ROOT}/scripts/fast_io_mcp.py` 相对插件根路径）。
 - **绝不修改 `~/.gemini/config/config.json` 或 `~/.gemini/config/hooks.json`**。
 
-### 可选：为只读 Fast I/O 添加静态权限放行
+### 可选：在 `Request Review` 模式下放行只读 Fast I/O
 
-`fast_io` 三个工具均已声明 `readOnlyHint: true`。当前客户端默认权限模式为 `Request Review`；如果你希望在 `Request Review` 下对这三个只读工具免弹窗放行，请在客户端的 **Settings → Agent → Permissions**（或输入框底部权限模式切换器）中放行以下规则，无需手改本地配置文件：
+`fast_io` 三个工具均已声明 `readOnlyHint: true` 与 `destructiveHint: false`。在默认 `Auto` / `Turbo` 权限模式下，这三个只读工具会自动免弹窗放行，无需额外配置；仅当你把客户端权限模式切换为 `Request Review` 且希望免弹窗调用时，再在客户端 **Settings → Agent → Permissions**（或输入框底部权限模式切换器）中添加以下放行规则，无需手改本地配置文件：
 
 ```text
 mcp(agy-flow-pilot_fast_io/*)
@@ -72,15 +86,15 @@ mcp(agy-flow-pilot_fast_io/*)
 
 ```text
 agy-flow-pilot/
-├── VERSION                    # 唯一版本号真源 (4.1.2)
-├── plugin.json                # 插件清单与元信息 (v4.1.2)
+├── VERSION                    # 唯一版本号真源 (4.1.3)
+├── plugin.json                # 插件清单与元信息 (v4.1.3)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
-├── install.ps1                # 白名单安装与无感热更新脚本
+├── install.ps1                # 白名单安装、-StageOnly 暂存导出与漂移防覆盖脚本
 ├── LICENSE                    # MIT 开源许可
 ├── THIRD_PARTY_NOTICES.md     # 微软 WebView2 SDK 许可声明
 ├── assets/
 │   └── logo.svg               # 插件图标
-├── docs/                      # README 与插件总览展示图（随 README.md 一并安装）
+├── docs/                      # README 展示图（*.png 随安装部署；UPGRADE_INVARIANTS.md 仅留源码仓）
 ├── rules/
 │   └── AGENTS.md              # Fast I/O 路由、真实 Python 与进度播报规则 (~0.5 KB)
 ├── skills/
@@ -89,7 +103,8 @@ agy-flow-pilot/
 ├── scripts/
 │   ├── fast_io_mcp.py         # 零依赖 <=8.8 KB Fast I/O MCP 与 --cli 引擎
 │   ├── build_host.ps1         # 宿主编译脚本（先跑自测再出无符号生产二进制）
-│   └── pre_publish_audit.py   # 发布前隐私、密钥、版本同步与 PE 二进制自检脚本
+│   ├── pre_publish_audit.py   # 发布前隐私、密钥、版本同步与 PE 二进制自检脚本
+│   └── release_package.py     # 确定性 .zip 安装包构建、校验与 GitHub Release 发版脚本
 ├── tests/
 │   ├── replay_fixture.py      # 确定性流帧回放与 JSON Patch 单元测试套件
 │   └── fixtures/              # 脱敏合成回放夹具
@@ -108,6 +123,10 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v4.1.3**：客户端 2.43.0 与 CLI 1.6.2 适配、安装防误改保护与确定性发布包流水线——
+  - **修复 CLI 来源会话误判删除**：`engine.py` 的 `_is_conversation_removed` 对 `source` 为 `CORTEX_TRAJECTORY_SOURCE_CLI`（精确匹配或 `_SOURCE_CLI` 结尾，不影响 `CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT` 桌面会话）或外部 `appDataDir` 的会话跳过桌面目录 `.db` 存在性校验，仅按显式删除/归档标志清理，消除 CLI 1.6.2 独立数据目录引发的误删，并补齐回归测试与去版本号 Gemini / Helium 模型标签解析测试（`23/23`）。
+  - **安装白名单收口与防覆盖保护**：`install.ps1` 排除 `*.cs`/`*.csproj` 与 `docs\*.md` 不进运行目录，新增 `.install-manifest.json` 覆盖前 SHA-256 校验（检测到运行目录被手改默认中止，传 `-Force` 覆盖）、`-StageOnly <Dir>` 纯净打包导出模式及语义版本号降序 Python 探测（修复 `Python39` 排在 `Python312` 前的问题），同步更新 `skills/fast-io/SKILL.md`。
+  - **确定性 Release 安装包与工程文档固化**：新增纯标准库 `scripts/release_package.py`（复用 `install.ps1 -StageOnly`、确定性 Python `zipfile` 打包、`agy plugin validate --strict --json` 严格校验与 `SHA256SUMS.txt` 生成）和 0 常驻 Token 的 `docs/UPGRADE_INVARIANTS.md`，清理 11 处旧版注释头并更新权限说明与 Release 安装指引。
 - **v4.1.2**：后台长时脚本超时防误报优化——将主会话、子代理与无流 SQLite 回退的后台脚本超时门槛统一放宽至 30 分钟连续静默（`BG_SCRIPT_STALL_SILENCE_SEC = 1800.0`），中途有新日志输出自动重置计时，消除静默下载大文件、长时编译或缓冲脚本的“后台超时”误报。
 - **v4.1.1**：客户端新契约适配、Jetbox 轮询收敛与全新安装体验统一——
   - **新装默认开启桌面浮窗与 Jetbox 轮询收敛**：统一后端 `DEFAULT_HUD_CONFIG["enabled"] = True` 及宿主管理回退值，消除新装前后端默认值分裂；Jetbox 稳态在线时收敛文件系统监听触发的全量 `GetAllCascadeTrajectories` 轮询，并在 Windows NTFS 下过滤 `-wal`/`-shm`/`.tmp` 瞬态文件抖动，仅在存在未流订阅活跃会话或真实会话文件增删超 3 秒无推送时执行单次补偿同步。

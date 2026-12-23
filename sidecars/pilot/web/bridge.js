@@ -1,4 +1,4 @@
-/* Flow Pilot v4.1.0 — Zero-Size Sleep, /api/cmd Focus Bridge & Native HUD Host Bridge */
+/* Flow Pilot — Zero-Size Sleep, /api/cmd Focus Bridge & Native HUD Host Bridge */
 
 import {
   HUD_CUSTOM_MAX_H,

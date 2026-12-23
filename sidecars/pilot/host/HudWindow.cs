@@ -16,7 +16,7 @@ namespace AgyFlowPilot
 {
     internal sealed class HudWindow : Form
     {
-        public const string HostVersion = "4.1.2";
+        public const string HostVersion = "4.1.3";
         public const string LightweightBrowserArgs =
             "--disable-features=msSmartScreenProtection,Translate,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess --renderer-process-limit=1 --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check";
 

@@ -1,4 +1,4 @@
-/* Flow Pilot v4.1.0 — Task Cards, Subagent Rows (Direct Focus) & Idle History List */
+/* Flow Pilot — Task Cards, Subagent Rows (Direct Focus) & Idle History List */
 
 import {
   clamp,

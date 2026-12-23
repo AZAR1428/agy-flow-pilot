@@ -12,13 +12,35 @@ description: Subagent and /swarm worker CLI reference for Flow Pilot Fast I/O (`
 
 ## 1. Locate a real Python 3.10+ interpreter (Windows PowerShell 5.1)
 
-Skip WindowsApps stub `python.exe`/`python3.exe` shims:
+Skip zero-byte WindowsApps `python.exe`/`python3.exe` shims and sort versioned directories numerically descending (so `Python312` ranks ahead of `Python39`):
 
 ```powershell
-$py = (Get-Command py.exe -EA SilentlyContinue | ForEach-Object { & $_.Source -3 -c "import sys; print(sys.executable)" 2>$null } | Select-Object -First 1)
-if (-not $py) { $py = @(Get-ChildItem "$env:APPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe","$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe","$env:ProgramFiles\Python3*\python.exe" -EA SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName)[0] }
-if (-not $py) { $py = (Get-Command python.exe -All -EA SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1 -ExpandProperty Source) }
-if (-not $py) { $py = @(Get-ChildItem "$env:LOCALAPPDATA\Antigravity\python\*\python.exe" -EA SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName)[0] }
+$pyVer = {
+    param([string]$p)
+    if ($p -match '(?i)cpython-(\d+)\.(\d+)(?:\.(\d+))?') { return @([int]$Matches[1], [int]$Matches[2], $(if ($Matches[3]) { [int]$Matches[3] } else { 0 })) }
+    if ($p -match '(?i)(?:^|[\\/])python(\d)(\d+)(?:$|[\\/-])') { return @([int]$Matches[1], [int]$Matches[2], 0) }
+    return @(0, 0, 0)
+}
+$cands = New-Object System.Collections.Generic.List[string]
+Get-Command py.exe -EA SilentlyContinue | ForEach-Object { $p = (& $_.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1); if ($p) { $cands.Add($p.Trim()) } }
+foreach ($g in @(
+    "$env:APPDATA\uv\python\cpython-3*\python.exe",
+    "$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe",
+    "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe",
+    "$env:USERPROFILE\scoop\apps\python*\current\python.exe",
+    "$env:USERPROFILE\miniconda3\python.exe",
+    "$env:USERPROFILE\anaconda3\python.exe",
+    "$env:ProgramFiles\Python3*\python.exe"
+)) {
+    Get-Item $g -EA SilentlyContinue | Sort-Object `
+        @{ Expression = { (& $pyVer $_.FullName)[0] }; Descending = $true }, `
+        @{ Expression = { (& $pyVer $_.FullName)[1] }; Descending = $true }, `
+        @{ Expression = { (& $pyVer $_.FullName)[2] }; Descending = $true }, `
+        @{ Expression = { $_.FullName }; Descending = $true } | ForEach-Object { $cands.Add($_.FullName) }
+}
+Get-Command python.exe -All -EA SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | ForEach-Object { $cands.Add($_.Source) }
+Get-Item "$env:LOCALAPPDATA\Antigravity\python\*\python.exe" -EA SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object { $cands.Add($_.FullName) }
+$py = $cands | Select-Object -Unique | Where-Object { (Test-Path -LiteralPath $_) -and (Get-Item -LiteralPath $_).Length -gt 0 -and ((& $_ -S -B -c "import sys; print(int(sys.version_info >= (3, 10)))" 2>$null | Select-Object -First 1) -eq '1') } | Select-Object -First 1
 $fio = Join-Path $env:USERPROFILE '.gemini\config\plugins\agy-flow-pilot\scripts\fast_io_mcp.py'
 ```
 

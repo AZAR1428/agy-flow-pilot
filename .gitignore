@@ -32,3 +32,6 @@ hook_state/
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Release build artifacts
+dist/

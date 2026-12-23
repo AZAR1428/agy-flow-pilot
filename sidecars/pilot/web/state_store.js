@@ -1,4 +1,4 @@
-/* Flow Pilot v4.1.0 — RFC 6902 JSON Patch, Auth API & Rev-Indexed SSE Data Store */
+/* Flow Pilot — RFC 6902 JSON Patch, Auth API & Rev-Indexed SSE Data Store */
 
 import {
   POLL_IDLE_MS,

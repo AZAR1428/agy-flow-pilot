@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic replay & unit verification harness for Flow Pilot v4.1.2.
+"""Deterministic replay & unit verification harness for Flow Pilot v4.1.3.
 
 Zero third-party dependencies. Run via:
     python -S -B tests/replay_fixture.py
@@ -31,7 +31,7 @@ def _load_fixtures() -> dict:
 def test_version_single_source() -> None:
     ver_file = (REPO_ROOT / "VERSION").read_text("utf-8").strip()
     manifest = json.loads((REPO_ROOT / "plugin.json").read_text("utf-8"))
-    assert ver_file == "4.1.2", f"Unexpected VERSION: {ver_file!r}"
+    assert ver_file == "4.1.3", f"Unexpected VERSION: {ver_file!r}"
     assert manifest.get("version") == ver_file, (
         f"plugin.json version {manifest.get('version')!r} != VERSION {ver_file!r}"
     )
@@ -1229,6 +1229,126 @@ def test_bg_script_30min_continuous_silence_threshold() -> None:
     assert hb_off["isStalled"] is False
 
 
+def test_cli_source_summary_not_purged_without_desktop_db() -> None:
+    from engine import FlowPilotEngine
+
+    t_now = 1797600000.0
+    old_iso = "2026-12-18T10:00:00Z"  # Well beyond NEW_CONV_DB_GRACE_SEC
+    with tempfile.TemporaryDirectory() as td:
+        app_root = Path(td) / "antigravity"
+        pd_dir = Path(td) / "plugin_data"
+        (app_root / "conversations").mkdir(parents=True, exist_ok=True)
+        pd_dir.mkdir(parents=True, exist_ok=True)
+
+        old_env = {
+            k: os.environ.get(k)
+            for k in ("PLUGIN_DATA", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_EXECUTABLE_DATA_DIR", "ANTIGRAVITY_LS_ADDRESS")
+        }
+        os.environ["PLUGIN_DATA"] = str(pd_dir)
+        os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(app_root)
+        os.environ.pop("ANTIGRAVITY_EXECUTABLE_DATA_DIR", None)
+        os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        try:
+            eng = FlowPilotEngine()
+            base_summary = {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "stepCount": 5,
+                "createdTime": old_iso,
+                "lastModifiedTime": old_iso,
+                "summary": "CLI Task",
+            }
+
+            # 1) Plain desktop summary with missing .db past grace window -> treated as removed
+            assert eng._is_conversation_removed("conv-desktop-gone", dict(base_summary), t_now) is True
+
+            # 1b) Desktop CASCADE_CLIENT contains substring 'CLI' inside 'CLIENT' -> must STILL be removed!
+            for desktop_src in ("CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT", "CASCADE_CLIENT"):
+                desktop_client_sum = {**base_summary, "source": desktop_src}
+                assert eng._is_conversation_removed("conv-desktop-client", desktop_client_sum, t_now) is True, (
+                    f"Desktop source {desktop_src!r} must not be misclassified as CLI"
+                )
+
+            # 2) CLI source summary without desktop .db past grace window -> NOT purged
+            cli_sum = {**base_summary, "source": "CORTEX_TRAJECTORY_SOURCE_CLI"}
+            assert eng._is_conversation_removed("conv-cli-01", cli_sum, t_now) is False
+            assert eng._is_conversation_removed("conv-cli-short", {**base_summary, "source": "CLI"}, t_now) is False
+
+            # 3) External appDataDir / app_data_dir without desktop .db -> NOT purged
+            ext_camel = {**base_summary, "appDataDir": "antigravity-cli"}
+            ext_snake = {**base_summary, "app_data_dir": "antigravity-cli"}
+            assert eng._is_conversation_removed("conv-cli-02", ext_camel, t_now) is False
+            assert eng._is_conversation_removed("conv-cli-03", ext_snake, t_now) is False
+
+            # 4) Same desktop appDataDir without .db past grace window -> treated as removed
+            same_desktop = {**base_summary, "appDataDir": "antigravity"}
+            assert eng._is_conversation_removed("conv-desktop-same-dir", same_desktop, t_now) is True
+
+            # 5) Explicit archived/deleted flags still remove CLI sessions immediately
+            for extra in (
+                {"archived": True},
+                {"deleted": True},
+                {"isArchived": True},
+                {"isDeleted": True},
+                {"annotations": {"archived": True}},
+                {"annotations": {"deleted": True}},
+            ):
+                removed_cli = {**cli_sum, **extra}
+                assert eng._is_conversation_removed("conv-cli-explicit", removed_cli, t_now) is True, (
+                    f"Explicit flag {extra} must still purge CLI session"
+                )
+
+            # 6) Jetbox frame keeps active CLI summary and drops explicitly archived CLI summary
+            eng._on_jetbox_state_change(True)
+            eng._apply_jetbox_summaries_frame(
+                {
+                    "conv-cli-live": cli_sum,
+                    "conv-cli-dead": {**cli_sum, "archived": True},
+                },
+                [],
+                now_override=t_now,
+            )
+            assert "conv-cli-live" in eng._trajectories
+            assert "conv-cli-dead" not in eng._trajectories
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def test_helium_and_versionless_gemini_model_labels() -> None:
+    from backend.proto_utils import needs_model_label_refresh
+    from engine import FlowPilotEngine
+
+    with tempfile.TemporaryDirectory() as td:
+        old_pd = os.environ.get("PLUGIN_DATA")
+        os.environ["PLUGIN_DATA"] = td
+        try:
+            eng = FlowPilotEngine()
+            cases = [
+                ("gemini-helium-high", "", "", "Gemini Helium (High)"),
+                ("gemini-helium-low", "", "", "Gemini Helium (Low)"),
+                ("gemini-helium", "", "", "Gemini Helium"),
+                ("MODEL_GEMINI_HELIUM_HIGH", "", "", "Gemini Helium (High)"),
+                ("gemini-carbon-high", "", "", "Gemini Carbon (High)"),
+                ("gemini-neon-xhigh", "", "", "Gemini Neon (XHigh)"),
+                ("gemini-hydrogen-low", "", "", "Gemini Hydrogen (Low)"),
+                ("gemini-flash", "", "", "Gemini Flash"),
+                ("gemini-flash-high", "", "", "Gemini Flash (High)"),
+                ("SYNTH_HELIUM_ALIAS", "", "Gemini Helium (High)", "Gemini Helium (High)"),
+            ]
+            for mid, mname, disp, expected in cases:
+                got = eng._resolve_model_label(mid, mname, disp)
+                assert got == expected, f"_resolve_model_label({mid!r}, {mname!r}, {disp!r}) -> {got!r}, expected {expected!r}"
+                assert needs_model_label_refresh(got) is False, f"Resolved label {got!r} should not need refresh"
+        finally:
+            if old_pd is None:
+                os.environ.pop("PLUGIN_DATA", None)
+            else:
+                os.environ["PLUGIN_DATA"] = old_pd
+
+
 def main() -> int:
     cases = _load_fixtures()["cases"]
     tests = [
@@ -1253,6 +1373,8 @@ def main() -> int:
         ("swarm_roster_model_switch_sync", lambda: test_swarm_roster_model_switch_sync()),
         ("install_python_priority_and_sort_order", lambda: test_install_python_priority_and_sort_order()),
         ("bg_script_30min_continuous_silence_threshold", lambda: test_bg_script_30min_continuous_silence_threshold()),
+        ("cli_source_summary_not_purged_without_desktop_db", lambda: test_cli_source_summary_not_purged_without_desktop_db()),
+        ("helium_and_versionless_gemini_model_labels", lambda: test_helium_and_versionless_gemini_model_labels()),
     ]
     passed = 0
     for name, fn in tests:
