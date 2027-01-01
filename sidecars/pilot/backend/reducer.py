@@ -69,6 +69,7 @@ class ConversationRuntime:
         "archived_children_usage", "usage_hydrated",
         "cache_miss_streak", "last_cache_gm_key", "gm_exempt_cache_keys", "cache_exempt_next_turn",
         "last_turn_at", "last_turn_cache_exempt", "fork_parent_cid", "fork_exempt_applied",
+        "evaluated_tool_batch_pidxs", "serial_tool_batches", "parallel_tool_batches", "last_tool_batch_serial",
         "probe_fail_count", "probe_retry_after",
     )
 
@@ -142,6 +143,10 @@ class ConversationRuntime:
         self.last_turn_cache_exempt: bool = False
         self.fork_parent_cid: str = ""
         self.fork_exempt_applied: bool = False
+        self.evaluated_tool_batch_pidxs: set[int] = set()
+        self.serial_tool_batches: int = 0
+        self.parallel_tool_batches: int = 0
+        self.last_tool_batch_serial: Optional[bool] = None
         self.probe_fail_count: int = 0
         self.probe_retry_after: float = 0.0
 
@@ -910,6 +915,25 @@ def prettify_model_slug(raw: str, explicit_tier: str) -> str:
     return f"{base} ({explicit_tier})" if explicit_tier else base
 
 
+_LEGACY_GEMINI4_CAL_DISPLAY_RE = re.compile(
+    r"^GEMINI\s+4\s+(NEON|CARBON|HYDROGEN|HELIUM|ARGON)\b",
+    re.IGNORECASE,
+)
+_LEGACY_GEMINI4_CAL_SLUG_RE = re.compile(
+    r"^GEMINI[-_]4[-_](NEON|CARBON|HYDROGEN|HELIUM|ARGON)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_model_cal_key(key: str) -> str:
+    ku = " ".join((key or "").strip().upper().split())
+    if not ku:
+        return ""
+    ku = _LEGACY_GEMINI4_CAL_DISPLAY_RE.sub(r"GEMINI \1", ku)
+    ku = _LEGACY_GEMINI4_CAL_SLUG_RE.sub(r"GEMINI-\1", ku)
+    return ku
+
+
 def is_poisoned_claude_cal(key_upper: str, item: dict[str, float]) -> bool:
     if any(tok in key_upper for tok in ("CLAUDE", "SONNET", "OPUS", "HAIKU")):
         if "think" not in item and float(item.get("resp") or 0.0) >= 2.0:
@@ -929,7 +953,7 @@ def parse_model_cal_dict(raw: Any) -> dict[str, dict[str, float]]:
     for k, v in raw["models"].items():
         if (
             not isinstance(k, str)
-            or not (ku := k.strip().upper())
+            or not (ku := normalize_model_cal_key(k))
             or ku == "AUTO"
             or needs_model_label_refresh(ku)
             or not isinstance(v, dict)
@@ -947,10 +971,112 @@ def parse_model_cal_dict(raw: Any) -> dict[str, dict[str, float]]:
         if item:
             u_ts = finite_float(v.get("updatedAt"))
             item["updatedAt"] = round(u_ts, 1) if (u_ts is not None and u_ts > 0.0) else 0.0
-            loaded[ku] = item
-            if len(loaded) >= TUNABLES.MAX_MODEL_CALIBRATIONS:
-                break
+            existing = loaded.get(ku)
+            if existing is None:
+                if len(loaded) >= TUNABLES.MAX_MODEL_CALIBRATIONS:
+                    continue
+                loaded[ku] = item
+            else:
+                if float(item.get("updatedAt") or 0.0) >= float(existing.get("updatedAt") or 0.0):
+                    combined = dict(existing)
+                    combined.update(item)
+                else:
+                    combined = dict(item)
+                    combined.update(existing)
+                if "think" in combined or "resp" in combined:
+                    combined.pop("overall", None)
+                loaded[ku] = combined
     return loaded
+
+
+_ASYNC_OR_META_BATCH_TOOLS = frozenset(
+    {
+        "run_command",
+        "run_workflow",
+        "schedule",
+        "wait",
+        "ask_question",
+        "invoke_subagent",
+        "send_message",
+        "manage_task",
+        "manage_subagents",
+        "swarm",
+        "swarm_wait",
+        "post_message",
+    }
+)
+
+
+def evaluate_completed_tool_batches_locked(
+    rt: ConversationRuntime,
+    bg_indices: set[int],
+    conversation_idle: bool = False,
+) -> None:
+    if len(rt.steps_by_idx) < 3:
+        return
+    ordered_idxs = sorted(rt.steps_by_idx.keys())
+    n = len(ordered_idxs)
+    i = 0
+    while i < n:
+        p_idx = ordered_idxs[i]
+        p_st = rt.steps_by_idx[p_idx]
+        if p_st.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            i += 1
+            continue
+        j = i + 1
+        batch_steps: list[dict[str, Any]] = []
+        closed_by_boundary = False
+        while j < n:
+            s_idx = ordered_idxs[j]
+            st = rt.steps_by_idx[s_idx]
+            stype = str(st.get("type") or "")
+            if stype in ("CORTEX_STEP_TYPE_PLANNER_RESPONSE", "CORTEX_STEP_TYPE_USER_INPUT"):
+                closed_by_boundary = True
+                break
+            batch_steps.append(st)
+            j += 1
+        if batch_steps and p_idx not in rt.evaluated_tool_batch_pidxs:
+            if p_st.get("status") not in ("RUNNING", "PENDING", "WAITING", "QUEUED") and (
+                closed_by_boundary or conversation_idle
+            ):
+                all_terminal = all(
+                    str(bs.get("status") or "") not in ("RUNNING", "PENDING", "WAITING", "QUEUED")
+                    for bs in batch_steps
+                )
+                if all_terminal:
+                    rt.evaluated_tool_batch_pidxs.add(p_idx)
+                    sync_intervals: list[tuple[float, float]] = []
+                    for bs in batch_steps:
+                        if bs.get("status") != "DONE" or bs.get("isDaemon"):
+                            continue
+                        if int(bs.get("idx", -1)) in bg_indices:
+                            continue
+                        tname = normalize_tool_key(str(bs.get("toolName") or ""))
+                        if tname in _ASYNC_OR_META_BATCH_TOOLS:
+                            continue
+                        raw_s = float(bs.get("rawStartedAt") or 0.0)
+                        comp_s = float(bs.get("completedAt") or 0.0)
+                        if raw_s > 0.0 and comp_s >= raw_s:
+                            sync_intervals.append((raw_s, comp_s))
+                    if len(sync_intervals) >= 2:
+                        sync_intervals.sort(key=lambda pair: (pair[0], pair[1]))
+                        has_overlap = False
+                        max_end = sync_intervals[0][1]
+                        for s_ts, e_ts in sync_intervals[1:]:
+                            if s_ts < (max_end - 0.0005):
+                                has_overlap = True
+                                break
+                            if e_ts > max_end:
+                                max_end = e_ts
+                        if has_overlap:
+                            rt.parallel_tool_batches += 1
+                            rt.last_tool_batch_serial = False
+                        else:
+                            rt.serial_tool_batches += 1
+                            rt.last_tool_batch_serial = True
+        i = j if j > i + 1 else (i + 1)
+    if len(rt.evaluated_tool_batch_pidxs) > 240:
+        rt.evaluated_tool_batch_pidxs = set(sorted(rt.evaluated_tool_batch_pidxs)[-160:])
 
 
 # ------------------------------------------------------------------
@@ -2142,6 +2268,7 @@ def apply_agent_state_update(
             len(rt.raw_groups),
             int((rt.ts_last_completed or {}).get("stepIndex", -1)),
             int((rt.ts_last_completed or {}).get("outputTokens", 0)),
+            rt.last_tool_batch_serial,
         )
         was_loop_active = (
             short_run_status(rt.raw_status) == "RUNNING"
@@ -2412,6 +2539,7 @@ def apply_agent_state_update(
                 prev_steps_snap = dict(rt.steps_by_idx) if is_initial else None
                 if is_initial:
                     rt.steps_by_idx.clear()
+                    rt.evaluated_tool_batch_pidxs.clear()
                 if "totalLength" in steps_upd:
                     total_len = max(0, int(steps_upd.get("totalLength") or 0))
                     rt.total_steps = total_len
@@ -2578,6 +2706,7 @@ def apply_agent_state_update(
                         "isDaemon": is_daemon_step,
                         "durationSec": round(sched_dur_sec, 1) if sched_dur_sec > 0.0 else 0.0,
                         "createdAt": created_ts,
+                        "rawStartedAt": started_raw_ts,
                         "startedAt": eff_started_ts,
                         "completedAt": completed_ts,
                         "viewableAt": viewable_ts,
@@ -2740,6 +2869,18 @@ def apply_agent_state_update(
         elif not has_exec_status_field and (active_step_grew or finalized_in_loop):
             rt.native_retry = None
 
+        if isinstance(main_upd, dict) and (main_upd.get("stepsUpdate") is not None or explicit_stop):
+            is_conv_idle = explicit_stop or (
+                short_run_status(rt.raw_status) not in ACTIVE_ROOT_STATUSES
+                and short_run_status(rt.raw_executor_loop_status) not in ACTIVE_ROOT_STATUSES
+                and rt.ts_active_step_idx < 0
+            )
+            evaluate_completed_tool_batches_locked(
+                rt,
+                collect_bg_step_indices_locked(rt),
+                conversation_idle=is_conv_idle,
+            )
+
         if is_initial:
             rt.usage_hydrated = True
         if rt.usage_hydrated and rt.total_steps > 0:
@@ -2793,6 +2934,7 @@ def apply_agent_state_update(
             len(rt.raw_groups),
             int((rt.ts_last_completed or {}).get("stepIndex", -1)),
             int((rt.ts_last_completed or {}).get("outputTokens", 0)),
+            rt.last_tool_batch_serial,
         )
         structural_changed = (post_rev_sig != pre_rev_sig) or is_initial
         if structural_changed:

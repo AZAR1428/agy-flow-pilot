@@ -49,10 +49,10 @@ Flow Pilot 只聚焦这两件事，并且保持克制——**纯本机 `127.0.0.
 
 ### 方式一：从 GitHub Release 安装包安装（推荐）
 
-从 [Releases](https://github.com/AZAR1428/agy-flow-pilot/releases) 下载对应版本的 `agy-flow-pilot-v4.1.3.zip` 与 `SHA256SUMS.txt`（可选用 `Get-FileHash` 核对 SHA-256），解压至任意本地目录后在 PowerShell 中运行：
+从 [Releases](https://github.com/AZAR1428/agy-flow-pilot/releases) 下载对应版本的 `agy-flow-pilot-v4.1.4.zip` 与 `SHA256SUMS.txt`（可选用 `Get-FileHash` 核对 SHA-256），解压至任意本地目录后在 PowerShell 中运行：
 
 ```powershell
-cd agy-flow-pilot-v4.1.3
+cd agy-flow-pilot-v4.1.4
 .\install.ps1
 ```
 
@@ -86,8 +86,8 @@ mcp(agy-flow-pilot_fast_io/*)
 
 ```text
 agy-flow-pilot/
-├── VERSION                    # 唯一版本号真源 (4.1.3)
-├── plugin.json                # 插件清单与元信息 (v4.1.3)
+├── VERSION                    # 唯一版本号真源 (4.1.4)
+├── plugin.json                # 插件清单与元信息 (v4.1.4)
 ├── mcp_config.json            # fast_io 3 工具 Eager MCP 配置
 ├── install.ps1                # 白名单安装、-StageOnly 暂存导出与漂移防覆盖脚本
 ├── LICENSE                    # MIT 开源许可
@@ -123,6 +123,10 @@ agy-flow-pilot/
 
 ## 近期版本变化
 
+- **v4.1.4**：全量模型目录同步、档位路由与高思考枚举徽标、多工具串行诊断与校准键合并——
+  - **补拉 `GetAvailableModels` 全量模型表**：`_sync_models_if_needed` 在 `GetCascadeModelConfigData` 基础上增量读取 `GetAvailableModels`（带异常隔离回退），补齐 `*-tiered-*` 及后台执行模型的显示名称、上下文上限、`thinkingLevel` 与 `tieredModelIds` 档位归属，消除首轮未解析占位符。
+  - **档位路由、`TL=100` 与工具串行克制提示**：抽屉模型栏仅在命中档位别名（`Tier: pro` / `Tier: flash`）或非标准高思考档（`TL>=100`，附带低思考轮次提醒）时展示琥珀色徽标；基于同步工具步骤真实 `startedAt -> completedAt` 区间检测单轮多工具零重叠串行状态并展示静音提示（客户端恢复并行执行后自动隐去）。
+  - **历史测速校准键去版本号合并**：对 `model_calibration.json` 读写路径中的 `GEMINI 4 <元素代号>` 与去版本号后的 `GEMINI <元素代号>` 自动合并归一，保持跨版本测速与吞吐预估连续性。
 - **v4.1.3**：客户端 2.43.0 与 CLI 1.6.2 适配、安装防误改保护与确定性发布包流水线——
   - **修复 CLI 来源会话误判删除**：`engine.py` 的 `_is_conversation_removed` 对 `source` 为 `CORTEX_TRAJECTORY_SOURCE_CLI`（精确匹配或 `_SOURCE_CLI` 结尾，不影响 `CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT` 桌面会话）或外部 `appDataDir` 的会话跳过桌面目录 `.db` 存在性校验，仅按显式删除/归档标志清理，消除 CLI 1.6.2 独立数据目录引发的误删，并补齐回归测试与去版本号 Gemini / Helium 模型标签解析测试（`23/23`）。
   - **安装白名单收口与防覆盖保护**：`install.ps1` 排除 `*.cs`/`*.csproj` 与 `docs\*.md` 不进运行目录，新增 `.install-manifest.json` 覆盖前 SHA-256 校验（检测到运行目录被手改默认中止，传 `-Force` 覆盖）、`-StageOnly <Dir>` 纯净打包导出模式及语义版本号降序 Python 探测（修复 `Python39` 排在 `Python312` 前的问题），同步更新 `skills/fast-io/SKILL.md`。

@@ -154,6 +154,20 @@ def find_executable(name: str, explicit: str, fallbacks: Sequence[str]) -> str:
     return ""
 
 
+def find_optional_executable(name: str, explicit: str, fallbacks: Sequence[str]) -> str:
+    if explicit:
+        if os.path.isfile(explicit):
+            return explicit
+        fail(f"Explicit {name} executable not found: {explicit}")
+    found = shutil.which(name)
+    if found and os.path.isfile(found):
+        return found
+    for cand in fallbacks:
+        if cand and os.path.isfile(cand):
+            return cand
+    return ""
+
+
 def resolve_tools(args: argparse.Namespace) -> dict[str, str]:
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
@@ -181,7 +195,7 @@ def resolve_tools(args: argparse.Namespace) -> dict[str, str]:
                 os.path.join(local_app, "Programs", "nodejs", "node.exe"),
             ],
         ),
-        "agy": find_executable(
+        "agy": find_optional_executable(
             "agy",
             args.agy,
             [
@@ -204,6 +218,7 @@ def resolve_tools(args: argparse.Namespace) -> dict[str, str]:
             [
                 os.path.join(pf, "GitHub CLI", "gh.exe"),
                 os.path.join(local_app, "Programs", "GitHub CLI", "gh.exe"),
+                os.path.join(local_app, "Programs", "gh", "bin", "gh.exe"),
             ],
         )
     return tools
@@ -412,8 +427,83 @@ def _check_no_local_paths_in_text(arcname: str, data: bytes) -> None:
             fail(f"Local Unix user path leaked in ZIP entry {arcname!r}")
 
 
+ALLOWED_PLUGIN_MANIFEST_KEYS = frozenset(
+    {
+        "$schema",
+        "name",
+        "displayName",
+        "version",
+        "description",
+        "logo",
+        "suggestedPrompts",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+    }
+)
+NO_BOM_TEXT_SUFFIXES = frozenset({".json", ".md", ".py", ".js", ".mjs", ".css", ".html", ".svg", ".txt"})
+
+
+def _strict_validate_plugin_zip_schema(
+    zf: zipfile.ZipFile,
+    names_set: set[str],
+    pkg_manifest: dict,
+    mcp_cfg: dict,
+    sidecar_cfg: dict,
+) -> None:
+    for name in sorted(names_set):
+        if pathlib.Path(name).suffix.lower() in NO_BOM_TEXT_SUFFIXES:
+            if zf.read(name).startswith(b"\xef\xbb\xbf"):
+                fail(f"UTF-8 BOM is forbidden in packaged text file: {name!r}")
+
+    unknown_keys = sorted(set(pkg_manifest.keys()) - ALLOWED_PLUGIN_MANIFEST_KEYS)
+    if unknown_keys:
+        fail(f"Unsupported key(s) in plugin.json: {unknown_keys}")
+    for req_k in ("$schema", "name", "displayName", "version", "description", "logo"):
+        val = pkg_manifest.get(req_k)
+        if not isinstance(val, str) or not val.strip():
+            fail(f"plugin.json {req_k!r} must be a non-empty string")
+    if pkg_manifest["name"] != "agy-flow-pilot":
+        fail(f"Unexpected plugin.json name: {pkg_manifest['name']!r}")
+    logo_rel = pkg_manifest["logo"].strip()
+    if logo_rel not in names_set:
+        fail(f"plugin.json logo {logo_rel!r} missing from ZIP archive")
+    prompts = pkg_manifest.get("suggestedPrompts")
+    if prompts is not None:
+        if not isinstance(prompts, list) or not prompts or not all(isinstance(x, str) and x.strip() for x in prompts):
+            fail("plugin.json 'suggestedPrompts' must be a non-empty list of non-empty strings")
+
+    fast_io_srv = (mcp_cfg.get("mcpServers") or {}).get("fast_io")
+    if not isinstance(fast_io_srv, dict):
+        fail("mcp_config.json missing mcpServers.fast_io object")
+    mcp_args = fast_io_srv.get("args")
+    if not isinstance(mcp_args, list) or "${PLUGIN_ROOT}/scripts/fast_io_mcp.py" not in mcp_args:
+        fail(f"mcp_config.json fast_io.args must reference ${{PLUGIN_ROOT}}/scripts/fast_io_mcp.py, got {mcp_args!r}")
+
+    sc_args = sidecar_cfg.get("args")
+    if not isinstance(sc_args, list) or "server.py" not in sc_args or "sidecars/pilot/server.py" not in names_set:
+        fail("sidecars/pilot/sidecar.json must invoke server.py and package sidecars/pilot/server.py")
+
+    skill_txt = zf.read("skills/fast-io/SKILL.md").decode("utf-8")
+    if not skill_txt.startswith("---\n") and not skill_txt.startswith("---\r\n"):
+        fail("skills/fast-io/SKILL.md missing YAML frontmatter header")
+    fm_lines = skill_txt.splitlines()
+    end_idx = next((idx for idx in range(1, len(fm_lines)) if fm_lines[idx].strip() == "---"), -1)
+    if end_idx < 2:
+        fail("skills/fast-io/SKILL.md missing closing YAML frontmatter delimiter")
+    fm_block = "\n".join(fm_lines[1:end_idx])
+    if not re.search(r"(?m)^name:\s*fast-io\s*$", fm_block) or not re.search(r"(?m)^description:\s*\S+", fm_block):
+        fail("skills/fast-io/SKILL.md frontmatter must declare 'name: fast-io' and non-empty 'description'")
+
+    rules_txt = zf.read("rules/AGENTS.md").decode("utf-8").strip()
+    if not rules_txt:
+        fail("rules/AGENTS.md cannot be empty")
+
+
 def gate5_validate_zip(zip_path: pathlib.Path, tools: dict[str, str], target_version: str) -> None:
-    log("Gate 5: Running hard package content assertions and agy plugin validate --strict --json...")
+    log("Gate 5: Running hard package content assertions and strict plugin schema validation...")
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = zf.infolist()
         names = [zi.filename for zi in infos]
@@ -459,17 +549,22 @@ def gate5_validate_zip(zip_path: pathlib.Path, tools: dict[str, str], target_ver
         if sidecar_cmd != "python":
             fail(f"ZIP sidecars/pilot/sidecar.json command must be placeholder 'python', got {sidecar_cmd!r}")
 
-    val_proc = run_cmd([tools["agy"], "plugin", "validate", "--strict", "--json", str(zip_path)])
-    try:
-        report = json.loads(val_proc.stdout)
-    except json.JSONDecodeError as exc:
-        fail(f"agy plugin validate did not return valid JSON: {exc}\n{val_proc.stdout}")
-    findings = report.get("findings")
-    if findings != []:
-        fail(f"agy plugin validate --strict reported findings: {json.dumps(findings, ensure_ascii=False)}")
-    if report.get("name") != "agy-flow-pilot":
-        fail(f"Unexpected plugin name in validate report: {report.get('name')!r}")
-    log(f"  OK: {len(names)} ZIP entries verified; agy plugin validate --strict findings=[]")
+        _strict_validate_plugin_zip_schema(zf, names_set, pkg_manifest, mcp_cfg, sidecar_cfg)
+
+    if tools.get("agy"):
+        val_proc = run_cmd([tools["agy"], "plugin", "validate", "--strict", "--json", str(zip_path)])
+        try:
+            report = json.loads(val_proc.stdout)
+        except json.JSONDecodeError as exc:
+            fail(f"agy plugin validate did not return valid JSON: {exc}\n{val_proc.stdout}")
+        findings = report.get("findings")
+        if findings != []:
+            fail(f"agy plugin validate --strict reported findings: {json.dumps(findings, ensure_ascii=False)}")
+        if report.get("name") != "agy-flow-pilot":
+            fail(f"Unexpected plugin name in validate report: {report.get('name')!r}")
+        log(f"  OK: {len(names)} ZIP entries verified; agy plugin validate --strict findings=[]")
+    else:
+        log(f"  OK: {len(names)} ZIP entries verified; agy CLI not installed, passed built-in strict schema checks")
 
 
 def gate6_write_checksums(zip_path: pathlib.Path, out_dir: pathlib.Path) -> Tuple[str, pathlib.Path]:

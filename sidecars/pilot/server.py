@@ -34,7 +34,7 @@ from backend.tunables import TUNABLES  # noqa: E402
 from backend.views import build_compact_tasks_payload  # noqa: E402
 from engine import FlowPilotEngine  # noqa: E402
 
-APP_VERSION = "4.1.3"
+APP_VERSION = "4.1.4"
 _FALLBACK_HTML = (
     b"<!doctype html><html><head><meta charset='utf-8'><title>Flow Pilot</title></head>"
     b"<body><p>Flow Pilot UI initializing...</p></body></html>"

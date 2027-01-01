@@ -1190,6 +1190,9 @@ def build_local_tasks_payload(
             model_quota = engine._resolve_model_quota_locked(
                 rt.model_id, rt.model_name, rt.model_label, rt.routed_model_label
             )
+            tier_alias = engine._resolve_model_tier_alias_locked(rt.model_id, rt.model_name)
+            thinking_level = engine._resolve_model_thinking_level_locked(rt.model_id, rt.model_name)
+            serial_tool_exec = bool(rt.last_tool_batch_serial is True)
 
             tasks_out.append(
                 {
@@ -1208,6 +1211,9 @@ def build_local_tasks_payload(
                     "lastModifiedAt": round(rt.last_modified_at or sort_ts, 3),
                     "modelLabel": rt.model_label,
                     "routedModelLabel": rt.routed_model_label,
+                    "tierAlias": tier_alias,
+                    "thinkingLevel": thinking_level,
+                    "serialToolExec": serial_tool_exec,
                     "modelQuota": model_quota,
                     "status": effective_status,
                     "rootStatus": root_short_stat,
@@ -1301,6 +1307,9 @@ def build_local_tasks_payload(
                 t["branchName"],
                 t["modelLabel"],
                 t["routedModelLabel"],
+                t["tierAlias"],
+                int(t.get("thinkingLevel") or 0),
+                bool(t.get("serialToolExec")),
                 (
                     (bool(t["modelQuota"].get("isLow")), int(t["modelQuota"].get("remainingPct") or 0))
                     if isinstance(t.get("modelQuota"), dict)

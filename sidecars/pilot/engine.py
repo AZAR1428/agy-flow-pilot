@@ -66,6 +66,7 @@ from backend.reducer import (
     find_waiting_approval_step_locked,
     gm_key_rank,
     is_poisoned_claude_cal,
+    normalize_model_cal_key,
     parse_generator_usage_items_with_steps,
     parse_model_cal_dict,
     prettify_model_slug,
@@ -214,6 +215,8 @@ class FlowPilotEngine:
         self._model_labels: dict[str, str] = {}
         self._model_max_tokens: dict[str, int] = {}
         self._model_quotas: dict[str, dict[str, Any]] = {}
+        self._model_thinking_levels: dict[str, int] = {}
+        self._model_tier_aliases: dict[str, str] = {}
         self._model_limits_dirty = False
         self._model_limits_mtime_ns = 0
         self._last_model_limits_persist_at = 0.0
@@ -980,6 +983,29 @@ class FlowPilotEngine:
                         return dict(q)
         return None
 
+    def _resolve_model_thinking_level_locked(self, *candidates: str) -> int:
+        for raw in candidates:
+            s = (raw or "").strip()
+            if not s or s.lower() == "auto":
+                continue
+            for cand in (s, s.upper()):
+                if (tl := self._model_thinking_levels.get(cand)) and tl > 0:
+                    return int(tl)
+        return 0
+
+    def _resolve_model_tier_alias_locked(self, *candidates: str) -> str:
+        for raw in candidates:
+            s = (raw or "").strip()
+            if not s or s.lower() == "auto":
+                continue
+            for cand in (s, s.upper()):
+                if (tier := self._model_tier_aliases.get(cand)):
+                    return tier
+            low = s.lower()
+            if "-tiered" in low or "_tiered" in low:
+                return "pro" if "xhigh" in low else "flash"
+        return ""
+
     def _sync_models_if_needed(self, force: bool = False) -> None:
         if not self.ls_address:
             return
@@ -995,7 +1021,21 @@ class FlowPilotEngine:
             mapping: dict[str, str] = {}
             max_tokens_map: dict[str, int] = {}
             quotas_map: dict[str, dict[str, Any]] = {}
-            all_cfg_items: list[Any] = list(data.get("clientModelConfigs") or [])
+            thinking_levels_map: dict[str, int] = {}
+            tier_aliases_map: dict[str, str] = {}
+            ui_selectable_ids: set[str] = set()
+            ui_cfg_items: list[Any] = list(data.get("clientModelConfigs") or [])
+            for ui_item in ui_cfg_items:
+                if not isinstance(ui_item, dict):
+                    continue
+                ui_moa = ui_item.get("modelOrAlias") if isinstance(ui_item.get("modelOrAlias"), dict) else {}
+                ui_mid = str(ui_moa.get("model") or ui_moa.get("alias") or "").strip()
+                ui_cid = str(ui_item.get("modelId") or "").strip()
+                if ui_mid:
+                    ui_selectable_ids.add(ui_mid.upper())
+                if ui_cid:
+                    ui_selectable_ids.add(ui_cid.upper())
+            all_cfg_items: list[Any] = list(ui_cfg_items)
             if isinstance(bm_cfgs := data.get("battleModeModelConfigs"), list):
                 all_cfg_items.extend(bm_cfgs)
             for item in all_cfg_items:
@@ -1075,17 +1115,110 @@ class FlowPilotEngine:
                 default_cfg.get("modelOrAlias") if isinstance(default_cfg.get("modelOrAlias"), dict) else {}
             )
             default_id = str(default_moa.get("model") or default_moa.get("alias") or "").strip()
+
+            avail_data: dict[str, Any] = {}
+            try:
+                raw_avail = self.rpc_call("GetAvailableModels", {}, timeout=3.0)
+                if isinstance(raw_avail, dict):
+                    avail_data = (
+                        raw_avail.get("response")
+                        if isinstance(raw_avail.get("response"), dict)
+                        else raw_avail
+                    )
+            except Exception:
+                avail_data = {}
+
+            slug_to_enum: dict[str, str] = {}
+            if isinstance(avail_models := avail_data.get("models"), dict):
+                for raw_slug, m_info in avail_models.items():
+                    if not isinstance(raw_slug, str) or not isinstance(m_info, dict):
+                        continue
+                    slug = raw_slug.strip()
+                    if not slug:
+                        continue
+                    a_disp = str(m_info.get("displayName") or m_info.get("label") or "").strip()
+                    a_enum = str(m_info.get("model") or "").strip()
+                    if a_enum:
+                        slug_to_enum[slug] = a_enum
+                    if a_disp:
+                        mapping.setdefault(slug, a_disp)
+                        mapping.setdefault(slug.upper(), a_disp)
+                        if a_enum:
+                            mapping.setdefault(a_enum, a_disp)
+                            mapping.setdefault(a_enum.upper(), a_disp)
+                    if (a_max := extract_model_max_tokens_from_config(m_info)) > 0:
+                        for ak in (slug, a_enum, a_disp):
+                            if ak and ak.lower() != "auto":
+                                max_tokens_map.setdefault(ak, a_max)
+                                max_tokens_map.setdefault(ak.upper(), a_max)
+                    tl_raw = m_info.get("thinkingLevel")
+                    if tl_raw is not None and not isinstance(tl_raw, bool):
+                        tl_val = to_int_safe(tl_raw)
+                        if tl_val > 0:
+                            for tk in (slug, a_enum):
+                                if tk and tk.lower() != "auto":
+                                    thinking_levels_map[tk] = tl_val
+                                    thinking_levels_map[tk.upper()] = tl_val
+
+            if isinstance(tiered_cfg := avail_data.get("tieredModelIds"), dict):
+                tier_specs = (
+                    ("pro", tiered_cfg.get("pro")),
+                    ("flash", tiered_cfg.get("flash")),
+                    ("flash_lite", tiered_cfg.get("flashLite") or tiered_cfg.get("flash_lite")),
+                )
+                for pass_idx in (0, 1):
+                    for tier_name, raw_list in tier_specs:
+                        if not isinstance(raw_list, list):
+                            continue
+                        candidates = raw_list[:1] if pass_idx == 0 else raw_list[1:]
+                        for item_slug in candidates:
+                            if not isinstance(item_slug, str) or not (tslug := item_slug.strip()):
+                                continue
+                            tenum = slug_to_enum.get(tslug, "")
+                            is_dedicated_tier_model = (
+                                "-tiered" in tslug.lower()
+                                or "_tiered" in tslug.lower()
+                                or (
+                                    tslug.upper() not in ui_selectable_ids
+                                    and (not tenum or tenum.upper() not in ui_selectable_ids)
+                                )
+                            )
+                            if not is_dedicated_tier_model:
+                                continue
+                            tier_aliases_map.setdefault(tslug, tier_name)
+                            tier_aliases_map.setdefault(tslug.upper(), tier_name)
+                            if tenum:
+                                tier_aliases_map.setdefault(tenum, tier_name)
+                                tier_aliases_map.setdefault(tenum.upper(), tier_name)
+
+            if not default_id and isinstance(avail_def := avail_data.get("defaultAgentModelId"), str):
+                default_id = avail_def.strip()
+
             with self._lock:
+                prev_label_cnt = len(self._model_labels)
+                prev_tl = dict(self._model_thinking_levels)
+                prev_tiers = dict(self._model_tier_aliases)
                 self._model_labels.update(mapping)
+                if thinking_levels_map:
+                    self._model_thinking_levels.update(thinking_levels_map)
+                if tier_aliases_map:
+                    self._model_tier_aliases.update(tier_aliases_map)
                 if max_tokens_map:
                     for mk, mv in max_tokens_map.items():
                         self._record_model_max_tokens_locked(mv, mk)
+                meta_changed = (
+                    len(self._model_labels) != prev_label_cnt
+                    or self._model_thinking_levels != prev_tl
+                    or self._model_tier_aliases != prev_tiers
+                )
                 if quotas_map != self._model_quotas:
                     old_lows = {k: v.get("remainingPct") for k, v in self._model_quotas.items() if v.get("isLow")}
                     new_lows = {k: v.get("remainingPct") for k, v in quotas_map.items() if v.get("isLow")}
                     self._model_quotas = quotas_map
                     if old_lows != new_lows:
-                        self._bump_rev_locked()
+                        meta_changed = True
+                if meta_changed:
+                    self._bump_rev_locked()
                 if default_id:
                     self._default_model_id = default_id
                 self._last_model_sync_at = now
@@ -2203,19 +2336,19 @@ class FlowPilotEngine:
         lbl = self._resolve_model_label(mid, mname, disp).strip()
         primary = ""
         if lbl and lbl.lower() != "auto" and not needs_model_label_refresh(lbl):
-            primary = lbl.upper()
+            primary = normalize_model_cal_key(lbl)
         else:
             for cand in (mid, mname, disp):
                 if cand and not needs_model_label_refresh(cand):
-                    primary = cand.upper()
+                    primary = normalize_model_cal_key(cand)
                     break
         if not primary or needs_model_label_refresh(primary):
             return "", []
         keys: list[str] = [primary]
-        for cand in (mid, mname, disp):
-            cu = cand.upper()
-            if cu and cu not in keys and not needs_model_label_refresh(cu):
-                keys.append(cu)
+        for cand in (lbl, mid, mname, disp):
+            for cu in (normalize_model_cal_key(cand), cand.strip().upper()):
+                if cu and cu not in keys and not needs_model_label_refresh(cu):
+                    keys.append(cu)
         return primary, keys
 
     def _get_model_cal_locked(self, rt: ConversationRuntime) -> Optional[dict[str, float]]:
@@ -2362,10 +2495,16 @@ class FlowPilotEngine:
             for k, v in raw_models.items()
         )
         had_placeholder = any(isinstance(k, str) and needs_model_label_refresh(k) for k in raw_models.keys())
+        had_legacy_alias = any(
+            isinstance(k, str)
+            and (nk := normalize_model_cal_key(k))
+            and nk != " ".join(k.strip().upper().split())
+            for k in raw_models.keys()
+        )
         loaded = parse_model_cal_dict(raw)
         with self._lock:
             self._model_cal_mtime_ns = st_ns
-            if had_poisoned or had_placeholder:
+            if had_poisoned or had_placeholder or had_legacy_alias:
                 for k in list(self._model_calibrations.keys()):
                     if needs_model_label_refresh(k):
                         self._model_calibrations.pop(k, None)
@@ -2373,6 +2512,20 @@ class FlowPilotEngine:
                         self._model_calibrations[k].pop("resp", None)
                         if not any(d in self._model_calibrations[k] for d in ("overall", "think", "resp")):
                             self._model_calibrations.pop(k, None)
+                    else:
+                        nk = normalize_model_cal_key(k)
+                        if nk and nk != k:
+                            old_entry = self._model_calibrations.pop(k)
+                            cur_nk = self._model_calibrations.get(nk)
+                            if cur_nk is None or float(old_entry.get("updatedAt") or 0.0) > float(cur_nk.get("updatedAt") or 0.0):
+                                combined = dict(cur_nk or {})
+                                combined.update(old_entry)
+                            else:
+                                combined = dict(old_entry)
+                                combined.update(cur_nk)
+                            if "think" in combined or "resp" in combined:
+                                combined.pop("overall", None)
+                            self._model_calibrations[nk] = combined
                 self._model_cal_dirty = True
             for k, disk_item in loaded.items():
                 cur = self._model_calibrations.get(k)
@@ -2389,7 +2542,7 @@ class FlowPilotEngine:
                 )[: len(self._model_calibrations) - self.MAX_MODEL_CALIBRATIONS]
                 for old_k, _ in oldest:
                     self._model_calibrations.pop(old_k, None)
-        if had_poisoned or had_placeholder:
+        if had_poisoned or had_placeholder or had_legacy_alias:
             self._persist_model_calibrations(force=True)
 
     def _persist_model_calibrations(self, force: bool = False) -> None:
@@ -2412,11 +2565,15 @@ class FlowPilotEngine:
             except Exception:
                 disk_models = {}
 
-        merged: dict[str, dict[str, float]] = {
-            k: v for k, v in disk_models.items() if not needs_model_label_refresh(k)
-        }
-        for k, mem_item in mem_models.items():
-            if needs_model_label_refresh(k):
+        merged: dict[str, dict[str, float]] = {}
+        for raw_k, v in disk_models.items():
+            nk = normalize_model_cal_key(raw_k)
+            if not nk or needs_model_label_refresh(nk):
+                continue
+            merged[nk] = dict(v)
+        for raw_k, mem_item in mem_models.items():
+            k = normalize_model_cal_key(raw_k)
+            if not k or needs_model_label_refresh(k):
                 continue
             d_item = merged.get(k)
             if d_item is None or float(mem_item.get("updatedAt") or 0.0) >= float(d_item.get("updatedAt") or 0.0):
@@ -2853,6 +3010,8 @@ class FlowPilotEngine:
                     setattr(rt, attr, float(disk[fk]))
             if isinstance(last_ts := disk.get("lastTokenSpeed"), dict) and rt.ts_last_completed is None and int(last_ts.get("outputTokens") or 0) > 0:
                 rt.ts_last_completed = dict(last_ts)
+            if rt.last_tool_batch_serial is None and isinstance(disk.get("lastToolBatchSerial"), bool):
+                rt.last_tool_batch_serial = bool(disk["lastToolBatchSerial"])
 
     def _persist_runtime_state(self, cid: str) -> None:
         if self._is_subagent_cid(cid):
@@ -2931,6 +3090,7 @@ class FlowPilotEngine:
                     "topChildren": list(rt.context_top_children[:6]),
                 },
                 "lastTokenSpeed": dict(rt.ts_last_completed) if isinstance(rt.ts_last_completed, dict) else None,
+                "lastToolBatchSerial": rt.last_tool_batch_serial,
                 "tokenUsageState": token_usage_state,
             }
             rt.last_state_persist_at = now

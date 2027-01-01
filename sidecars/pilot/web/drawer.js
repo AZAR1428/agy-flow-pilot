@@ -56,7 +56,7 @@ function buildSchemaCanaryBannerHtml(schemaHealth) {
   );
 }
 
-function buildThinkingSplitHtml(tu) {
+function buildThinkingSplitHtml(tu, thinkingLevel = 0) {
   if (!tu) return "";
   const hasThinking = tu.selfThinkingTokens > 0 || tu.subagentsThinkingTokens > 0 || tu.thinkingTokens > 0;
   const parts = [];
@@ -65,13 +65,16 @@ function buildThinkingSplitHtml(tu) {
       `<div class="drawer-line">思考拆分：主会话 <strong>${fmtTok(tu.selfThinkingTokens)}</strong> · 子代理 <strong>${fmtTok(tu.subagentsThinkingTokens)}</strong></div>`
     );
   }
-  if (tu.lastTurnThinkingTokens > 0 && tu.lastTurnOutputTokens > 0) {
+  const showZeroOnHighTl = thinkingLevel >= 100 && tu.lastTurnThinkingTokens === 0;
+  if ((tu.lastTurnThinkingTokens > 0 || showZeroOnHighTl) && tu.lastTurnOutputTokens > 0) {
     const sharePct = Math.round(tu.lastTurnThinkingShare);
-    const shareHtml = tu.isOverthinking
+    const isShallowHighTl = thinkingLevel >= 100 && tu.lastTurnOutputTokens >= 120 && tu.lastTurnThinkingTokens < 100;
+    const shareHtml = (tu.isOverthinking || isShallowHighTl)
       ? `<strong class="drawer-warn">${sharePct}%</strong>`
       : `<strong>${sharePct}%</strong>`;
+    const shallowNote = isShallowHighTl ? ` · <span class="drawer-warn">低思考</span>` : "";
     parts.push(
-      `<div class="drawer-line">上轮思考占比：${shareHtml}（${fmtTok(tu.lastTurnThinkingTokens)} / ${fmtTok(tu.lastTurnOutputTokens)}）</div>`
+      `<div class="drawer-line">上轮思考占比：${shareHtml}（${fmtTok(tu.lastTurnThinkingTokens)} / ${fmtTok(tu.lastTurnOutputTokens)}）${shallowNote}</div>`
     );
   }
   return parts.join("");
@@ -96,6 +99,23 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
     if (t.estimatedAfterCompaction) {
       remHtml += ` <span class="ctx-est-tag">(压缩后预估)</span>`;
     }
+    const modelBadges = [];
+    if (t.tierAlias) {
+      modelBadges.push(
+        `<span class="drawer-badge warn" title="该会话通过档位别名 (${esc(t.tierAlias)}) 路由">Tier: ${esc(t.tierAlias)}</span>`
+      );
+    }
+    if (t.thinkingLevel >= 100) {
+      modelBadges.push(
+        `<span class="drawer-badge warn" title="服务端 thinkingLevel=${t.thinkingLevel}，超出标准枚举并使用数字枚举序列化">TL=${t.thinkingLevel}</span>`
+      );
+    }
+    if (t.serialToolExec) {
+      modelBadges.push(
+        `<span class="drawer-badge muted" title="检测到单轮多工具零重叠串行执行；待客户端恢复并行后自动消失">工具串行</span>`
+      );
+    }
+    const badgesHtml = modelBadges.join("");
     const routedHtml = (t.routedModelLabel && t.routedModelLabel !== t.modelLabel)
       ? `<span class="drawer-warn">（实际路由：${esc(t.routedModelLabel)}）</span>`
       : "";
@@ -143,12 +163,12 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
       }
     }
     return (
-      `<div class="drawer-head"><span class="drawer-line">模型：<strong>${esc(t.modelLabel)}</strong>${routedHtml}</span><span class="drawer-line">${remHtml}</span></div>` +
+      `<div class="drawer-head"><span class="drawer-line">模型：<strong>${esc(t.modelLabel)}</strong>${badgesHtml}${routedHtml}</span><span class="drawer-line">${remHtml}</span></div>` +
       quotaHtml +
       `<div class="drawer-line">${groupsLineHtml}</div>` +
       topChildrenHtml +
       `<div class="drawer-line drawer-sep">累计消耗：<strong>${fmtTok(tu.netTokens)}</strong>（输入 <strong>${fmtTok(tu.inputTokens)}</strong> · 输出 <strong>${fmtTok(tu.outputTokens)}</strong>${tu.subNetTokens > 0 ? ` · 含子代理 <strong>${fmtTok(tu.subNetTokens)}</strong>` : ""}）</div>` +
-      buildThinkingSplitHtml(tu) +
+      buildThinkingSplitHtml(tu, t.thinkingLevel) +
       `<div class="drawer-line">累计缓存命中：<strong>${cumCacheStr}</strong></div>` +
       `<div class="drawer-line">上轮缓存命中：${lastTurnCacheHtml}</div>` +
       bannerHtml
@@ -220,7 +240,7 @@ export function buildDrawerHtml(mode, t, schemaHealth = null) {
       `<div class="drawer-head"><span class="drawer-line">阶段：<strong>${esc(phaseText)}</strong></span><span class="drawer-line">${rightStat}</span></div>` +
       retryHtml +
       `<div class="drawer-line">输出：<strong>${ts.outputTokens} tok</strong>（思考 ${ts.thinkingTokens} · 回复 ${ts.responseTokens}）</div>` +
-      buildThinkingSplitHtml(t.tokenUsage) +
+      buildThinkingSplitHtml(t.tokenUsage, t.thinkingLevel) +
       `<div class="drawer-line">峰值：<strong>${peak}</strong> · 均值：<strong>${avg}</strong></div>` +
       fgToolHtml +
       bgConcurrentHtml +

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic replay & unit verification harness for Flow Pilot v4.1.3.
+"""Deterministic replay & unit verification harness for Flow Pilot v4.1.4.
 
 Zero third-party dependencies. Run via:
     python -S -B tests/replay_fixture.py
@@ -31,7 +31,7 @@ def _load_fixtures() -> dict:
 def test_version_single_source() -> None:
     ver_file = (REPO_ROOT / "VERSION").read_text("utf-8").strip()
     manifest = json.loads((REPO_ROOT / "plugin.json").read_text("utf-8"))
-    assert ver_file == "4.1.3", f"Unexpected VERSION: {ver_file!r}"
+    assert ver_file == "4.1.4", f"Unexpected VERSION: {ver_file!r}"
     assert manifest.get("version") == ver_file, (
         f"plugin.json version {manifest.get('version')!r} != VERSION {ver_file!r}"
     )
@@ -1349,6 +1349,264 @@ def test_helium_and_versionless_gemini_model_labels() -> None:
                 os.environ["PLUGIN_DATA"] = old_pd
 
 
+def test_available_models_tier_tl_serial_and_cal_merge() -> None:
+    from backend.proto_utils import needs_model_label_refresh
+    from backend.reducer import apply_agent_state_update, normalize_model_cal_key, parse_model_cal_dict
+    from backend.views import build_local_tasks_payload
+    from engine import FlowPilotEngine
+
+    # 1) Legacy Gemini 4 calibration key normalization & deduplication
+    assert normalize_model_cal_key("GEMINI 4 NEON (HIGH)") == "GEMINI NEON (HIGH)"
+    assert normalize_model_cal_key("gemini-4-carbon-high") == "GEMINI-CARBON-HIGH"
+    assert normalize_model_cal_key("GEMINI 3.8 FLASH") == "GEMINI 3.8 FLASH"
+    assert normalize_model_cal_key("CLAUDE OPUS 5.5 (LOW)") == "CLAUDE OPUS 5.5 (LOW)"
+
+    raw_cal = {
+        "v": 1,
+        "models": {
+            "GEMINI 4 NEON (HIGH)": {"think": 4.74, "resp": 1.39, "updatedAt": 100.0},
+            "GEMINI NEON (HIGH)": {"think": 5.46, "updatedAt": 200.0},
+            "GEMINI 4 CARBON (MEDIUM)": {"think": 3.65, "resp": 1.38, "updatedAt": 150.0},
+            "CLAUDE OPUS 5.5 (LOW)": {"resp": 1.87, "updatedAt": 180.0},
+        },
+    }
+    parsed_cal = parse_model_cal_dict(raw_cal)
+    assert "GEMINI 4 NEON (HIGH)" not in parsed_cal
+    assert "GEMINI 4 CARBON (MEDIUM)" not in parsed_cal
+    assert parsed_cal["GEMINI NEON (HIGH)"]["think"] == 5.46
+    assert parsed_cal["GEMINI NEON (HIGH)"]["resp"] == 1.39
+    assert parsed_cal["GEMINI CARBON (MEDIUM)"]["think"] == 3.65
+    assert parsed_cal["CLAUDE OPUS 5.5 (LOW)"]["resp"] == 1.87
+
+    with tempfile.TemporaryDirectory() as td:
+        old_pd = os.environ.get("PLUGIN_DATA")
+        old_ls = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+        os.environ["PLUGIN_DATA"] = td
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:9"
+        try:
+            cal_file = Path(td) / "model_calibration.json"
+            cal_file.write_text(json.dumps(raw_cal), encoding="utf-8")
+
+            eng = FlowPilotEngine()
+            disk_after = json.loads(cal_file.read_text("utf-8"))["models"]
+            assert "GEMINI 4 NEON (HIGH)" not in disk_after
+            assert "GEMINI NEON (HIGH)" in disk_after
+            assert "GEMINI CARBON (MEDIUM)" in disk_after
+
+            # 2) GetAvailableModels syncs tiered placeholders, thinkingLevel, and tierAlias without false UI positives
+            def fake_rpc(method: str, body: dict, timeout: float = 2.0, allow_retry: bool = True) -> dict:
+                if method == "GetCascadeModelConfigData":
+                    return {
+                        "defaultOverrideModelConfig": {
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_UI_CARBON_H"}
+                        },
+                        "clientModelConfigs": [
+                            {
+                                "label": "Gemini Carbon (High)",
+                                "modelId": "gemini-4-carbon-high",
+                                "modelOrAlias": {"model": "MODEL_PLACEHOLDER_UI_CARBON_H"},
+                                "maxTokens": 512000,
+                            },
+                            {
+                                "label": "Gemini Helium (XHigh)",
+                                "modelId": "gemini-helium-xhigh",
+                                "modelOrAlias": {"model": "MODEL_PLACEHOLDER_UI_HELIUM_XH"},
+                                "maxTokens": 512000,
+                            },
+                            {
+                                "label": "Gemini 3.5 Flash Lite",
+                                "modelId": "gemini-3.5-flash-lite",
+                                "modelOrAlias": {"model": "MODEL_PLACEHOLDER_UI_FLITE"},
+                                "maxTokens": 512000,
+                            },
+                        ],
+                    }
+                if method == "GetAvailableModels":
+                    return {
+                        "defaultAgentModelId": "gemini-4-carbon-high",
+                        "tieredModelIds": {
+                            "flashLite": ["gemini-3.5-flash-lite"],
+                            "flash": ["gemini-4-hydrogen-tiered-high", "gemini-3.8-flash-tiered"],
+                            "pro": ["gemini-helium-tiered-xhigh", "gemini-4-hydrogen-tiered-xhigh"],
+                        },
+                        "models": {
+                            "gemini-4-carbon-high": {
+                                "displayName": "Gemini Carbon (High)",
+                                "model": "MODEL_PLACEHOLDER_UI_CARBON_H",
+                                "maxTokens": 1048576,
+                                "thinkingLevel": 3,
+                            },
+                            "gemini-helium-xhigh": {
+                                "displayName": "Gemini Helium (XHigh)",
+                                "model": "MODEL_PLACEHOLDER_UI_HELIUM_XH",
+                                "maxTokens": 1048576,
+                                "thinkingLevel": 100,
+                            },
+                            "gemini-helium-tiered-xhigh": {
+                                "displayName": "Gemini Helium (XHigh)",
+                                "model": "MODEL_PLACEHOLDER_TIERED_PRO",
+                                "maxTokens": 1048576,
+                                "thinkingLevel": 100,
+                            },
+                            "gemini-4-hydrogen-tiered-high": {
+                                "displayName": "Gemini Hydrogen (High)",
+                                "model": "MODEL_PLACEHOLDER_TIERED_FLASH",
+                                "maxTokens": 1048576,
+                                "thinkingLevel": 3,
+                            },
+                            "gemini-3.5-flash-lite": {
+                                "displayName": "Gemini 3.5 Flash Lite",
+                                "model": "MODEL_PLACEHOLDER_UI_FLITE",
+                                "maxTokens": 1048576,
+                                "thinkingLevel": 1,
+                            },
+                        },
+                    }
+                return {}
+
+            eng.rpc_call = fake_rpc  # type: ignore[method-assign]
+            eng._sync_models_if_needed(force=True)
+
+            pro_lbl = eng._resolve_model_label("MODEL_PLACEHOLDER_TIERED_PRO", "", "")
+            assert pro_lbl == "Gemini Helium (XHigh)", f"Unexpected tiered pro label: {pro_lbl!r}"
+            assert needs_model_label_refresh(pro_lbl) is False
+
+            with eng._lock:
+                # Tiered pro enum gets tierAlias='pro' and thinkingLevel=100
+                assert eng._resolve_model_tier_alias_locked("MODEL_PLACEHOLDER_TIERED_PRO", "") == "pro"
+                assert eng._resolve_model_thinking_level_locked("MODEL_PLACEHOLDER_TIERED_PRO", "") == 100
+                # Tiered flash enum gets tierAlias='flash' and thinkingLevel=3
+                assert eng._resolve_model_tier_alias_locked("MODEL_PLACEHOLDER_TIERED_FLASH", "") == "flash"
+                assert eng._resolve_model_thinking_level_locked("MODEL_PLACEHOLDER_TIERED_FLASH", "") == 3
+                # UI dropdown Helium XHigh shares displayName, so it must NOT get false tierAlias, but keeps TL=100
+                assert eng._resolve_model_tier_alias_locked("MODEL_PLACEHOLDER_UI_HELIUM_XH", "gemini-helium-xhigh") == ""
+                assert eng._resolve_model_thinking_level_locked("MODEL_PLACEHOLDER_UI_HELIUM_XH", "") == 100
+                # UI dropdown Carbon High and Flash Lite have zero tierAlias and TL < 100
+                assert eng._resolve_model_tier_alias_locked("MODEL_PLACEHOLDER_UI_CARBON_H", "") == ""
+                assert eng._resolve_model_thinking_level_locked("MODEL_PLACEHOLDER_UI_CARBON_H", "") == 3
+                assert eng._resolve_model_tier_alias_locked("MODEL_PLACEHOLDER_UI_FLITE", "") == ""
+                # UI maxTokens (512000) is preserved over GetAvailableModels raw 1048576, while tiered gets 1048576
+                assert eng._resolve_model_max_tokens_locked("MODEL_PLACEHOLDER_UI_CARBON_H", "", "") == 512000
+                assert eng._resolve_model_max_tokens_locked("MODEL_PLACEHOLDER_TIERED_PRO", "", "") == 1048576
+
+            # 3) Multi-tool serial vs parallel batch detection & payload exposure
+            cid = "conv-tier-serial"
+            now_ts = time.time()
+            eng._trajectories[cid] = {
+                "summary": "Tier & serial diagnostic test",
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "lastModifiedTime": "2027-01-01T04:00:00Z",
+            }
+            eng._ls_seen_cids[cid] = now_ts
+            # Turn 1: two read_file steps with identical createdAt (PENDING) but non-overlapping startedAt -> completedAt
+            upd_serial = {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "fullyIdle": True,
+                "executorMetadatasUpdate": {
+                    "indices": [0],
+                    "executorMetadatas": [
+                        {"cascadeConfig": {"plannerConfig": {"planModel": "MODEL_PLACEHOLDER_TIERED_PRO"}}}
+                    ],
+                    "totalLength": 1,
+                },
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "indices": [0, 1, 2, 3],
+                        "steps": [
+                            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "metadata": {}},
+                            {
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"generatorModel": "MODEL_PLACEHOLDER_TIERED_PRO"},
+                                "plannerResponse": {"response": "Reading files"},
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_READ_FILE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {
+                                    "toolCall": {"name": "read_file"},
+                                    "createdAt": "2027-01-01T04:00:01.000Z",
+                                    "startedAt": "2027-01-01T04:00:01.010Z",
+                                    "completedAt": "2027-01-01T04:00:01.030Z",
+                                },
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_READ_FILE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {
+                                    "toolCall": {"name": "read_file"},
+                                    "createdAt": "2027-01-01T04:00:01.001Z",
+                                    "startedAt": "2027-01-01T04:00:01.032Z",
+                                    "completedAt": "2027-01-01T04:00:01.055Z",
+                                },
+                            },
+                        ],
+                        "totalLength": 4,
+                    }
+                },
+            }
+            apply_agent_state_update(eng, cid, upd_serial, is_initial_snapshot=True, from_live_stream=True)
+            snap1 = build_local_tasks_payload(eng)
+            t1 = next(x for x in snap1["tasks"] if x["conversationId"] == cid)
+            assert t1["modelLabel"] == "Gemini Helium (XHigh)"
+            assert t1["tierAlias"] == "pro"
+            assert t1["thinkingLevel"] == 100
+            assert t1["serialToolExec"] is True
+
+            # Turn 2: client fixed parallel execution -> overlapping startedAt -> completedAt clears serialToolExec
+            upd_parallel = {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "fullyIdle": True,
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "indices": [4, 5, 6],
+                        "steps": [
+                            {
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"generatorModel": "MODEL_PLACEHOLDER_TIERED_PRO"},
+                                "plannerResponse": {"response": "Reading files concurrently"},
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_READ_FILE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {
+                                    "toolCall": {"name": "read_file"},
+                                    "createdAt": "2027-01-01T04:00:05.000Z",
+                                    "startedAt": "2027-01-01T04:00:05.010Z",
+                                    "completedAt": "2027-01-01T04:00:05.060Z",
+                                },
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_READ_FILE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {
+                                    "toolCall": {"name": "read_file"},
+                                    "createdAt": "2027-01-01T04:00:05.001Z",
+                                    "startedAt": "2027-01-01T04:00:05.012Z",
+                                    "completedAt": "2027-01-01T04:00:05.058Z",
+                                },
+                            },
+                        ],
+                        "totalLength": 7,
+                    }
+                },
+            }
+            apply_agent_state_update(eng, cid, upd_parallel, is_initial_snapshot=False, from_live_stream=True)
+            snap2 = build_local_tasks_payload(eng)
+            t2 = next(x for x in snap2["tasks"] if x["conversationId"] == cid)
+            assert t2["serialToolExec"] is False, "Overlapping sync tool batch must clear serialToolExec"
+        finally:
+            if old_pd is None:
+                os.environ.pop("PLUGIN_DATA", None)
+            else:
+                os.environ["PLUGIN_DATA"] = old_pd
+            if old_ls is None:
+                os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            else:
+                os.environ["ANTIGRAVITY_LS_ADDRESS"] = old_ls
+
+
 def main() -> int:
     cases = _load_fixtures()["cases"]
     tests = [
@@ -1375,6 +1633,7 @@ def main() -> int:
         ("bg_script_30min_continuous_silence_threshold", lambda: test_bg_script_30min_continuous_silence_threshold()),
         ("cli_source_summary_not_purged_without_desktop_db", lambda: test_cli_source_summary_not_purged_without_desktop_db()),
         ("helium_and_versionless_gemini_model_labels", lambda: test_helium_and_versionless_gemini_model_labels()),
+        ("available_models_tier_tl_serial_and_cal_merge", lambda: test_available_models_tier_tl_serial_and_cal_merge()),
     ]
     passed = 0
     for name, fn in tests:

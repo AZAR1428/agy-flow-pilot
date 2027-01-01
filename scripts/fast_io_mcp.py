@@ -19,7 +19,7 @@ import threading
 import time
 
 SERVER_NAME = "fast_io"
-SERVER_VERSION = "4.1.3"
+SERVER_VERSION = "4.1.4"
 
 MAX_OUTPUT_BYTES = 8_800          # Hard UTF-8 output cap across ALL tools (zero ~10KB spill)
 MAX_OUTLINE_FILES = 30
